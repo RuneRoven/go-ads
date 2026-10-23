@@ -249,6 +249,10 @@ type Session struct {
 	// Atomic: the accept loop writes it while Connect reads it.
 	peerConnsAdopted atomic.Int64
 
+	// batchHandlesDisabled turns off SumReadWrite handle batching; see
+	// WithoutBatchHandleAcquisition.
+	batchHandlesDisabled bool
+
 	// Heartbeat: an internal cyclic notification whose silence proves the caller's
 	// subscriptions have died. See notificationManager.heartbeatHandle.
 	heartbeatInterval time.Duration
@@ -370,7 +374,6 @@ func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) 
 			sendChannel:    make(chan []byte),
 			systemResponse: make(chan []byte, 1),
 			recvQueue:      make(chan []byte, recvQueueSize),
-			notifQueue:     make(chan []byte, notifQueueSize),
 			activeRequests: map[uint32]chan amsReply{},
 		},
 		lifecycle: &sessionLifecycle{
@@ -1569,8 +1572,9 @@ func (sess *Session) releasePLCResources(wasDisconnected bool) {
 	}
 	sess.cache.lock.Unlock()
 
-	// One Write per handle; stop on a drop or on the first request left unanswered,
-	// so a dead PLC costs Close one timeout rather than one per handle.
+	// Release handles individually — ADS has no batch release command.
+	// Re-check disconnected each iteration so a mid-loop PLC failure
+	// doesn't force every remaining Write to time out.
 	for i, h := range symHandles {
 		if sess.isDisconnected() {
 			sess.logger.Info("releasePLCResources: disconnected during handle release, stopping cleanup",
@@ -1580,15 +1584,7 @@ func (sess *Session) releasePLCResources(wasDisconnected bool) {
 		}
 		handleBytes := make([]byte, 4)
 		binary.LittleEndian.PutUint32(handleBytes, h)
-		err := sess.client.Load().Write(sess.currentLifecycleCtx(), uint32(GroupSymbolReleaseHandle), 0, handleBytes)
-		if isUnservedError(err) || isTransportDead(err) {
-			// TCP can stay up while ADS answers nothing; each further release would
-			// wait out its own timeout, so Close would block once per handle.
-			sess.logger.Warn("releasePLCResources: PLC not answering, stopping handle cleanup",
-				"error", err, "released", i, "remaining", len(symHandles)-i)
-			break
-		}
-		if err != nil {
+		if err := sess.client.Load().Write(sess.currentLifecycleCtx(), uint32(GroupSymbolReleaseHandle), 0, handleBytes); err != nil {
 			sess.logger.Warn("failed to release symbol handle", "error", err, "handle", h)
 		} else {
 			// Per handle. The notification-delete path was demoted in 6fc9b14; this is
@@ -1698,15 +1694,6 @@ func (sess *Session) Close() error {
 // either Close() has been called or a reconnect has failed. Callers should use
 // errors.Is(err, ErrDisconnected) to detect this case.
 var ErrDisconnected = errors.New("connection is disconnected")
-
-// requireClient refuses a call made before Connect has succeeded: there is no
-// client to send it on, and dereferencing the missing one panicked.
-func (sess *Session) requireClient() error {
-	if sess.client.Load() == nil {
-		return fmt.Errorf("%w: the session has not connected yet; call Connect first", ErrDisconnected)
-	}
-	return nil
-}
 
 // reconnectBackoff returns the delay for the given reconnect attempt number (1-indexed)
 // based on the configured BackoffConfig tiers.
@@ -2299,6 +2286,12 @@ func (sess *Session) reloadSymbols() error {
 	listLoaded := sess.cache.symbolListLoaded
 	dtLoaded := sess.cache.datatypesLoaded
 	hasOnDemand := len(sess.cache.onDemandSymbols) > 0
+	if !fullyLoaded && !dtLoaded {
+		// Types fetched on demand may have changed with the program, and no table
+		// download below would replace them.
+		sess.cache.datatypes = nil
+		sess.cache.missingTypes = nil
+	}
 	sess.cache.lock.Unlock()
 
 	switch {
@@ -2333,6 +2326,11 @@ func (sess *Session) reloadSymbols() error {
 		sess.bumpEpoch()
 		sess.cache.lock.Unlock()
 
+		names := make([]string, 0, len(oldSymbols))
+		for name := range oldSymbols {
+			names = append(names, name)
+		}
+		sess.prefetchHandles(sess.currentLifecycleCtx(), names)
 		for name := range oldSymbols {
 			if _, err := sess.getSymbol(sess.currentLifecycleCtx(), name); err != nil {
 				if sess.lifecycle.strictReconnect {
@@ -2431,7 +2429,6 @@ func (sess *Session) tearDownAndReset() {
 	sess.tx.sendChannel = make(chan []byte)
 	sess.tx.systemResponse = make(chan []byte, 1)
 	sess.tx.recvQueue = make(chan []byte, recvQueueSize)
-	sess.tx.notifQueue = make(chan []byte, notifQueueSize)
 	sess.tx.chanMu.Unlock()
 	sess.tx.activeRequestLock.Lock()
 	sess.tx.activeRequests = map[uint32]chan amsReply{}
@@ -2975,6 +2972,7 @@ func (sess *Session) loadSymbols(ctx context.Context) error {
 	// have reassigned to a different symbol.
 	zeroOldSymbolHandles(sess.cache.symbols)
 	sess.cache.datatypes = datatypes
+	sess.cache.missingTypes = nil
 	// Stamp the session's logger onto every symbol as the cache takes ownership,
 	// so records produced later while parsing or serialising them reach the
 	// caller's handler instead of stderr. See symbol.logger.
@@ -3054,9 +3052,6 @@ var ErrRuntimeNotRunning = errors.New("ads: PLC runtime is not in RUN")
 // the SYSTEM's state, not the runtime port's: ADSStateConfig means no runtime port
 // is serving. Answers while the runtime is unavailable, which is the point.
 func (sess *Session) RuntimeState(ctx context.Context) (ADSState, error) {
-	if err := sess.requireClient(); err != nil {
-		return 0, err
-	}
 	c := sess.client.Load()
 	if c == nil {
 		return ADSStateInvalid, ErrTransportClosed

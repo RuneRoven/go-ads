@@ -523,3 +523,11 @@ func WithoutNotificationHeartbeat() SessionOption {
 		s.heartbeatDisabled = true
 	}
 }
+
+// WithoutBatchHandleAcquisition resolves symbols one round-trip each instead of in
+// SumReadWrite (0xF082) batches, for a device that accepts batches but misbehaves.
+func WithoutBatchHandleAcquisition() SessionOption {
+	return func(s *Session) {
+		s.batchHandlesDisabled = true
+	}
+}

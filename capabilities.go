@@ -14,6 +14,7 @@ type capabilities struct {
 	sumWriteState            atomic.Uint32
 	sumAddNotifState         atomic.Uint32
 	sumDeleteNotifState      atomic.Uint32
+	sumReadWriteState        atomic.Uint32
 	chunkedDownloadSupported atomic.Bool
 	chunkedDownloadChecked   atomic.Bool
 }
@@ -43,6 +44,12 @@ func (c *capabilities) SumDeleteNotifStateStore(v uint32) {
 
 func (c *capabilities) SumDeleteNotifStateCAS(old, new uint32) bool {
 	return c.sumDeleteNotifState.CompareAndSwap(old, new)
+}
+
+func (c *capabilities) SumReadWriteStateLoad() uint32 { return c.sumReadWriteState.Load() }
+
+func (c *capabilities) SumReadWriteStateCAS(old, new uint32) bool {
+	return c.sumReadWriteState.CompareAndSwap(old, new)
 }
 
 func (c *capabilities) ChunkedDownloadCheckedLoad() bool   { return c.chunkedDownloadChecked.Load() }

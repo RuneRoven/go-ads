@@ -157,13 +157,13 @@ func reportFailedRestore(t *testing.T, err error) {
 	t.Errorf("RESTORE FAILED — transport error, no symbol's restore outcome is known, PLC may still hold this test's values: %v", err)
 }
 
-func setupConnection(t *testing.T) *Session {
+func setupConnection(t *testing.T, extra ...SessionOption) *Session {
 	t.Helper()
 	return setupConnectionWithDefaults(t, connDefaults{
 		ip:        "192.168.3.224",
 		targetAMS: "5.154.236.19.1.1",
 		routeName: "go-ads-test",
-	})
+	}, extra...)
 }
 
 func TestIntegrationConnect(t *testing.T) {

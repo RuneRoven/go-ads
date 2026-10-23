@@ -98,8 +98,11 @@ type scriptableServer struct {
 	writeHandlers     map[uint32]writeHandler
 	readHandlers      map[uint32]readHandler
 
-	addNotifFn    func(req addNotifRequest) addNotifResponse
-	deleteNotifFn func(handle uint32) ReturnCode
+	addNotifFn func(req addNotifRequest) addNotifResponse
+	// sumReadWriteFn answers GroupSumupReadWrite (0xF082) and, unlike
+	// writeReadHandlers, sees the item count the request carries in its offset.
+	sumReadWriteFn func(count uint32, req []byte) (ReturnCode, []byte)
+	deleteNotifFn  func(handle uint32) ReturnCode
 
 	// Optional artificial latency, keyed by (cmd, group). For commands that
 	// don't carry a group (AddDeviceNotification etc.) the group is 0.
@@ -237,6 +240,13 @@ func (s *scriptableServer) closeClientConns() {
 func (s *scriptableServer) onWriteRead(group Group, fn writeReadHandler) {
 	s.mu.Lock()
 	s.writeReadHandlers[uint32(group)] = fn
+	s.mu.Unlock()
+}
+
+// onSumReadWrite registers the GroupSumupReadWrite (0xF082) handler.
+func (s *scriptableServer) onSumReadWrite(fn func(count uint32, req []byte) (ReturnCode, []byte)) {
+	s.mu.Lock()
+	s.sumReadWriteFn = fn
 	s.mu.Unlock()
 }
 
@@ -570,6 +580,18 @@ func (s *scriptableServer) dispatch(cmd CommandID, group uint32, payload []byte)
 	switch cmd {
 	case CommandIDReadWrite:
 		// payload: Group(4) Offset(4) ReadLen(4) WriteLen(4) Data...
+		if fn := s.sumReadWriteFn; fn != nil && group == uint32(GroupSumupReadWrite) {
+			if len(payload) < 16 {
+				return respondErrorBytes(ReturnCodeDeviceInvalidSize)
+			}
+			count := binary.LittleEndian.Uint32(payload[4:8])
+			writeLen := binary.LittleEndian.Uint32(payload[12:16])
+			if uint64(16+writeLen) > uint64(len(payload)) {
+				return respondErrorBytes(ReturnCodeDeviceInvalidSize)
+			}
+			rc, data := fn(count, payload[16:16+writeLen])
+			return buildReadResponse(rc, data)
+		}
 		if fn := s.writeReadHandlers[group]; fn != nil {
 			if len(payload) < 16 {
 				return respondErrorBytes(ReturnCodeDeviceInvalidSize)

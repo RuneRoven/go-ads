@@ -21,16 +21,6 @@ import (
 type activeNotification struct {
 	Sym *symbol
 	Ch  chan<- *Update
-	// order serializes delivery on this handle; set on first dispatch.
-	order *handleOrder
-}
-
-// handleOrder makes the stamp check and the send for one handle a single step,
-// so a replayed early sample and a live one cannot swap on the way out.
-type handleOrder struct {
-	mu sync.Mutex
-	// lastStamp is the PLC timestamp of the newest sample delivered on this handle.
-	lastStamp uint64
 }
 
 type notificationManager struct {
@@ -54,11 +44,10 @@ type notificationManager struct {
 	// is in flight; openSubscribes answers that.
 	lastSubscribeNs atomic.Int64
 
-	// Each in-flight subscribe with the time it began or last completed an Add, so
-	// each is bounded by its own progress. A shared counter plus one timestamp could
-	// not express this: the pair was not atomic, and one slot recorded when the last
-	// quiet period ended rather than when anything in flight began. Lock order:
-	// openMu then earlyMu, never reverse.
+	// Each in-flight subscribe with the time it began, so each is bounded by its own
+	// age. A shared counter plus one timestamp could not express this: the pair was
+	// not atomic, and one slot recorded when the last quiet period ended rather than
+	// when anything in flight began. Lock order: openMu then earlyMu, never reverse.
 	openMu             sync.Mutex
 	openSubscribes     map[subscribeToken]int64
 	nextSubscribeToken uint64
@@ -473,8 +462,12 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 		return 0, fmt.Errorf("notification for %q: %w", symbolName, err)
 	}
 
-	actualMode, cycleField := notificationCycleField(transMode, symbol.ContextMask, cycleTime)
-	if actualMode != transMode {
+	// Auto-fallback: InContext modes (5/6) require non-zero ContextMask on the symbol.
+	// If ContextMask is 0 (single-task PLC, TC2, or variable not bound to a task),
+	// downgrade to the regular mode (3/4) to avoid 0x070B errors or silent failures.
+	actualMode := transMode
+	if (transMode == TransModeServerCycle2 || transMode == TransModeServerOnChange2) && symbol.ContextMask == 0 {
+		actualMode = downgradeTransMode(transMode)
 		sess.logger.Warn("InContext mode not available for symbol (ContextMask=0), falling back",
 			"symbol", symbolName,
 			"requested", transMode.String(),
@@ -491,16 +484,13 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 	committed := make([]uint32, 0, 1)
 	defer func() { sess.endSubscribe(ctx, subTok, committed) }()
 
-	if err := sess.requireClient(); err != nil {
-		return 0, err
-	}
 	handle, err := sess.client.Load().AddDeviceNotification(ctx,
 		uint32(GroupSymbolValueByHandle),
 		symbol.Handle,
 		symbol.Length,
 		actualMode,
 		maxDelay,
-		cycleField)
+		cycleTime)
 	if err != nil {
 		// Online-change detection: the request carried a cached handle, so a
 		// stale-cache code means it is dead. On TC3 a runtime restart answers 0x710
@@ -637,6 +627,13 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 	var requests []SumNotificationRequest
 	batchSeen := make(map[string]struct{}, len(configs))
 
+	names := make([]string, 0, len(configs))
+	for _, cfg := range configs {
+		if _, dup := existing[symbolKey(cfg.SymbolName)]; !dup {
+			names = append(names, cfg.SymbolName)
+		}
+	}
+	sess.prefetchHandles(ctx, names)
 	for i, cfg := range configs {
 		key := symbolKey(cfg.SymbolName)
 		if _, dup := existing[key]; dup {
@@ -654,13 +651,14 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 		symbol, err := sess.getSymbol(ctx, cfg.SymbolName)
 		if err != nil {
 			results[i].Skipped = fmt.Errorf("resolve symbol %q: %w", cfg.SymbolName, err)
-			sess.logger.Error("error getting symbol for batch notification", "error", err, "symbol", cfg.SymbolName)
+			sess.logger.Debug("error getting symbol for batch notification", "error", err, "symbol", cfg.SymbolName)
 			continue
 		}
 		infos = append(infos, symbolInfo{configIndex: i, config: cfg, symbol: symbol})
 
-		actualMode, cycleField := notificationCycleField(cfg.TransmissionMode, symbol.ContextMask, cfg.CycleTime)
-		if actualMode != cfg.TransmissionMode {
+		actualMode := cfg.TransmissionMode
+		if (actualMode == TransModeServerCycle2 || actualMode == TransModeServerOnChange2) && symbol.ContextMask == 0 {
+			actualMode = downgradeTransMode(actualMode)
 			sess.logger.Warn("InContext mode not available for symbol (ContextMask=0), falling back",
 				"symbol", cfg.SymbolName,
 				"requested", cfg.TransmissionMode.String(),
@@ -674,7 +672,7 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 			Length:           symbol.Length,
 			TransmissionMode: actualMode,
 			MaxDelay:         cfg.MaxDelay,
-			CycleTime:        cycleField,
+			CycleTime:        cfg.CycleTime,
 		})
 	}
 
@@ -707,7 +705,6 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 	// whole batch becoming recognisable at the end. Called synchronously on
 	// this goroutine, so results/committed need no extra guarding.
 	onItem := func(i int, r SumNotificationResult) {
-		sess.subscribeProgress(subTok)
 		if i < 0 || i >= len(infos) {
 			// Defensive: the index crosses a layer boundary. One bad index would
 			// otherwise panic inside the RPC call.
@@ -835,9 +832,6 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 	}
 	defer settle()
 
-	if err := sess.requireClient(); err != nil {
-		return results, err
-	}
 	subResults, err := sess.client.Load().sumAddDeviceNotificationFunc(ctx, requests, onItem)
 	if err != nil {
 		// Transport-aborted batch: every entry that was about to be sent must

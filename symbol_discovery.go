@@ -74,9 +74,6 @@ func (sess *Session) ListSymbols() (map[string]SymbolView, error) {
 // which may cause real-time jitter on the PLC. For large programs, consider
 // LoadSymbolsSlow() instead.
 func (sess *Session) LoadSymbols(ctx context.Context) error {
-	if err := sess.requireClient(); err != nil {
-		return err
-	}
 	// Refuse outside RUN rather than produce a misleading failure: in CONFIG the
 	// runtime port does not exist, so this cannot succeed, and the PLC's answer is
 	// an AMS "port not found" rather than anything about symbols. Permits when no
@@ -121,9 +118,6 @@ func (cfg *SlowDiscoveryConfig) applyDefaults() {
 // If the PLC does not support offset-based chunked reads, it falls back
 // to downloading each table in a single request with a delay between them.
 func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfig) error {
-	if err := sess.requireClient(); err != nil {
-		return err
-	}
 	// Gated like LoadSymbols: which discovery mode a caller picked should not change
 	// whether a PLC in CONFIG produces a clear refusal or an obscure AMS error. The
 	// unexported loadSymbols stays ungated on purpose — the reconnect loop calls it
@@ -200,6 +194,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	// Step 5: Store results
 	sess.cache.lock.Lock()
 	sess.cache.datatypes = datatypes
+	sess.cache.missingTypes = nil
 	// Stamp the session's logger onto every symbol as the cache takes ownership,
 	// so records produced later while parsing or serialising them reach the
 	// caller's handler instead of stderr. See symbol.logger.
@@ -315,9 +310,6 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 
 	if ok {
 		if needHandle {
-			if err := sess.requireClient(); err != nil {
-				return nil, err
-			}
 			// Network I/O must happen outside the lock to avoid deadlock
 			// with handleNotification which also acquires cache.lock.
 			handle, err := sess.client.Load().GetHandleByName(ctx, symbolName)
@@ -363,9 +355,6 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	}
 
 	// On-demand resolution: query the PLC for this specific symbol
-	if err := sess.requireClient(); err != nil {
-		return nil, err
-	}
 	sym, err := sess.client.Load().GetSymbolInfoByName(ctx, symbolName)
 	if err != nil {
 		return nil, fmt.Errorf("symbol %q not found and on-demand lookup failed: %w", symbolName, err)
@@ -394,6 +383,7 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	sess.cache.symbols[symbolKey(symbolName)] = sym
 	sess.cache.onDemandSymbols[symbolKey(symbolName)] = true
 	sess.cache.lock.Unlock()
+	sess.ensureTypes(ctx, []*symbol{sym})
 
 	// Debug, not Info: one record per symbol per resolution. A consumer with 40
 	// symbols got 40 of these against a handful of lines that actually describe the
@@ -425,6 +415,12 @@ func (c *Client) GetSymbolInfoByName(ctx context.Context, symbolName string) (*s
 	if err != nil {
 		return nil, fmt.Errorf("GetSymbolInfoByName(%s) failed: %w", symbolName, err)
 	}
+	return parseSymbolInfo(resp, symbolName)
+}
+
+// parseSymbolInfo decodes one 0xF009 answer. Names are read by their declared
+// length, so the garbage TC2 2.11 leaves where the terminating NUL belongs is skipped.
+func parseSymbolInfo(resp []byte, symbolName string) (*symbol, error) {
 	buff := bytes.NewBuffer(resp)
 	entry := symbolEntry{}
 	if err := binary.Read(buff, binary.LittleEndian, &entry); err != nil {
@@ -462,9 +458,8 @@ func (c *Client) GetSymbolInfoByName(ctx context.Context, symbolName string) (*s
 	}, nil
 }
 
-// GetHandleByName resolves a symbol name to its PLC-side handle. Wire RPC;
-// no cache. The handle is valid until the TCP transport drops or until
-// the caller releases it via ReleaseHandle.
+// GetHandleByName resolves a symbol name to its PLC-side handle; no cache. Handles
+// are reference counted per name and outlive the connection: release each lookup.
 func (c *Client) GetHandleByName(ctx context.Context, symbolName string) (uint32, error) {
 	resp, err := c.WriteRead(ctx, uint32(GroupSymbolHandleByName), 0, 4, append([]byte(symbolName), 0))
 	if err != nil {
@@ -550,9 +545,6 @@ func (c *Client) GetSymbolVersion(ctx context.Context) (uint8, error) {
 // CheckSymbolVersion compares the current PLC symbol version against the stored version.
 // Returns true if the version has changed.
 func (sess *Session) CheckSymbolVersion(ctx context.Context) (changed bool, err error) {
-	if err := sess.requireClient(); err != nil {
-		return false, err
-	}
 	version, err := sess.client.Load().GetSymbolVersion(ctx)
 	if err != nil {
 		return false, err
@@ -572,9 +564,6 @@ func (sess *Session) CheckSymbolVersion(ctx context.Context) (changed bool, err 
 // RefreshSymbols reloads the symbol table if the symbol version has changed.
 // It releases old handles, reloads symbol/datatype tables, and re-acquires handles for active symbols.
 func (sess *Session) RefreshSymbols(ctx context.Context) error {
-	if err := sess.requireClient(); err != nil {
-		return err
-	}
 	changed, err := sess.CheckSymbolVersion(ctx)
 	if err != nil {
 		return err
@@ -621,9 +610,6 @@ func (sess *Session) RefreshSymbols(ctx context.Context) error {
 // After calling this, BrowseSymbols() can list root symbols and navigate by prefix.
 // To also expand struct/array children, call LoadDataTypes() afterwards.
 func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig) error {
-	if err := sess.requireClient(); err != nil {
-		return err
-	}
 	cfg.applyDefaults()
 
 	// Read symbol version
@@ -692,9 +678,6 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 // After calling this along with LoadSymbolList(), struct/array children can be
 // browsed and expanded via BrowseSymbols().
 func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig) error {
-	if err := sess.requireClient(); err != nil {
-		return err
-	}
 	cfg.applyDefaults()
 
 	// Get upload info
@@ -728,6 +711,7 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 
 	sess.cache.lock.Lock()
 	sess.cache.datatypes = datatypes
+	sess.cache.missingTypes = nil
 	sess.cache.datatypesLoaded = true
 
 	// If symbols were already loaded, retroactively expand children

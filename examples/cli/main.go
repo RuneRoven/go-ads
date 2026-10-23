@@ -20,12 +20,18 @@
 //	ADS_ROUTE_USER    optional — register route on PLC if set
 //	ADS_ROUTE_PASS    optional — paired with ADS_ROUTE_USER
 //	ADS_ROUTE_NAME    optional — route display name (default: go-ads-example)
+//	ADS_LOAD_SYMBOLS  "on" loads the whole symbol table at start (default: on demand)
+//	ADS_BATCH_HANDLES "off" resolves names one request at a time (default: batched)
+//
+// Session tuning (ADS_SILENCE_TIMEOUT, ADS_HEARTBEAT_RECOVERY, ADS_STATE_WATCH)
+// is described in README.md.
 package main
 
 import (
 	"bufio"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -64,34 +70,67 @@ func run() int {
 			logger.Error("client demo failed", "error", err)
 			return 1
 		}
+	default:
+		for _, d := range extraDemos {
+			if d.key != mode {
+				continue
+			}
+			if err := d.run(ctx, logger); err != nil {
+				logger.Error(d.key+" demo failed", "error", err)
+				return 1
+			}
+		}
 	}
 	return 0
 }
 
+// extraDemo is a demo compiled in by a build tag; it adds itself to extraDemos.
+type extraDemo struct {
+	key, label string
+	run        func(context.Context, *slog.Logger) error
+}
+
+var extraDemos []extraDemo
+
 // selectMode prompts the user to pick a demo. Honours ADS_DEMO=session|client
-// to skip the prompt for scripted runs.
+// (or an extra demo's key) to skip the prompt for scripted runs.
 func selectMode() string {
-	if v := strings.ToLower(os.Getenv("ADS_DEMO")); v == "session" || v == "client" {
+	v := strings.ToLower(os.Getenv("ADS_DEMO"))
+	if v == "session" || v == "client" {
 		return v
+	}
+	for _, d := range extraDemos {
+		if v == d.key {
+			return v
+		}
 	}
 	fmt.Println("go-ads example CLI")
 	fmt.Println()
-	fmt.Println("  1) Session demo — managed wrapper (cache, auto-reconnect, REPL)")
-	fmt.Println("  2) Client demo  — raw RPC (no cache, no reconnect)")
+	fmt.Println("  1) Session demo     — managed wrapper (cache, auto-reconnect, REPL)")
+	fmt.Println("  2) Client demo      — raw RPC (no cache, no reconnect)")
+	for i, d := range extraDemos {
+		fmt.Printf("  %d) %s\n", i+3, d.label)
+	}
 	fmt.Println()
-	fmt.Print("Select [1/2]: ")
+	fmt.Print("Select: ")
 	r := bufio.NewReader(os.Stdin)
 	line, err := r.ReadString('\n')
 	if err != nil {
 		fmt.Println("read error:", err)
 		os.Exit(1)
 	}
-	switch strings.TrimSpace(line) {
+	choice := strings.TrimSpace(line)
+	switch choice {
 	case "1", "session", "s":
 		return "session"
 	case "2", "client", "c":
 		return "client"
 	default:
+		for i, d := range extraDemos {
+			if choice == strconv.Itoa(i+3) || choice == d.key {
+				return d.key
+			}
+		}
 		fmt.Println("unknown selection")
 		os.Exit(1)
 		return ""
@@ -131,6 +170,34 @@ func runSessionDemo(ctx context.Context, logger *slog.Logger) error {
 		}),
 		ads.WithRequestTimeout(5 * time.Second),
 	}
+
+	// How long subscriptions may be quiet before the session treats them as dead;
+	// the duration form of WithNotificationHeartbeat's "missed" argument.
+	if d := getEnvDurationOrDefault("ADS_SILENCE_TIMEOUT", 0); d > 0 {
+		opts = append(opts, ads.WithNotificationSilenceTimeout(d))
+		fmt.Printf("[session] notification silence timeout %v\n", d)
+	}
+	// What happens when that silence runs out: re-subscribe at once (default),
+	// wait for a second silent window (confirm), or only report (observe).
+	switch strings.ToLower(os.Getenv("ADS_HEARTBEAT_RECOVERY")) {
+	case "confirm":
+		opts = append(opts, ads.WithHeartbeatRecovery(ads.HeartbeatRecoveryConfirm))
+		fmt.Println("[session] heartbeat recovery: confirm (two silent windows before re-subscribing)")
+	case "observe":
+		opts = append(opts, ads.WithHeartbeatRecovery(ads.HeartbeatRecoveryObserve))
+		fmt.Println("[session] heartbeat recovery: observe (report only; this demo will not re-subscribe)")
+	case "", "immediate":
+		// library default
+	default:
+		fmt.Printf("[session] unknown ADS_HEARTBEAT_RECOVERY=%q, using the default\n", os.Getenv("ADS_HEARTBEAT_RECOVERY"))
+	}
+	if o := stateWatchOption(); o != nil {
+		opts = append(opts, o)
+	}
+	if strings.EqualFold(os.Getenv("ADS_BATCH_HANDLES"), "off") {
+		opts = append(opts, ads.WithoutBatchHandleAcquisition())
+		fmt.Println("[session] batched handle acquisition off: one request per name")
+	}
 	if routeUser != "" {
 		opts = append(opts, ads.WithRoute(routeName, routeUser, routePass))
 	}
@@ -154,17 +221,21 @@ func runSessionDemo(ctx context.Context, logger *slog.Logger) error {
 	defer sess.Close()
 
 	if err := sess.Connect(ctx); err != nil {
+		// Branch on the verdict, not the message: never served points at route,
+		// NetID or port; dropped after serving means the route was fine.
+		switch {
+		case errors.Is(err, ads.ErrEstablishedDropped):
+			fmt.Println("[session] the connection was serving and then dropped — not a route problem")
+		case errors.Is(err, ads.ErrRouteNotServed):
+			fmt.Println("[session] the PLC never served this connection — check route, NetID, credentials and AMS port")
+		}
 		return fmt.Errorf("connect: %w", err)
 	}
 	fmt.Printf("[session] connected plc=%s ams=%s\n", ip, targetAMS)
 
-	if err := sess.LoadSymbols(ctx); err != nil {
-		// Non-fatal: REPL can still operate via on-demand handle resolve.
-		fmt.Printf("[session] LoadSymbols failed: %v (continuing — on-demand resolve still works)\n", err)
-	} else {
-		syms, _ := sess.ListSymbols()
-		fmt.Printf("[session] symbol cache loaded (%d symbols)\n", len(syms))
-	}
+	// Without the table, names and datatypes resolve on demand, in batches, the
+	// first time they are used; list and browse need the table.
+	startSymbols(ctx, sess)
 
 	r := &repl{
 		sess:    sess,
@@ -191,6 +262,40 @@ func runSessionDemo(ctx context.Context, logger *slog.Logger) error {
 	close(updates)
 	<-notifyDone
 	return nil
+}
+
+// stateWatchOption: the runtime-state (RUN/CONFIG) poll, independent of the
+// heartbeat; faster, slower, or off. Nil keeps the library default.
+func stateWatchOption() ads.SessionOption {
+	v := os.Getenv("ADS_STATE_WATCH")
+	if strings.EqualFold(v, "off") {
+		fmt.Println("[session] runtime state watch disabled")
+		return ads.WithoutRuntimeStateWatch()
+	}
+	d := getEnvDurationOrDefault("ADS_STATE_WATCH", 0)
+	if d <= 0 {
+		return nil
+	}
+	fmt.Printf("[session] runtime state watch every %v\n", d)
+	return ads.WithRuntimeStateWatch(d)
+}
+
+func startSymbols(ctx context.Context, sess *ads.Session) {
+	if !strings.EqualFold(os.Getenv("ADS_LOAD_SYMBOLS"), "on") {
+		fmt.Println("[session] symbols resolve on demand; 'load' fetches the table for list and browse")
+		return
+	}
+	loadTable(ctx, sess)
+}
+
+func loadTable(ctx context.Context, sess *ads.Session) {
+	t0 := time.Now()
+	if err := sess.LoadSymbols(ctx); err != nil {
+		fmt.Printf("[session] LoadSymbols failed: %v (on-demand resolve still works)\n", err)
+		return
+	}
+	syms, _ := sess.ListSymbols()
+	fmt.Printf("[session] symbol table loaded (%d symbols, %s)\n", len(syms), time.Since(t0).Round(time.Millisecond))
 }
 
 func (r *repl) notifyLoop(done chan struct{}) {
@@ -246,6 +351,8 @@ func (r *repl) loop() {
 			r.cmdSub(args)
 		case "unsub":
 			r.cmdUnsub(args)
+		case "load":
+			loadTable(r.ctx, r.sess)
 		case "reload":
 			r.cmdReload()
 		case "slow-load":
@@ -260,11 +367,13 @@ func printHelp() {
 	fmt.Println("Commands:")
 	fmt.Println("  list [prefix]              List cached symbols (optionally filtered)")
 	fmt.Println("  browse [path]              Browse symbol hierarchy at path (default: root)")
-	fmt.Println("  read <symbol>              Read symbol value (cache-aware)")
-	fmt.Println("  write <symbol> <value>     Write value to symbol (library auto-parses)")
+	fmt.Println("  read <symbol> [symbol...]  Read values; several names go in one batch")
+	fmt.Println("  write <symbol> <value>     Write value to symbol (structs and arrays as JSON)")
+	fmt.Println("  write <sym>=<val> ...      Write several values in one batch")
 	fmt.Println("  info <symbol>              Show DataType/Length/Group/Offset/Comment")
-	fmt.Println("  sub <symbol>               Subscribe to symbol on-change notifications")
+	fmt.Println("  sub <symbol> [symbol...]   Subscribe to on-change notifications, batched")
 	fmt.Println("  unsub <handle>             Delete notification by handle")
+	fmt.Println("  load                       Load the whole symbol table (LoadSymbols)")
 	fmt.Println("  reload                     RefreshSymbols (manual reload if version changed)")
 	fmt.Println("  slow-load [chunk] [delay]  Reload via chunked download (default: 4096 bytes, 100ms)")
 	fmt.Println("  state                      Show session state + cache + subscription counts")
@@ -274,10 +383,13 @@ func printHelp() {
 }
 
 func (r *repl) cmdState() {
-	syms, _ := r.sess.ListSymbols()
 	fmt.Printf("  IsClosed:       %v\n", r.sess.IsClosed())
 	fmt.Printf("  IsDisconnected: %v\n", r.sess.IsDisconnected())
-	fmt.Printf("  cached symbols: %d\n", len(syms))
+	table := "not loaded (on demand; 'load' fetches it)"
+	if syms, err := r.sess.ListSymbols(); err == nil {
+		table = fmt.Sprintf("%d symbols", len(syms))
+	}
+	fmt.Printf("  symbol table:   %s\n", table)
 	fmt.Printf("  active subs:    %d\n", len(r.subs))
 	if len(r.subs) > 0 {
 		// Stable order for readable output.
@@ -342,21 +454,44 @@ func (r *repl) cmdBrowse(args []string) {
 
 func (r *repl) cmdRead(args []string) {
 	if len(args) < 1 {
-		fmt.Println("  usage: read <symbol>")
+		fmt.Println("  usage: read <symbol> [symbol...]")
 		return
 	}
-	name := args[0]
-	v, err := r.sess.ReadFromSymbol(r.ctx, name)
-	if err != nil {
+	t0 := time.Now()
+	vals, err := r.sess.ReadMultipleSymbols(r.ctx, args)
+	var be *ads.BatchError
+	if err != nil && !errors.As(err, &be) {
 		fmt.Printf("  error: %v\n", err)
 		return
 	}
-	fmt.Printf("  %s = %s\n", name, v)
+	for _, name := range args {
+		if v, ok := vals[name]; ok {
+			fmt.Printf("  %s = %s\n", name, v)
+		}
+	}
+	printBatchFailures(be)
+	if len(args) > 1 {
+		fmt.Printf("  (%d names in %s)\n", len(args), time.Since(t0).Round(time.Millisecond))
+	}
+}
+
+// printBatchFailures lists the items of a batch call that produced no value.
+func printBatchFailures(be *ads.BatchError) {
+	if be == nil {
+		return
+	}
+	for _, it := range be.Items {
+		fmt.Printf("  failed: %s\n", it)
+	}
 }
 
 func (r *repl) cmdWrite(args []string) {
+	if len(args) >= 1 && strings.Contains(args[0], "=") {
+		r.cmdWriteMany(args)
+		return
+	}
 	if len(args) < 2 {
-		fmt.Println("  usage: write <symbol> <value>")
+		fmt.Println("  usage: write <symbol> <value>  |  write <sym>=<val> ...")
 		return
 	}
 	name := args[0]
@@ -371,6 +506,30 @@ func (r *repl) cmdWrite(args []string) {
 	if back, err := r.sess.ReadFromSymbol(r.ctx, name); err == nil {
 		fmt.Printf("  confirmed: %s = %s\n", name, back)
 	}
+}
+
+func (r *repl) cmdWriteMany(args []string) {
+	values := make(map[string]string, len(args))
+	for _, a := range args {
+		name, value, ok := strings.Cut(a, "=")
+		if !ok || name == "" {
+			fmt.Printf("  bad pair %q, want <symbol>=<value>\n", a)
+			return
+		}
+		values[name] = value
+	}
+	codes, err := r.sess.WriteMultipleSymbols(r.ctx, values)
+	var be *ads.BatchError
+	if err != nil && !errors.As(err, &be) {
+		fmt.Printf("  error: %v\n", err)
+		return
+	}
+	for name, code := range codes {
+		if code == ads.ReturnCodeNoErrors {
+			fmt.Printf("  wrote %s = %s\n", name, values[name])
+		}
+	}
+	printBatchFailures(be)
 }
 
 func (r *repl) cmdInfo(args []string) {
@@ -398,24 +557,35 @@ func (r *repl) cmdInfo(args []string) {
 
 func (r *repl) cmdSub(args []string) {
 	if len(args) < 1 {
-		fmt.Println("  usage: sub <symbol>")
+		fmt.Println("  usage: sub <symbol> [symbol...]")
 		return
 	}
-	name := args[0]
-	h, err := r.sess.AddSymbolNotification(
-		r.ctx,
-		name,
-		100*time.Millisecond,
-		100*time.Millisecond,
-		ads.TransModeServerOnChange,
-		r.updates,
-	)
+	cfgs := make([]ads.NotificationConfig, 0, len(args))
+	for _, name := range args {
+		cfgs = append(cfgs, ads.NotificationConfig{
+			SymbolName:       name,
+			MaxDelay:         100 * time.Millisecond,
+			CycleTime:        100 * time.Millisecond,
+			TransmissionMode: ads.TransModeServerOnChange,
+		})
+	}
+	results, err := r.sess.AddSymbolNotifications(r.ctx, cfgs, r.updates)
 	if err != nil {
 		fmt.Printf("  error: %v\n", err)
 		return
 	}
-	r.subs[h] = name
-	fmt.Printf("  subscribed: symbol=%s handle=%d\n", name, h)
+	for i, res := range results {
+		name := cfgs[i].SymbolName
+		switch {
+		case res.Skipped != nil:
+			fmt.Printf("  failed: %s (%v)\n", name, res.Skipped)
+		case res.Error != ads.ReturnCodeNoErrors:
+			fmt.Printf("  failed: %s (code 0x%X)\n", name, uint32(res.Error))
+		default:
+			r.subs[res.Handle] = name
+			fmt.Printf("  subscribed: symbol=%s handle=%d\n", name, res.Handle)
+		}
+	}
 }
 
 func (r *repl) cmdUnsub(args []string) {
@@ -619,6 +789,19 @@ func readEnv() (ip, targetAMS string, targetPort int, localAMS string, localPort
 func getEnvOrDefault(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return def
+}
+
+// getEnvDurationOrDefault reads a Go duration ("30s", "2m"). An unparseable value
+// falls back to the default rather than failing the demo: this is an example, and
+// a typo in an optional knob should not stop it connecting.
+func getEnvDurationOrDefault(key string, def time.Duration) time.Duration {
+	if v := os.Getenv(key); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+		fmt.Printf("[session] %s=%q is not a duration, using %v\n", key, os.Getenv(key), def)
 	}
 	return def
 }

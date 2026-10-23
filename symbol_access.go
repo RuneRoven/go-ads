@@ -10,9 +10,6 @@ import (
 // WriteToSymbol writes a value to a PLC symbol by name (handle resolved
 // on-demand and cached).
 func (sess *Session) WriteToSymbol(ctx context.Context, symbolName string, value string) error {
-	if err := sess.requireClient(); err != nil {
-		return err
-	}
 	return sess.writeToSymbolRetry(ctx, symbolName, value, 1)
 }
 
@@ -74,9 +71,6 @@ func (sess *Session) writeToSymbolRetry(ctx context.Context, symbolName string, 
 // ReadFromSymbol reads a PLC symbol by name and returns its stringified
 // value (handle resolved on-demand and cached).
 func (sess *Session) ReadFromSymbol(ctx context.Context, symbolName string) (string, error) {
-	if err := sess.requireClient(); err != nil {
-		return "", err
-	}
 	return sess.readFromSymbolRetry(ctx, symbolName, 1)
 }
 
@@ -177,9 +171,6 @@ func symbolSumAddress(sym *symbol) (group, offset uint32) {
 // leaves thirty-nine present. Any other error means the transport failed and no
 // outcome is known. Reading none returns nil, nil.
 func (sess *Session) ReadMultipleSymbols(ctx context.Context, names []string) (map[string]string, error) {
-	if err := sess.requireClient(); err != nil {
-		return nil, err
-	}
 	return sess.readMultipleSymbolsRetry(ctx, names, 1)
 }
 
@@ -203,10 +194,11 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 	// out in a single *BatchError so a dropped name is never silent.
 	var failed []BatchItemError
 
+	sess.prefetchHandles(ctx, names)
 	for _, name := range names {
 		symbol, err := sess.getSymbol(ctx, name)
 		if err != nil {
-			sess.logger.Error("error getting symbol for batch read", "error", err, "symbol", name)
+			sess.logger.Debug("error getting symbol for batch read", "error", err, "symbol", name)
 			failed = append(failed, BatchItemError{
 				Symbol:  name,
 				Skipped: fmt.Errorf("%w: %w", ErrBatchSymbolUnresolved, err),
@@ -286,7 +278,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		}
 		value, err := live.parse(result.Data, 0, sess.cache.datatypes)
 		if err != nil {
-			sess.logger.Error("error parsing symbol in batch read", "error", err, "symbol", infos[i].name)
+			sess.logger.Debug("error parsing symbol in batch read", "error", err, "symbol", infos[i].name)
 			failed = append(failed, BatchItemError{
 				Symbol:  infos[i].name,
 				Skipped: fmt.Errorf("%w: %w", ErrBatchValueUnparsable, err),
@@ -318,9 +310,6 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 // library never sent it; any other error means the transport failed and no
 // outcome is known. Writing none returns nil, nil.
 func (sess *Session) WriteMultipleSymbols(ctx context.Context, values map[string]string) (map[string]ReturnCode, error) {
-	if err := sess.requireClient(); err != nil {
-		return nil, err
-	}
 	return sess.writeMultipleSymbolsRetry(ctx, values, 1)
 }
 
@@ -348,10 +337,15 @@ func (sess *Session) writeMultipleSymbolsRetry(ctx context.Context, values map[s
 	// success — the one finding in this API that can move a physical output.
 	var failed []BatchItemError
 
+	names := make([]string, 0, len(values))
+	for name := range values {
+		names = append(names, name)
+	}
+	sess.prefetchHandles(ctx, names)
 	for name, value := range values {
 		symbol, err := sess.getSymbol(ctx, name)
 		if err != nil {
-			sess.logger.Error("error getting symbol for batch write", "error", err, "symbol", name)
+			sess.logger.Debug("error getting symbol for batch write", "error", err, "symbol", name)
 			failed = append(failed, BatchItemError{
 				Symbol:  name,
 				Skipped: fmt.Errorf("%w: %w", ErrBatchSymbolUnresolved, err),
@@ -361,7 +355,7 @@ func (sess *Session) writeMultipleSymbolsRetry(ctx context.Context, values map[s
 
 		data, err := symbol.writeToNode(value, datatypes)
 		if err != nil {
-			sess.logger.Error("error serializing symbol for batch write", "error", err, "symbol", name)
+			sess.logger.Debug("error serializing symbol for batch write", "error", err, "symbol", name)
 			failed = append(failed, BatchItemError{
 				Symbol:  name,
 				Skipped: fmt.Errorf("%w: %w", ErrBatchValueUnserializable, err),

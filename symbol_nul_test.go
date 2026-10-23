@@ -145,3 +145,74 @@ func TestAddSymbolNotification_TC211NulName_DeliversSamples(t *testing.T) {
 		t.Fatal("sample dropped: no update delivered")
 	}
 }
+
+// The batched resolution path must cut the NUL TC2 2.11 counts into NameLength,
+// or notifications for struct members and array elements are dropped again.
+func TestPrefetch_TC211NulCountedInName_BatchPath(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	replies := map[string][]byte{
+		".stmachinestatus.stmotor1.fspeed": mustHex(t, tc211StructMemberReply),
+		".ancounters[1]":                   mustHex(t, tc211ArrayElementReply),
+	}
+	handles := map[string]uint32{".stmachinestatus.stmotor1.fspeed": 0x501, ".ancounters[1]": 0x502}
+	srv.onSumReadWrite(func(count uint32, req []byte) (ReturnCode, []byte) {
+		items := decodeHandleBatchRequest(t, count, req)
+		codes := make([]ReturnCode, len(items))
+		data := make([][]byte, len(items))
+		for i, it := range items {
+			name := strings.ToLower(string(it.payload[:len(it.payload)-1]))
+			switch it.group {
+			case uint32(GroupSymbolInfoByNameEx):
+				data[i] = replies[name]
+			case uint32(GroupSymbolHandleByName):
+				data[i] = buildHandlePayload(handles[name])
+			default:
+				codes[i] = ReturnCodeDeviceServiceNotSupported
+			}
+		}
+		return ReturnCodeNoErrors, buildSumRWResponse(codes, data)
+	})
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		n := len(req) / 40
+		resp := make([]byte, 8*n)
+		for i := 0; i < n; i++ {
+			binary.LittleEndian.PutUint32(resp[i*8+4:], 0x9100+uint32(i))
+		}
+		return resp
+	})
+	sess, client := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	client.SetNotificationHandler(sess.handleNotification)
+	ctx := context.Background()
+
+	names := []string{".stMachineStatus.stMotor1.fSpeed", ".anCounters[1]"}
+	ch := make(chan *Update, 4)
+	results, err := sess.AddSymbolNotifications(ctx, []NotificationConfig{
+		{SymbolName: names[0], TransmissionMode: TransModeServerOnChange},
+		{SymbolName: names[1], TransmissionMode: TransModeServerOnChange},
+	}, ch)
+	if err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	sess.cache.lock.Lock()
+	for _, n := range names {
+		if sym := sess.cache.symbols[symbolKey(n)]; sym == nil || strings.ContainsRune(sym.FullName, 0) {
+			t.Errorf("%s cached as %+v, want a FullName without NUL", n, sym)
+		}
+	}
+	sess.cache.lock.Unlock()
+
+	sample := make([]byte, 8)
+	binary.LittleEndian.PutUint64(sample, math.Float64bits(12.5))
+	if err := sess.drivePacket(ctx, buildNotificationPacket(results[0].Handle, 0, sample)); err != nil {
+		t.Fatalf("drivePacket: %v", err)
+	}
+	select {
+	case u := <-ch:
+		if strings.ContainsRune(u.Variable, 0) || u.Value != "12.5" {
+			t.Errorf("update Variable=%q Value=%q, want a clean name and 12.5", u.Variable, u.Value)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no update for the struct member: the NUL bug is back on the batch path")
+	}
+}
