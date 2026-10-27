@@ -23,6 +23,8 @@ type activeNotification struct {
 	Ch  chan<- *Update
 	// order serializes delivery on this handle; set on first dispatch.
 	order *handleOrder
+	// rate counts this subscription's samples across re-subscribes.
+	rate *symbolRate
 }
 
 // handleOrder makes the stamp check and the send for one handle a single step,
@@ -36,6 +38,8 @@ type handleOrder struct {
 type notificationManager struct {
 	lock                sync.Mutex
 	activeNotifications map[uint32]activeNotification
+	// rates outlive handles: one per subscribed symbol, keyed like configsByKey.
+	rates map[string]*symbolRate
 	// pending holds the resubscribe-aware copy of every active user
 	// subscription. Internal type — exposed via NotificationConfig in public
 	// API. configsByKey mirrors pending for O(1) duplicate-subscribe probes
@@ -54,10 +58,11 @@ type notificationManager struct {
 	// is in flight; openSubscribes answers that.
 	lastSubscribeNs atomic.Int64
 
-	// Each in-flight subscribe with the time it began, so each is bounded by its own
-	// age. A shared counter plus one timestamp could not express this: the pair was
-	// not atomic, and one slot recorded when the last quiet period ended rather than
-	// when anything in flight began. Lock order: openMu then earlyMu, never reverse.
+	// Each in-flight subscribe with the time it began or last completed an Add, so
+	// each is bounded by its own progress. A shared counter plus one timestamp could
+	// not express this: the pair was not atomic, and one slot recorded when the last
+	// quiet period ended rather than when anything in flight began. Lock order:
+	// openMu then earlyMu, never reverse.
 	openMu             sync.Mutex
 	openSubscribes     map[subscribeToken]int64
 	nextSubscribeToken uint64
@@ -480,6 +485,7 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 			"using", actualMode.String(),
 			"flags", fmt.Sprintf("0x%04X", uint32(symbol.Flags)))
 	}
+	sess.checkNotificationCycles(ctx, []notifRequest{{mode: actualMode, cycle: cycleTime, ctxMask: symbol.ContextMask, name: symbolName}})
 
 	// Open the subscribe window BEFORE the RPC: the PLC-side handle exists as
 	// soon as Add returns, so a first sample can arrive before the commit
@@ -490,6 +496,9 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 	committed := make([]uint32, 0, 1)
 	defer func() { sess.endSubscribe(ctx, subTok, committed) }()
 
+	if err := sess.requireClient(); err != nil {
+		return 0, err
+	}
 	handle, err := sess.client.Load().AddDeviceNotification(ctx,
 		uint32(GroupSymbolValueByHandle),
 		symbol.Handle,
@@ -570,7 +579,12 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 		return 0, fmt.Errorf("symbol %q already has an active notification; delete it before re-subscribing", symbolName)
 	}
 	defer sess.notifications.lock.Unlock()
-	sess.notifications.activeNotifications[handle] = activeNotification{Sym: fresh, Ch: updateReceiver}
+	expected := sess.expectedInterval(notifRequest{mode: actualMode, cycle: cycleTime, ctxMask: fresh.ContextMask})
+	sess.notifications.activeNotifications[handle] = activeNotification{
+		Sym:  fresh,
+		Ch:   updateReceiver,
+		rate: sess.notifications.rateFor(symbolName, expected),
+	}
 	// The PLC gave us this handle, so it is part of what a healthy session holds.
 	sess.notifications.raiseRegistered()
 	committed = append(committed, handle)
@@ -587,12 +601,67 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 	return handle, nil
 }
 
-// AddSymbolNotifications subscribes several symbols in one round-trip, returning
-// results parallel to configs; a non-nil error means the batch never went at all.
-// Partial outcomes are normal. Skipped != nil means the library did not commit it
-// (match the ErrNotification* sentinels), otherwise Error is the PLC's verdict and
-// NoErrors means Handle is valid. Do not close ch while notifications are active.
+const (
+	// subscribeChunk is how many symbols one Add request carries at most; each
+	// chunk is committed, and streaming, before the next is sent.
+	subscribeChunk = 100
+	// subscribeChunkMin is the smallest chunk a slow PLC is shrunk to.
+	subscribeChunkMin = 25
+	// subscribeChunkSlow is how long a chunk may take before the next is halved.
+	subscribeChunkSlow = 2 * time.Second
+)
+
+// nextSubscribeChunk halves the chunk after a slow one, down to subscribeChunkMin.
+func nextSubscribeChunk(size int, took time.Duration) int {
+	if took <= subscribeChunkSlow {
+		return size
+	}
+	return max(subscribeChunkMin, size/2)
+}
+
+// AddSymbolNotifications subscribes several symbols, returning results parallel
+// to configs. Large batches go to the PLC in chunks of up to subscribeChunk, each
+// committed before the next, so a PLC that slows down still ends up with the
+// chunks it managed. A non-nil error means the rest was not attempted; their
+// results carry Skipped. Partial outcomes are normal. Skipped != nil means the
+// library did not commit it (match the ErrNotification* sentinels), otherwise
+// Error is the PLC's verdict and NoErrors means Handle is valid. Do not close ch
+// while notifications are active.
 func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []NotificationConfig, ch chan *Update) ([]SumNotificationResult, error) {
+	if len(configs) <= subscribeChunk {
+		return sess.addSymbolNotificationChunk(ctx, configs, ch)
+	}
+	results := make([]SumNotificationResult, 0, len(configs))
+	for start, size := 0, subscribeChunk; start < len(configs); {
+		end := min(start+size, len(configs))
+		began := time.Now()
+		res, err := sess.addSymbolNotificationChunk(ctx, configs[start:end], ch)
+		if err != nil {
+			if res == nil && start == 0 {
+				return nil, err // refused before anything went out, as for a single chunk
+			}
+			if res == nil {
+				res = make([]SumNotificationResult, end-start)
+				for i := range res {
+					res[i].Skipped = fmt.Errorf("%w: %w", ErrNotificationTransportFailure, err)
+				}
+			}
+			results = append(results, res...)
+			for range configs[end:] {
+				results = append(results, SumNotificationResult{Skipped: fmt.Errorf("not attempted after an earlier chunk failed: %w", err)})
+			}
+			return results, err
+		}
+		results = append(results, res...)
+		size = nextSubscribeChunk(size, time.Since(began))
+		start = end
+	}
+	return results, nil
+}
+
+// addSymbolNotificationChunk subscribes one chunk in one round-trip; see
+// AddSymbolNotifications for the meaning of the results.
+func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []NotificationConfig, ch chan *Update) ([]SumNotificationResult, error) {
 	// Refuse outside RUN rather than produce a misleading failure: in CONFIG the
 	// runtime port does not exist, so this cannot succeed, and the PLC's answer is
 	// an AMS "port not found" rather than anything about symbols. Permits when no
@@ -631,6 +700,7 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 	}
 	var infos []symbolInfo
 	var requests []SumNotificationRequest
+	var checks []notifRequest
 	batchSeen := make(map[string]struct{}, len(configs))
 
 	names := make([]string, 0, len(configs))
@@ -671,6 +741,7 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 				"flags", fmt.Sprintf("0x%04X", uint32(symbol.Flags)))
 		}
 
+		checks = append(checks, notifRequest{mode: actualMode, cycle: cfg.CycleTime, ctxMask: symbol.ContextMask, name: cfg.SymbolName})
 		requests = append(requests, SumNotificationRequest{
 			Group:            uint32(GroupSymbolValueByHandle),
 			Offset:           symbol.Handle,
@@ -684,6 +755,7 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 	if len(requests) == 0 {
 		return results, nil
 	}
+	sess.checkNotificationCycles(ctx, checks)
 
 	// Open the subscribe window BEFORE the batch RPC. This matters far more
 	// here than in the single-symbol path: on a PLC without sum-command
@@ -710,6 +782,7 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 	// whole batch becoming recognisable at the end. Called synchronously on
 	// this goroutine, so results/committed need no extra guarding.
 	onItem := func(i int, r SumNotificationResult) {
+		sess.subscribeProgress(subTok)
 		if i < 0 || i >= len(infos) {
 			// Defensive: the index crosses a layer boundary. One bad index would
 			// otherwise panic inside the RPC call.
@@ -837,6 +910,9 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 	}
 	defer settle()
 
+	if err := sess.requireClient(); err != nil {
+		return results, err
+	}
 	subResults, err := sess.client.Load().sumAddDeviceNotificationFunc(ctx, requests, onItem)
 	if err != nil {
 		// Transport-aborted batch: every entry that was about to be sent must
@@ -914,7 +990,13 @@ func (sess *Session) commitNotification(cfg NotificationConfig, handle uint32, c
 		return fmt.Errorf("symbol %q subscribed concurrently during batch: %w", cfg.SymbolName, ErrNotificationDuplicate)
 	}
 
-	sess.notifications.activeNotifications[handle] = activeNotification{Sym: fresh, Ch: ch}
+	mode, _ := notificationCycleField(cfg.TransmissionMode, fresh.ContextMask, cfg.CycleTime)
+	expected := sess.expectedInterval(notifRequest{mode: mode, cycle: cfg.CycleTime, ctxMask: fresh.ContextMask})
+	sess.notifications.activeNotifications[handle] = activeNotification{
+		Sym:  fresh,
+		Ch:   ch,
+		rate: sess.notifications.rateFor(cfg.SymbolName, expected),
+	}
 	// Same as the single-subscribe site: this is what a healthy session holds.
 	// Missing it here made the gap check inert for every batch subscriber, which
 	// is how the plugin subscribes -- caught on hardware, want=0 have=1.
@@ -934,6 +1016,7 @@ func (sess *Session) removeNotificationConfig(symbolName string) {
 		return
 	}
 	delete(sess.notifications.configsByKey, key)
+	delete(sess.notifications.rates, key)
 	for i, entry := range sess.notifications.pending {
 		if strings.EqualFold(entry.Config.SymbolName, symbolName) {
 			sess.notifications.pending = append(sess.notifications.pending[:i], sess.notifications.pending[i+1:]...)

@@ -282,6 +282,9 @@ func (sess *Session) prefetchHandles(ctx context.Context, names []string) {
 	sess.cache.lock.Unlock()
 
 	c := sess.client.Load()
+	if c == nil {
+		return // not connected: the per-symbol path reports it
+	}
 	var orphans []uint32
 	// One name gains nothing from a handle-only batch; an unknown one saves a
 	// round-trip even alone (info and handle in one request).

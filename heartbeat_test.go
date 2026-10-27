@@ -1938,3 +1938,72 @@ func TestRegisteredBaseline_LowersWhenSymbolsAreGone(t *testing.T) {
 		t.Errorf("lowerRegisteredTo raised the baseline to %d", want)
 	}
 }
+
+// A recovery that is followed by another failure before delivery has stayed
+// healthy is a flapping PLC: the backoff must keep growing, not restart.
+func TestRecoveryStreak_FlappingKeepsBackingOff(t *testing.T) {
+	r := recoveryStreak{stableTicks: 4}
+	for want := 1; want <= 3; want++ {
+		r.attempt() // a recovery that "succeeds"
+		r.healthyTick()
+		r.healthyTick() // alive for less than stableTicks
+		r.unhealthyTick()
+		if r.failures != want {
+			t.Fatalf("after %d flaps failures=%d, want %d", want, r.failures, want)
+		}
+	}
+	for range 4 {
+		r.healthyTick()
+	}
+	if r.failures != 0 {
+		t.Errorf("failures=%d after a stable stretch, want 0", r.failures)
+	}
+	if got := heartbeatAllowedTicks(5, 3, 2*time.Second); got != 15 {
+		t.Errorf("allowed ticks after 3 flaps = %d, want the cap 15", got)
+	}
+}
+
+// A subscribe in flight owns the subscription set: the watcher must not
+// re-subscribe underneath it, and must do so once it has finished.
+func TestHeartbeat_WaitsForAnInFlightSubscribe(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var adds atomic.Int32
+	var nextHandle atomic.Uint32
+	nextHandle.Store(0x900)
+	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
+		adds.Add(1)
+		return addNotifResponse{Handle: nextHandle.Add(1)}
+	})
+	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
+
+	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(150*time.Millisecond, 3))
+	c.SetNotificationHandler(sess.handleNotification)
+	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+		t.Fatal("could not force the sum commands into the unsupported state")
+	}
+	preSeedTypedSymbol(sess, "MAIN.beat", 0xF300)
+	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.beat", 0, 0,
+		TransModeServerOnChange, make(chan *Update, 16)); err != nil {
+		t.Fatalf("AddSymbolNotification: %v", err)
+	}
+	afterSetup := adds.Load()
+
+	// A slow subscribe is still registering while the beats have stopped.
+	tok := sess.beginSubscribe()
+	time.Sleep(1500 * time.Millisecond) // three times the silence that triggers recovery
+	if got := adds.Load(); got != afterSetup {
+		sess.endSubscribe(context.Background(), tok, nil)
+		t.Fatalf("re-subscribed under an in-flight subscribe (%d -> %d Add calls)", afterSetup, got)
+	}
+	sess.endSubscribe(context.Background(), tok, nil)
+
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if adds.Load() > afterSetup {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Errorf("the subscribe finished, the beats are still silent, and nothing re-subscribed within 4s")
+}

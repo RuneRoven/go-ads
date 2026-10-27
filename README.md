@@ -479,7 +479,10 @@ wall-clock step (an RTC-less box syncing NTP, a resumed VM) cannot fake it.
 
 Recovery backs off as it fails, so a runtime left in CONFIG for an hour costs a
 handful of attempts rather than one per interval, and the subscriptions stay on
-file throughout.
+file throughout. A re-subscribe the PLC accepts but drops again within two
+windows counts as failed too. See
+[Notification limits and failure modes](#notification-limits-and-failure-modes)
+for what else is detected and what is not.
 
 Notification delivery is **non-blocking**: if the receiver's channel is full, the notification is dropped and a warning is logged. This prevents goroutine accumulation and ensures the receive pipeline is never stalled by a slow consumer.
 
@@ -539,9 +542,67 @@ Workarounds for multi-process / multi-Session-same-PLC:
 2. **`WithLocalBindIP(ip)`** if the host has multiple NICs or IP aliases — pin each Session to a distinct local IP. Requires admin-configured network setup.
 3. **Local AMS router daemon** (Beckhoff's recommended pattern) — run [`Beckhoff.TwinCAT.Ads.TcpRouter`](https://www.nuget.org/packages/Beckhoff.TwinCAT.Ads.TcpRouter) or the open-source [AmsRouterDaemon](https://github.com/Beckhoff/ADS) on the host; client processes connect to `127.0.0.1:48898` and the daemon multiplexes a single connection to the PLC. The library does not bundle a router — it is a separate sidecar.
 
-### Notification handle limits
+### Notification limits and failure modes
 
-Beckhoff documents ~550 notification handles per AMS port. The library does not enforce this cap; subscribing beyond it will fail at the PLC with `0x716 NoMoreHandles` ("no more notification handles available"). Coalesce subscriptions per process or split across distinct AMS ports if you need more.
+#### Beckhoff's limits
+
+| Limit | Beckhoff source |
+|---|---|
+| At most 550 notifications per device recommended; "otherwise increase the payload by working with structures or use sum commands" | [ADS protocol](https://infosys.beckhoff.com/content/1033/tc3_grundlagen/115880971.html) |
+| 550 notifications per ADS port (TcAdsDll) | [AdsSyncAddDeviceNotificationReq](https://infosys.beckhoff.com/content/1033/tc3_adsdll2/117525899.html) |
+| 1024 server-side notification registrations, system-wide | [AdsTransMode](https://infosys.beckhoff.com/content/1033/tcadsnetref/7313078411.html) |
+| At most 500 sub-commands per sum command; the PLC works through a whole sum request before starting its next cycle | [ADS system services](https://infosys.beckhoff.com/content/1033/tc3_grundlagen/117463563.html), [ISumCommand](https://infosys.beckhoff.com/content/1033/tc3_adsnetref/7313686667.html) |
+
+The library enforces none of these. It subscribes large batches in chunks of up to 100, which keeps each sum request well under 500 and short for the PLC cycle; reads and writes go out as requested, so a `ReadMultipleSymbols` with more than 500 names is one sum request above Beckhoff's limit. The notification heartbeat takes one registration of its own. Past the registration limit a PLC may answer `0x716 NoMoreHandles`, but a TwinCAT 2 runtime has also been seen to stop with a page fault instead.
+
+#### Which task delivers
+
+On TwinCAT 3, ServerCycle and ServerOnChange are checked in the PLC's first task, `TwinCAT_SystemInfoVarList._TaskInfo[1]`:
+
+- Its cycle is the fastest delivery. For 1 ms, the 1 ms task must be the first task: give it the highest priority, then rebuild and download the PLC project. The order is fixed at build time; check `_TaskInfo[1].TaskName`.
+- If that task is disabled, no notification arrives at all, although subscribing succeeds.
+
+ServerCycle2 and ServerOnChange2 are checked in the task that owns the variable and ignore the CycleTime: a 1 ms task delivers every 1 ms even when 100 ms was requested. Beckhoff advises against them "in the default case". A symbol without a task context falls back to the standard modes. Details in [PROTOCOL.md, Transmission Modes](PROTOCOL.md#transmission-modes).
+
+#### PLC capacity
+
+The PLC pays per notification more than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550 separate struct notifications carrying the same 22 KB did not. Subscribe to a struct or array rather than to each of its members.
+
+Measured in the lab, ServerCycle on counters, runs of 2 to 3 minutes:
+
+| PLC | Clean | Not clean |
+|---|---|---|
+| CX8190 (TwinCAT 3) | 1000 tags at 10 ms; 100 tags at 1 ms with the 1 ms task first | 550 tags at 1 ms |
+| CX1020 (TwinCAT 2.11) | 1000 tags at 10 ms; 100 tags at 1 ms | 250 tags at 1 ms |
+| TwinCAT 2.10 | 1000 tags at 10 ms | 10 tags at 1 ms stall now and then |
+| CX7000 (TwinCAT 3) | 1000 tags at 100 ms; 100 tags at 10 ms | 1 ms at any size |
+
+A PLC over its capacity does not refuse the subscription. It delivers late, drops single subscriptions, or stops delivering while the connection stays up. A CX7000 asked for 1 ms filled its AMS router (`0x0004 mailbox full`) and answered no ADS request at all until it was power-cycled.
+
+#### What the library detects
+
+| Situation | Detected by | Action |
+|---|---|---|
+| Runtime restart or CONFIG toggle (all notifications stop, nothing else changes) | heartbeat silence | re-subscribe everything from the stored configs |
+| A cyclic subscription (ServerCycle, ServerCycle2) stops while the heartbeat continues | its silence for more than ten cycles and the recovery window | re-subscribe only that subscription |
+| Connection drop or network outage | transport error or heartbeat silence | reconnect, then re-subscribe |
+| PLC keeps losing subscriptions after each re-subscribe | recovery counts as successful only after two healthy windows | back off: 10 s, 20 s, 30 s between attempts |
+| An on-change subscription (ServerOnChange, ServerOnChange2) stops while the heartbeat continues | **not detected**: its silence can be legitimate | none |
+
+The per-subscription checks and the warnings below run on the heartbeat watcher; a session started with `WithoutNotificationHeartbeat()` has none of them.
+
+#### Warnings
+
+Each is logged once per connection.
+
+| Message | Meaning | What to do |
+|---|---|---|
+| `notifications cannot arrive faster than the PLC's first task` | the CycleTime is shorter than the first task's cycle | make the fast task the first task, or accept the slower rate |
+| `ServerCycle samples faster than the task that writes the variable` | most samples repeat the previous value, with fresh timestamps | use ServerOnChange, a CycleTime of at least the writing task's cycle, or ServerCycle2 |
+| `in-context notifications ignore the CycleTime` | ServerCycle2/ServerOnChange2 deliver at the owning task's cycle | use ServerCycle/ServerOnChange for a slower rate |
+| `notifications arrive far slower than their cycle; the PLC is not keeping up` | cyclic subscriptions delivered more than three times slower than expected over 30 s | fewer subscriptions, longer cycle times, structs instead of members |
+| `the PLC's AMS router mailbox is full` | the PLC refused a request because its router queue is full | reduce the notification load; a small PLC may need a runtime restart |
+| `cyclic subscriptions stopped delivering while the heartbeat continues` | the PLC dropped single cyclic subscriptions; they are re-subscribed | same as for slow delivery |
 
 ## Process image I/O (experimental)
 

@@ -1,9 +1,11 @@
 package ads
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -1373,5 +1375,162 @@ func TestAddSymbolNotifications_InContextSendsTaskContext(t *testing.T) {
 				t.Errorf("sent mode %v cycle field %d, want %v and %d", mode, cycle, tc.wantMode, tc.wantCycle)
 			}
 		})
+	}
+}
+
+func seedTasks(sess *Session, c *Client, tasks map[int]plcTask) {
+	sess.plcTasks = plcTasks{client: c, tasks: tasks, warned: map[string]bool{}}
+}
+
+const (
+	warnSlow    = "faster than the PLC's first task"
+	warnRepeat  = "most samples repeat the previous value"
+	warnIgnored = "ignore the CycleTime"
+)
+
+// Each cycle the PLC's tasks cannot honour is warned about once per connection.
+func TestSubscribe_WarnsAboutCyclesTheTasksCannotMeet(t *testing.T) {
+	slowFirst := map[int]plcTask{1: {name: "RouterTask", cycle: 10 * time.Millisecond}, 2: {name: "SoakTask", cycle: time.Millisecond}}
+	fastFirst := map[int]plcTask{1: {name: "SoakTask", cycle: time.Millisecond}, 2: {name: "PlcTask", cycle: 10 * time.Millisecond}}
+	cases := []struct {
+		name  string
+		tasks map[int]plcTask
+		mode  TransMode
+		ctx   uint8
+		cycle time.Duration
+		want  string // "" = no warning
+	}{
+		{name: "cycle faster than the first task", tasks: slowFirst, mode: TransModeServerCycle, cycle: time.Millisecond, want: warnSlow},
+		{name: "onchange faster than the first task", tasks: slowFirst, mode: TransModeServerOnChange, cycle: 5 * time.Millisecond, want: warnSlow},
+		{name: "cycle equal to the first task", tasks: slowFirst, mode: TransModeServerCycle, cycle: 10 * time.Millisecond},
+		{name: "cycle zero means every task cycle", tasks: slowFirst, mode: TransModeServerCycle},
+		{name: "cycle faster than the writing task repeats", tasks: fastFirst, mode: TransModeServerCycle, ctx: 1, cycle: time.Millisecond, want: warnRepeat},
+		{name: "onchange faster than the writing task sends no repeats", tasks: fastFirst, mode: TransModeServerOnChange, ctx: 1, cycle: time.Millisecond},
+		{name: "cycle matching the writing task", tasks: fastFirst, mode: TransModeServerCycle, ctx: 1, cycle: 10 * time.Millisecond},
+		{name: "in-context longer than the owning task is ignored", tasks: slowFirst, mode: TransModeServerCycle2, ctx: 1, cycle: 100 * time.Millisecond, want: warnIgnored},
+		{name: "in-context at the owning task's cycle", tasks: slowFirst, mode: TransModeServerCycle2, ctx: 1, cycle: time.Millisecond},
+		{name: "no task table, as on TwinCAT 2", tasks: map[int]plcTask{}, mode: TransModeServerCycle, cycle: time.Millisecond},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			srv.onAddDeviceNotification(func(addNotifRequest) addNotifResponse {
+				return addNotifResponse{Handle: 0x1001, Error: ReturnCodeNoErrors}
+			})
+			sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+			var buf bytes.Buffer
+			sess.logger = slog.New(slog.NewTextHandler(&buf, nil))
+			seedTasks(sess, c, tc.tasks)
+
+			ch := make(chan *Update, 4)
+			for _, name := range []string{"MAIN.x", "MAIN.y"} {
+				seedContextSymbol(sess, name, tc.ctx)
+				if _, err := sess.AddSymbolNotification(context.Background(), name, 0, tc.cycle, tc.mode, ch); err != nil {
+					t.Fatalf("AddSymbolNotification: %v", err)
+				}
+			}
+			log := buf.String()
+			for _, w := range []string{warnSlow, warnRepeat, warnIgnored} {
+				want := 0
+				if w == tc.want {
+					want = 1
+				}
+				if got := strings.Count(log, w); got != want {
+					t.Errorf("%q logged %d times, want %d; log: %s", w, got, want, log)
+				}
+			}
+		})
+	}
+}
+
+// A batch warns once and counts the subscriptions that ask for too much.
+func TestAddSymbolNotifications_WarnsOnceForTheBatch(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		items := make([]sumNotifResponse, len(req)/40)
+		for i := range items {
+			items[i] = sumNotifResponse{Handle: uint32(0x2000 + i), Error: ReturnCodeNoErrors}
+		}
+		return buildSumAddNotifPayload(items)
+	})
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	var buf bytes.Buffer
+	sess.logger = slog.New(slog.NewTextHandler(&buf, nil))
+	seedTasks(sess, c, map[int]plcTask{1: {name: "PlcTask", cycle: 10 * time.Millisecond}})
+	cfgs := make([]NotificationConfig, 0, 3)
+	for i, cycle := range []time.Duration{time.Millisecond, 2 * time.Millisecond, 100 * time.Millisecond} {
+		name := fmt.Sprintf("MAIN.v%d", i)
+		seedContextSymbol(sess, name, 0)
+		cfgs = append(cfgs, NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerCycle, CycleTime: cycle})
+	}
+	if _, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 4)); err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	log := buf.String()
+	if strings.Count(log, "faster than the PLC's first task") != 1 || !strings.Contains(log, "affectedSubscriptions=2") || !strings.Contains(log, "requested=1ms") {
+		t.Errorf("want one warning for 2 subscriptions, fastest 1ms; log: %s", log)
+	}
+}
+
+// A large batch goes to the PLC in chunks, each committed before the next, so
+// the first handles stream while the rest are still being registered.
+func TestAddSymbolNotifications_SubscribesInChunks(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var mu sync.Mutex
+	var sizes []int
+	next := uint32(0x4000)
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		mu.Lock()
+		defer mu.Unlock()
+		items := make([]sumNotifResponse, len(req)/40)
+		sizes = append(sizes, len(items))
+		for i := range items {
+			next++
+			items[i] = sumNotifResponse{Handle: next, Error: ReturnCodeNoErrors}
+		}
+		return buildSumAddNotifPayload(items)
+	})
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	cfgs := make([]NotificationConfig, 250)
+	for i := range cfgs {
+		name := fmt.Sprintf("MAIN.v%d", i)
+		seedContextSymbol(sess, name, 0)
+		cfgs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange}
+	}
+	results, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 8))
+	if err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	bound := 0
+	for _, r := range results {
+		if r.Skipped == nil && r.Error == ReturnCodeNoErrors && r.Handle != 0 {
+			bound++
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if fmt.Sprint(sizes) != "[100 100 50]" || bound != 250 || len(results) != 250 {
+		t.Errorf("requests %v, bound %d of %d results; want [100 100 50] and 250", sizes, bound, len(results))
+	}
+}
+
+func TestNextSubscribeChunk(t *testing.T) {
+	cases := []struct {
+		size int
+		took time.Duration
+		want int
+	}{
+		{size: 100, took: time.Second, want: 100},
+		{size: 100, took: 3 * time.Second, want: 50},
+		{size: 50, took: 3 * time.Second, want: 25},
+		{size: 25, took: 3 * time.Second, want: 25},
+	}
+	for _, tc := range cases {
+		if got := nextSubscribeChunk(tc.size, tc.took); got != tc.want {
+			t.Errorf("nextSubscribeChunk(%d, %v) = %d, want %d", tc.size, tc.took, got, tc.want)
+		}
 	}
 }

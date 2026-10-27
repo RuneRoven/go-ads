@@ -524,6 +524,18 @@ func WithoutNotificationHeartbeat() SessionOption {
 	}
 }
 
+// WithTaskMonitor reads the PLC's real-time CPU load (Session.CPUUsage) and task
+// statistics (Session.TaskStats) every interval on the notification heartbeat
+// watcher. It logs a Warn when the CPU load reaches 90% of its configured limit,
+// or a task overran its cycle or used more than 80% of it since the previous
+// reading. Off by default; it costs a few small reads per interval and needs the
+// heartbeat. Intervals under 10 s become 10 s.
+func WithTaskMonitor(interval time.Duration) SessionOption {
+	return func(s *Session) {
+		s.taskMonitorInterval = max(interval, 10*time.Second)
+	}
+}
+
 // WithoutBatchHandleAcquisition resolves symbols one round-trip each instead of in
 // SumReadWrite (0xF082) batches, for a device that accepts batches but misbehaves.
 func WithoutBatchHandleAcquisition() SessionOption {

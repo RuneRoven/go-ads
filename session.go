@@ -199,6 +199,11 @@ type Session struct {
 	ip   string
 	port int
 
+	// The PLC's task table, read lazily per connection for the notification
+	// cycle warnings; see checkNotificationCycles.
+	plcTasksMu sync.Mutex
+	plcTasks   plcTasks
+
 	// Underlying RPC client. nil until Connect succeeds; replaced on
 	// Reconnect; shut down by Close. atomic.Pointer so concurrent reads on
 	// user RPC paths cannot race the publish in Connect / dialAndStart.
@@ -256,10 +261,12 @@ type Session struct {
 	// Heartbeat: an internal cyclic notification whose silence proves the caller's
 	// subscriptions have died. See notificationManager.heartbeatHandle.
 	heartbeatInterval time.Duration
-	heartbeatMissed   int
-	heartbeatDisabled bool
-	heartbeatOnce     sync.Once
-	heartbeatWG       sync.WaitGroup
+	// taskMonitorInterval enables the task statistics check; 0 = off.
+	taskMonitorInterval time.Duration
+	heartbeatMissed     int
+	heartbeatDisabled   bool
+	heartbeatOnce       sync.Once
+	heartbeatWG         sync.WaitGroup
 	// What WithNotificationSilenceTimeout asked for, converted to heartbeatMissed
 	// once after the option loop (normalizeHeartbeatOptions). Not lazily at first
 	// use: the watcher reads it every tick, so writing there would be a data race.
@@ -1703,6 +1710,15 @@ func (sess *Session) Close() error {
 // errors.Is(err, ErrDisconnected) to detect this case.
 var ErrDisconnected = errors.New("connection is disconnected")
 
+// requireClient refuses a call made before Connect has succeeded: there is no
+// client to send it on, and dereferencing the missing one panicked.
+func (sess *Session) requireClient() error {
+	if sess.client.Load() == nil {
+		return fmt.Errorf("%w: the session has not connected yet; call Connect first", ErrDisconnected)
+	}
+	return nil
+}
+
 // reconnectBackoff returns the delay for the given reconnect attempt number (1-indexed)
 // based on the configured BackoffConfig tiers.
 func (sess *Session) reconnectBackoff(attempt int) time.Duration {
@@ -3061,6 +3077,9 @@ var ErrRuntimeNotRunning = errors.New("ads: PLC runtime is not in RUN")
 // the SYSTEM's state, not the runtime port's: ADSStateConfig means no runtime port
 // is serving. Answers while the runtime is unavailable, which is the point.
 func (sess *Session) RuntimeState(ctx context.Context) (ADSState, error) {
+	if err := sess.requireClient(); err != nil {
+		return 0, err
+	}
 	c := sess.client.Load()
 	if c == nil {
 		return ADSStateInvalid, ErrTransportClosed

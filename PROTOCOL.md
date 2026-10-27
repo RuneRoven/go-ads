@@ -1,3 +1,12 @@
+| Mode             | TC2                         | TC3 (ContextMask=0)        | TC3 (ContextMask>0)          |
+|------------------|-----------------------------|----------------------------|------------------------------|
+| ServerCycle (3)  | Works                       | Works, floor = first task  | Works, floor = first task    |
+| ServerOnChange (4)| Works                      | Works, floor = first task  | Works, floor = first task    |
+| ServerCycle2 (5) | ContextMask always 0: fall back to 3 | Fall back to 3     | Works at the owning task's cycle |
+| ServerOnChange2 (6)| ContextMask always 0: fall back to 4 | Fall back to 4   | Works at the owning task's cycle |
+
+go-ads falls back from 5/6 to 3/4 whenever the symbol's ContextMask is 0 (downgrade table 5→3, 6→4).
+
 # ADS/AMS Protocol Specification
 
 Reference documentation for the Beckhoff ADS (Automation Device Specification) protocol, based on the official Beckhoff TwinCAT 3 documentation and empirical testing against TwinCAT 2 and TwinCAT 3 PLCs.
@@ -378,13 +387,14 @@ The Flags field (offset 20) in the symbol entry is a bitfield:
 
 **ContextMask (bits 8-11):**
 
-The ContextMask identifies which PLC task owns the variable. It corresponds to the task's index in the global TASKINFOARRAY. A value of 0 means the variable is not bound to any specific task.
+The ContextMask identifies which PLC task the variable belongs to. Beckhoff: "In case of the PLC target (e.g. Port 851) the ContextMask is the index of the global TASKINFOARRAY - 1." Context 0 is the default task, which for the PLC is the first configured task.
 
-ContextMask is non-zero only when:
-- The PLC project has multiple tasks (Referenced Tasks)
-- The variable is local to a PROGRAM POU assigned to a single task
+Observed on TwinCAT 3 with several tasks (TC3.1, CX8190 and CX7000):
+- Variables local to a PROGRAM carry the context of the task that calls that PROGRAM.
+- GVL variables are not always 0: a GVL written by a 1 ms task carried that task's context (1), not 0.
+- The order of `_TaskInfo[]` is task priority as of the last PLC build, not the tasks' ADS ports (350, 351, ...) or object ids. A GVL takes context 0 when the task that writes it is `_TaskInfo[1]`.
 
-GVL variables, single-task projects, and TwinCAT 2 always have ContextMask=0.
+TwinCAT 2 reports ContextMask 0 for every symbol.
 
 **Observed flag distributions (empirical):**
 
@@ -553,34 +563,86 @@ Used in AddDeviceNotification (Command 6) and SumAddDeviceNotification (0xF085).
 | 2     | ClientOnChange   | —                    | Client-side on-change (deprecated)                |
 | 3     | ServerCycle      | Cyclic               | Server sends at fixed intervals                   |
 | 4     | ServerOnChange   | OnChange             | Server sends only when value changes              |
-| 5     | ServerCycle2     | CyclicInContext      | Cyclic within PLC task cycle (requires ContextMask) |
-| 6     | ServerOnChange2  | OnChangeInContext    | OnChange within PLC task cycle (requires ContextMask) |
+| 5     | ServerCycle2     | CyclicInContext      | Cyclic in the owning task; cycle field = ContextMask |
+| 6     | ServerOnChange2  | OnChangeInContext    | OnChange in the owning task; cycle field = ContextMask |
 | 10    | Client1Request   | —                    | Single notification then auto-delete              |
 
 ### Standard Modes (3, 4)
 
-ServerCycle and ServerOnChange are the standard notification modes supported on both TwinCAT 2 and TwinCAT 3. The notification check runs in a dedicated ADS server thread, separate from the PLC task cycle.
+ServerCycle and ServerOnChange are supported on TwinCAT 2 and 3. Beckhoff (AdsTransMode): they are "bound to the 'default' task of the addressed target. In case of the PLC target (e.g. Port 851) the default task is the first configured task. Each time the 'default' task has finished its cycle the realtime system will check for the expired cycle time and sends the AdsNotification." AdsNotificationAttrib adds: "The smallest possible value for nCycleTime is the cycle time of the ADS server; for the PLC, this is the task cycle time."
+
+Consequences, all measured on TwinCAT 3:
+- **The first task's cycle is the floor.** With a 10 ms first task, a 1 ms CycleTime delivers every 10 ms, even when the variable is written by a 1 ms task. To get 1 ms, the 1 ms task has to be the first task, i.e. `TwinCAT_SystemInfoVarList._TaskInfo[1]` (read `_TaskInfo[1].TaskName` to check). Measured: once the 1 ms task was `_TaskInfo[1]`, ServerCycle at 1 ms delivered every 1.00 ms for 100 tags. The order is fixed when the PLC project is built, sorted by task priority at that time (priority 1 first); the task's ADS port does not matter. Changing a priority and activating the configuration is not enough: the PLC project has to be rebuilt and downloaded before `_TaskInfo[1]`, and with it the notification task, changes.
+- **A disabled first task stops every mode 3/4 notification.** Subscribing still succeeds and returns handles, but no sample arrives, the library heartbeat included. Re-enabling the task, even with no program in it, restores delivery.
+- CycleTime and MaxDelay apply as documented above the floor (100 ms in, 100 ms out).
+
+TwinCAT 2 delivered 1 ms in modes 3/4 (up to about 100 tags in the lab).
 
 ### InContext Modes (5, 6)
 
-ServerCycle2 (CyclicInContext) and ServerOnChange2 (OnChangeInContext) execute the notification value-check inside the PLC task cycle that owns the variable, giving deterministic timing synchronized with the control loop.
+ServerCycle2 (CyclicInContext) and ServerOnChange2 (OnChangeInContext) bind the check to a chosen task instead of the default one. Beckhoff: the cycle-time parameter "is interpreted as task context number ContextMask. This can be important, if the notifications have to be synchron with specific tasks, but should not be used in the default case."
 
-**ContextMask requirement:** InContext modes require the target symbol to have a non-zero ContextMask (bits 8-11 of the symbol flags). The ContextMask identifies which PLC task owns the variable. See [Symbol Flags](#symbol-flags) for details.
+- **The cycle-time field carries the ContextMask, not a time.** Sending a time there (for example 10 ms = 100000 ticks) names a context that does not exist, and TwinCAT 3 refuses the request with `0x070B`. go-ads sends the symbol's ContextMask; earlier versions sent the cycle time, so these modes never worked on TwinCAT 3.
+- **The caller's CycleTime is ignored.** The check runs every cycle of the owning task: with a 1 ms task, ServerCycle2 delivers every 1 ms even when 100 ms was requested.
+- **Load is per notification and per task cycle.** On a 1 ms task every registration is checked a thousand times a second, inside that task's real-time budget.
+- **ContextMask 0** (TwinCAT 2, or a symbol bound to the default task): go-ads falls back to mode 3/4 with the caller's CycleTime and logs a Warn.
 
-**Behavior when ContextMask is 0:**
+### Notification limits
 
-| Platform | Error returned | Behavior |
-|----------|---------------|----------|
-| TwinCAT 3 | `0x070B` (InvalidParam) | Request explicitly rejected |
-| TwinCAT 2 | None | Silently accepted but notifications never fire |
+Beckhoff gives three figures:
+- "We recommend to announce not more than 550 notifications per device. Otherwise increase the payload by working with structures or use sum commands." (ADS protocol)
+- "Per ADS-Port a limited number of 550 notifications are available." (TcAdsDll, AdsSyncAddDeviceNotificationReq)
+- "A system limit for server side notification registrations is 1024." (AdsTransMode)
 
-**When to get non-zero ContextMask:**
-- PLC project must have **multiple tasks** (Referenced Tasks in TwinCAT Solution Explorer)
-- Variable must be **local to a PROGRAM POU** assigned to a single task
-- GVL (Global Variable List) variables always have ContextMask=0
-- Single-task projects (the default) always have ContextMask=0
+The library heartbeat uses one registration of its own. In the lab, 1000 registrations per client worked on all four PLCs at 100 ms; past roughly 1600-1800 a TwinCAT 2 runtime stopped with a page fault instead of returning an error. The PLC cost is per notification rather than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550 separate struct notifications carrying the same 22 KB did not.
 
-Most PLC projects use a single task, so ContextMask=0 is the common case. Clients should fall back to ServerCycle/ServerOnChange when ContextMask is 0.
+---
+
+## Task Diagnostics
+
+Every real-time task has its own ADS port on the target, separate from the PLC runtime port, and answers there with the counters TwinCAT XAE shows on the task's **Online** tab (CPU, Total, Exceed counter). Beckhoff documents the Online tab ([Online Display of Task Load](https://infosys.beckhoff.com/content/1033/tcsystemmanager/1086732427.html)) and a PLC function block for the counter ([FB_ReadTaskExceedCounter](https://infosys.beckhoff.com/content/1031/tcplclib_tc2_system/11267603979.html), Tc2_System ≥ 3.4.25.0), but not the ADS addresses; those below were found by capturing XAE and by probing.
+
+### Task ports
+
+| Platform | Where the port comes from | Seen in the lab |
+|---|---|---|
+| TwinCAT 3 | `TwinCAT_SystemInfoVarList._TaskInfo[n].AdsPort` | 350, 351, 352 (one per task) |
+| TwinCAT 2 | no task table over ADS; the PLC runtime's tasks, listed as Task 0-3 under the run-time in the System Manager's Priorities tab, answer on the runtime port + 1 ... + 4 (Task 0 on 802 for Run-Time 1 on 801; Run-Time 2 has its communication port on 811), in the order of the PLC's `SystemTaskInfoArr`. "Additional Tasks" start at port 301 ([System Manager](https://infosys.beckhoff.com/content/1033/tcsystemmanager/1086539147.html)); on the lab PLCs those slots answered as `NO_NAME_DEVICE` with all counters 0 | 802-805 (four PLC tasks), 301-305 and 340 empty |
+
+The order of `_TaskInfo[]` is the task priority as of the last PLC build (see [Transmission Modes](#transmission-modes)); `_TaskInfo[1]` is the task that services ServerCycle/ServerOnChange notifications.
+
+### Index group 0xF200 on a task port
+
+| Offset | Size | Content |
+|---|---|---|
+| `0x000` | 16 | four 32-bit words; on TwinCAT 3: cycles run, CPU time (100 ns ticks), total time from start to end of a cycle including preemption (100 ns ticks), and a fourth word that read 0 |
+| `0x100` | 4 | **exceed counter**: cycles that overran the cycle time, the value XAE shows; read with ADS Read (cmd 2) exactly as XAE does |
+
+- The words at offset `0x000` are free-running 32-bit counters. CPU time wraps after 2^32 × 100 ns ≈ 7 minutes of computing, so load is taken from two snapshots: CPU delta / (cycle delta × cycle time). Measured: a 1 ms task at 40% on a CX8190, the same figure the PLC program measures for itself.
+- A read of `0xF200/0x000` with 4 bytes is refused with `0x0705` (invalid size); 16 bytes are accepted.
+- Exceed counter values read over ADS matched XAE exactly on two TwinCAT 3 PLCs (61 and 41 on one, 476 on the other).
+- On TwinCAT 2 the same layout holds for the first three words (cycles, CPU, total), matched against the PLC program's own `SystemTaskInfoArr` exec times; TwinCAT 2.10 leaves the CPU word at 0, and the fourth word is an unrelated large value. Task ports carry no name (`ReadDeviceInfo` answers `NO_NAME_DEVICE`) and there is no cycle time over ADS, so load is computed with the cycle time measured between two reads, and with the total time where CPU time is 0. Checked against a known load on TwinCAT 2.10: with a PLC program burning 70% of a 10 ms task (7.0 ms by its own `SystemTaskInfoArr` reading), the total-time load read 70.2% and the real-time CPU load 78%, as `TC_CpuUsage` reported. Overruns on TwinCAT 2.10 were forced by raising that load to 120% (12.1 ms in the 10 ms cycle): the exceed counter at `0xF200/0x100` on the task's port went from 1 to 536 in step with the PLC program's own count of `cycleTimeExceeded` cycles (also 536), and with the System Manager's exceed counter. The tasks that did not overrun stayed at 0.
+- Other groups answering on task ports, contents unknown: `0xF013`, `0xF015`, `0xF078`, `0xF088`, `0xF091` (TwinCAT 3), `0xF064` (TwinCAT 2).
+
+The library reads these with `Session.TaskStats` (TwinCAT 2 and 3) and, opt-in, `WithTaskMonitor`.
+
+### Real-time CPU load (port 200)
+
+The real-time system answers on AMS port 200 with the CPU load that the `TC_CpuUsage` function block and XAE's real-time Online tab show:
+
+| Index group | Index offset | Size | Content | TwinCAT 2 | TwinCAT 3 |
+|---|---|---|---|---|---|
+| `1` | `6` | 4 | CPU load of the real-time system, % | yes | yes |
+| `1` | `7` | 4 | configured CPU limit for the real-time system, % | yes | yes |
+| `1` | `0xF` | 24 | six words, the block XAE reads: 0, two small values that fluctuate (likely current and peak latency in µs), 0, CPU load %, CPU limit % | refused (`0x0703`) | yes |
+
+Measured: the load at offset 6 equalled the PLC's own `TC_CpuUsage` within 2 percentage points on all four lab PLCs, and the "Real Time Usage" of the TwinCAT 2 System Manager; the limit read 90 and 80 on two TwinCAT 2 PLCs and 100 on two TwinCAT 3 PLCs. The library reads it with `Session.CPUUsage`, and `WithTaskMonitor` warns at 90% of the limit.
+
+### Symbol handles
+
+A symbol handle belongs to the symbol name, not to the connection. On all four lab PLCs, 300 connections from 300 different AMS source ports that each requested the same 550 names, and closed without releasing them, received the same 550 handle numbers every time; the runtime only counts references, which an earlier probe pushed to 2 million without harm. Reconnects, process restarts and crashed clients therefore do not fill the handle table as long as they ask for the same variables. The table grows with distinct names: each lab PLC handed out 24,000-33,000 distinct handles in one session without refusing.
+
+A CX7000 once logged `AdsParseSymbol no more unused handles!` during a day of overload tests (1 ms first task, AMS router mailbox full). The test above rules out leaked handles as the cause; what triggered it is not known, and it did not recur on the same PLC after a restart.
 
 ---
 
@@ -844,7 +906,7 @@ TC2 does not return an error for v2 modes — notifications silently never fire.
 | Enum types                 | Flattened to base INT/DINT | Full enum metadata |
 | Chunked symbol download    | May not support   | Supported            |
 | Extended symbol data       | Not present       | TypeGuid, Attributes, ExtendedFlags |
-| ContextMask in flags       | Always 0          | 0 (single-task) or 1-15 (multi-task) |
+| ContextMask in flags       | Always 0          | Task index - 1 (0 = first task) |
 
 ### Ports
 
