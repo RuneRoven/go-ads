@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // dtEntry builds one datatype entry as 0xF00E and 0xF011 return it: header,
@@ -56,6 +57,7 @@ type fakeTypePLC struct {
 	types   map[string][]byte       // type name -> entry
 	memory  []byte
 	fetched map[string]int // type name -> times served
+	busy    map[string]int // type name -> answers left that report the device busy
 
 	typeBatches atomic.Int32 // 0xF082 requests carrying 0xF011 items
 	typeSingles atomic.Int32
@@ -63,7 +65,7 @@ type fakeTypePLC struct {
 
 func newFakeTypePLC(t *testing.T, srv *scriptableServer) *fakeTypePLC {
 	t.Helper()
-	f := &fakeTypePLC{t: t, syms: map[string]*fakeTypeSym{}, types: map[string][]byte{}, memory: make([]byte, 0x400), fetched: map[string]int{}}
+	f := &fakeTypePLC{t: t, syms: map[string]*fakeTypeSym{}, types: map[string][]byte{}, memory: make([]byte, 0x400), fetched: map[string]int{}, busy: map[string]int{}}
 	str := func(p []byte) string { return string(p[:len(p)-1]) }
 	srv.onSumReadWrite(func(count uint32, req []byte) (ReturnCode, []byte) {
 		items := decodeHandleBatchRequest(t, count, req)
@@ -139,6 +141,10 @@ func newFakeTypePLC(t *testing.T, srv *scriptableServer) *fakeTypePLC {
 
 // Caller holds f.mu.
 func (f *fakeTypePLC) typeAnswer(name string) (ReturnCode, []byte) {
+	if f.busy[name] > 0 {
+		f.busy[name]--
+		return ReturnCodeDeviceBusy, nil
+	}
 	b, ok := f.types[name]
 	if !ok {
 		return ReturnCodeDeviceSymbolNoFound, nil
@@ -417,5 +423,132 @@ func TestOnDemandTypes_DroppedWhenReloadRacesTheFetch(t *testing.T) {
 	sess.cache.lock.Unlock()
 	if kept || len(sym.Children) != 0 {
 		t.Errorf("type fetched across a reload: stored=%v, children linked=%d; want neither", kept, len(sym.Children))
+	}
+}
+
+// A busy answer to a type lookup says nothing about the type: it is asked for
+// again instead of being treated as missing for the rest of the connection.
+func TestOnDemandTypes_TransientFailureIsRetried(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	plc := newFakeTypePLC(t, srv)
+	plc.motorTypes()
+	plc.addSym("GVL.stMotor", "ST_Motor", 16, 0x100, ADSTBigType)
+	plc.putMotor(0x100, true, 3, 1234, -7, 1.5)
+	plc.mu.Lock()
+	plc.busy["ST_Motor"] = 1
+	plc.mu.Unlock()
+	sess, _ := newWiredTestSession(t, srv, WithSymbolVersionStrategy(SymbolVersionIgnore))
+	ctx := context.Background()
+
+	_, _ = sess.ReadMultipleSymbols(ctx, []string{"GVL.stMotor"}) // may meet the busy answer
+	vals, err := sess.ReadMultipleSymbols(ctx, []string{"GVL.stMotor"})
+	if err != nil {
+		t.Fatalf("read after a busy type lookup: %v", err)
+	}
+	checkMotor(t, "GVL.stMotor", decodeJSON(t, vals["GVL.stMotor"]), true, 3, 1234, -7, 1.5)
+}
+
+// A symbol resolved on demand becomes visible to other callers only with its
+// members linked, so a concurrent caller never gets one that cannot decode.
+func TestOnDemandTypes_ConcurrentCallerGetsLinkedSymbol(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	plc := newFakeTypePLC(t, srv)
+	plc.motorTypes()
+	plc.addSym("GVL.stMotor", "ST_Motor", 16, 0x100, ADSTBigType)
+	sess, _ := newWiredTestSession(t, srv, WithSymbolVersionStrategy(SymbolVersionIgnore))
+	srv.delayBefore(CommandIDReadWrite, uint32(GroupSumupReadWrite), 300*time.Millisecond)
+	ctx := context.Background()
+
+	firstErr := make(chan error, 1)
+	go func() {
+		_, err := sess.getSymbol(ctx, "GVL.stMotor")
+		firstErr <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // the first caller is waiting for the types
+	sym, err := sess.getSymbol(ctx, "GVL.stMotor")
+	if err != nil {
+		t.Fatalf("second getSymbol: %v", err)
+	}
+	members := len(sym.Children) // as the caller got it, before the first one finishes
+	if err := <-firstErr; err != nil {
+		t.Fatalf("first getSymbol: %v", err)
+	}
+	if members == 0 {
+		t.Error("the concurrent caller got GVL.stMotor without its members")
+	}
+}
+
+// Readers snapshot cache.datatypes under the lock and read it after unlocking, so
+// fetching a new type must replace the map, never add to the one they hold.
+func TestOnDemandTypes_NewTypeLeavesSnapshotsUntouched(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	plc := newFakeTypePLC(t, srv)
+	plc.motorTypes()
+	plc.addSym("GVL.stMotor", "ST_Motor", 16, 0x100, ADSTBigType)
+	plc.addSym("GVL.aMotors", "ARRAY [0..1] OF ST_Motor", 32, 0x200, ADSTBigType)
+	sess, _ := newWiredTestSession(t, srv, WithSymbolVersionStrategy(SymbolVersionIgnore))
+	ctx := context.Background()
+	if _, err := sess.getSymbol(ctx, "GVL.stMotor"); err != nil {
+		t.Fatalf("getSymbol: %v", err)
+	}
+	sess.cache.lock.Lock()
+	snapshot := sess.cache.datatypes
+	before := len(snapshot)
+	sess.cache.lock.Unlock()
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() { // a writeToNode-style reader working on its snapshot
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = snapshot["ST_Motor"]
+			}
+		}
+	}()
+	if _, err := sess.getSymbol(ctx, "GVL.aMotors"); err != nil {
+		t.Fatalf("getSymbol: %v", err)
+	}
+	close(stop)
+	<-done
+	if len(snapshot) != before {
+		t.Errorf("a snapshot taken earlier grew from %d to %d entries: the map was edited in place", before, len(snapshot))
+	}
+}
+
+// A reload that lands while a symbol's types are being fetched leaves it
+// unlinked; it must not enter the new cache that way.
+func TestOnDemandTypes_ReloadDuringLookupKeepsUnlinkedOut(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	plc := newFakeTypePLC(t, srv)
+	plc.motorTypes()
+	plc.addSym("GVL.stMotor", "ST_Motor", 16, 0x100, ADSTBigType)
+	sess, _ := newWiredTestSession(t, srv, WithSymbolVersionStrategy(SymbolVersionIgnore))
+	srv.delayBefore(CommandIDReadWrite, uint32(GroupSumupReadWrite), 300*time.Millisecond)
+
+	got := make(chan error, 1)
+	go func() {
+		_, err := sess.getSymbol(context.Background(), "GVL.stMotor")
+		got <- err
+	}()
+	time.Sleep(100 * time.Millisecond) // the lookup is waiting for the types
+	sess.cache.lock.Lock()
+	sess.cache.symbols = map[string]*symbol{}
+	sess.bumpEpoch()
+	sess.cache.lock.Unlock()
+	err := <-got
+
+	sess.cache.lock.Lock()
+	cached := sess.cache.symbols[symbolKey("GVL.stMotor")]
+	sess.cache.lock.Unlock()
+	if cached != nil && len(cached.Children) == 0 {
+		t.Errorf("GVL.stMotor entered the reloaded cache without members (getSymbol err=%v)", err)
 	}
 }

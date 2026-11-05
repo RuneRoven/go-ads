@@ -1575,3 +1575,18 @@ func TestClient_WarnsOnRouterMailboxFull(t *testing.T) {
 		t.Errorf("warned %d times, want 1; log: %s", got, buf.String())
 	}
 }
+
+// listen and transmitWorker can both report the same drop; a raw Client's
+// on-drop callback must still run once.
+func TestClient_OnDropCallbackRunsOnceForTwoReports(t *testing.T) {
+	c := &Client{logger: getDefaultLogger(), dropped: make(chan struct{}), tx: &transport{activeRequests: map[uint32]chan amsReply{}}}
+	var fires atomic.Int32
+	c.SetOnDrop(func() { fires.Add(1) })
+
+	c.callOnDrop()
+	c.callOnDrop()
+
+	if n := fires.Load(); n != 1 {
+		t.Errorf("on-drop callback ran %d times, want 1", n)
+	}
+}

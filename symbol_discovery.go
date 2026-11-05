@@ -338,22 +338,12 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 			switch {
 			case swapped:
 				sess.cache.lock.Unlock()
-				handleBytes := make([]byte, 4)
-				binary.LittleEndian.PutUint32(handleBytes, handle)
-				if err := sess.client.Load().Write(ctx, uint32(GroupSymbolReleaseHandle), 0, handleBytes); err != nil {
-					sess.logger.Warn("failed to release orphan symbol handle after cache swap",
-						"symbol", symbolName, "handle", handle, "error", err)
-				}
+				sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release orphan symbol handle after cache swap")
 				return nil, fmt.Errorf("symbol cache reloaded during handle acquisition for %q; retry", symbolName)
 			case localSymbol.Handle != 0:
 				// Another goroutine set the handle while we were waiting — release ours.
 				sess.cache.lock.Unlock()
-				handleBytes := make([]byte, 4)
-				binary.LittleEndian.PutUint32(handleBytes, handle)
-				if err := sess.client.Load().Write(ctx, uint32(GroupSymbolReleaseHandle), 0, handleBytes); err != nil {
-					sess.logger.Warn("failed to release duplicate symbol handle",
-						"symbol", symbolName, "handle", handle, "error", err)
-				}
+				sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release duplicate symbol handle")
 			default:
 				localSymbol.Handle = handle
 				sess.cache.lock.Unlock()
@@ -367,9 +357,15 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	if err := sess.requireClient(); err != nil {
 		return nil, err
 	}
+	gen := sess.epoch()
 	sym, err := sess.client.Load().GetSymbolInfoByName(ctx, symbolName)
 	if err != nil {
 		return nil, fmt.Errorf("symbol %q not found and on-demand lookup failed: %w", symbolName, err)
+	}
+	// Members are linked before the symbol is shared; an incomplete lookup is
+	// not cached, so the next call asks again.
+	if err := sess.ensureTypes(ctx, []*symbol{sym}); err != nil {
+		return nil, fmt.Errorf("symbol %q: %w", symbolName, err)
 	}
 
 	handle, err := sess.client.Load().GetHandleByName(ctx, symbolName)
@@ -379,23 +375,22 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	sym.Handle = handle
 
 	sess.cache.lock.Lock()
+	// A reload meanwhile may have left sym unlinked and describes another cache.
+	if sess.epoch() != gen {
+		sess.cache.lock.Unlock()
+		sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release symbol handle after a reload during resolution")
+		return nil, fmt.Errorf("symbol cache reloaded while resolving %q; retry", symbolName)
+	}
 	// Check if another goroutine resolved this symbol while we were waiting
 	if existing, ok := sess.cache.symbols[symbolKey(symbolName)]; ok {
 		sess.cache.lock.Unlock()
-		// Release the handle we just acquired since another goroutine beat us
-		handleBytes := make([]byte, 4)
-		binary.LittleEndian.PutUint32(handleBytes, handle)
-		if err := sess.client.Load().Write(ctx, uint32(GroupSymbolReleaseHandle), 0, handleBytes); err != nil {
-			sess.logger.Warn("failed to release duplicate symbol handle",
-				"symbol", symbolName, "handle", handle, "error", err)
-		}
+		sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release duplicate symbol handle")
 		return existing, nil
 	}
 	stampLogger(sym, sess.logger, 0)
 	sess.cache.symbols[symbolKey(symbolName)] = sym
 	sess.cache.onDemandSymbols[symbolKey(symbolName)] = true
 	sess.cache.lock.Unlock()
-	sess.ensureTypes(ctx, []*symbol{sym})
 
 	// Debug, not Info: one record per symbol per resolution. A consumer with 40
 	// symbols got 40 of these against a handful of lines that actually describe the
@@ -408,6 +403,13 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 		"length", sym.Length)
 
 	return sym, nil
+}
+
+// releaseSymbolHandle gives back a handle no cache entry keeps; failure is only logged.
+func (sess *Session) releaseSymbolHandle(ctx context.Context, name string, handle uint32, warning string) {
+	if err := sess.client.Load().ReleaseHandle(ctx, handle); err != nil {
+		sess.logger.Warn(warning, "symbol", name, "handle", handle, "error", err)
+	}
 }
 
 // getSymbolInfoByName queries a single symbol's metadata from the PLC
@@ -603,9 +605,7 @@ func (sess *Session) RefreshSymbols(ctx context.Context) error {
 	sess.cache.lock.Unlock()
 
 	for _, h := range handleList {
-		handleBytes := make([]byte, 4)
-		binary.LittleEndian.PutUint32(handleBytes, h)
-		if err := sess.client.Load().Write(ctx, uint32(GroupSymbolReleaseHandle), 0, handleBytes); err != nil {
+		if err := sess.client.Load().ReleaseHandle(ctx, h); err != nil {
 			sess.logger.Warn("failed to release symbol handle", "error", err, "handle", h)
 		}
 	}
@@ -680,6 +680,8 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	stampLoggerOnAll(symbols, sess.logger)
 	sess.cache.symbols = symbols
 	sess.cache.symbolListLoaded = true
+	// The list replaces a full table: its symbols have no children until datatypes load.
+	sess.cache.symbolsFullyLoaded = false
 	sess.cache.onDemandSymbols = map[string]bool{}
 
 	// If datatypes were already loaded, retroactively expand children

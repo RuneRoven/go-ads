@@ -686,6 +686,24 @@ func isSumCommandUnsupportedError(err error) bool {
 		rc == ReturnCodeGlobalUnknownAdsCommand
 }
 
+// isTransientDeviceCode reports ADS codes that mean "not now" rather than a
+// verdict about the request, so the answer must not be remembered.
+func isTransientDeviceCode(rc ReturnCode) bool {
+	switch rc {
+	case ReturnCodeDeviceBusy, ReturnCodeDeviceNotReady, ReturnCodeDeviceNoMemory, ReturnCodeClientSyncTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+// isDeviceVerdict reports whether err is an ADS code that will not change on
+// retry: the device answered, and not with a transient code.
+func isDeviceVerdict(err error) bool {
+	var rc ReturnCode
+	return errors.As(err, &rc) && !isTransientDeviceCode(rc)
+}
+
 // SymbolVersionStrategy selects online-change handling behavior (R-SES-011).
 type SymbolVersionStrategy uint8
 

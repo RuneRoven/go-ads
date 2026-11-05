@@ -52,8 +52,10 @@ type sumNotifResponse struct {
 
 type (
 	writeReadHandler func(req []byte) []byte
-	writeHandler     func(group, offset uint32, data []byte) ReturnCode
-	readHandler      func(group, offset, length uint32) (ReturnCode, []byte)
+	// writeReadCodeHandler is a writeReadHandler that can refuse with an ADS code.
+	writeReadCodeHandler func(req []byte) (ReturnCode, []byte)
+	writeHandler         func(group, offset uint32, data []byte) ReturnCode
+	readHandler          func(group, offset, length uint32) (ReturnCode, []byte)
 )
 
 type scriptableServer struct {
@@ -95,6 +97,7 @@ type scriptableServer struct {
 
 	// Per-cmd dispatch tables. key (group) used for Read/Write/WriteRead.
 	writeReadHandlers map[uint32]writeReadHandler
+	writeReadCodes    map[uint32]writeReadCodeHandler
 	writeHandlers     map[uint32]writeHandler
 	readHandlers      map[uint32]readHandler
 
@@ -175,6 +178,7 @@ func startScriptableServer(t *testing.T) *scriptableServer {
 		port:              addr.Port,
 		ln:                ln,
 		writeReadHandlers: map[uint32]writeReadHandler{},
+		writeReadCodes:    map[uint32]writeReadCodeHandler{},
 		writeHandlers:     map[uint32]writeHandler{},
 		readHandlers:      map[uint32]readHandler{},
 		delays:            map[delayKey]time.Duration{},
@@ -240,6 +244,14 @@ func (s *scriptableServer) closeClientConns() {
 func (s *scriptableServer) onWriteRead(group Group, fn writeReadHandler) {
 	s.mu.Lock()
 	s.writeReadHandlers[uint32(group)] = fn
+	s.mu.Unlock()
+}
+
+// onWriteReadCode registers a WriteRead handler that answers with its own ADS
+// code; it takes precedence over onWriteRead for the group.
+func (s *scriptableServer) onWriteReadCode(group Group, fn writeReadCodeHandler) {
+	s.mu.Lock()
+	s.writeReadCodes[uint32(group)] = fn
 	s.mu.Unlock()
 }
 
@@ -592,6 +604,17 @@ func (s *scriptableServer) dispatch(cmd CommandID, group uint32, payload []byte)
 			rc, data := fn(count, payload[16:16+writeLen])
 			return buildReadResponse(rc, data)
 		}
+		if fn := s.writeReadCodes[group]; fn != nil {
+			if len(payload) < 16 {
+				return respondErrorBytes(ReturnCodeDeviceInvalidSize)
+			}
+			writeLen := binary.LittleEndian.Uint32(payload[12:16])
+			if uint64(16+writeLen) > uint64(len(payload)) {
+				return respondErrorBytes(ReturnCodeDeviceInvalidSize)
+			}
+			rc, data := fn(payload[16 : 16+writeLen])
+			return buildReadResponse(rc, data)
+		}
 		if fn := s.writeReadHandlers[group]; fn != nil {
 			if len(payload) < 16 {
 				return respondErrorBytes(ReturnCodeDeviceInvalidSize)
@@ -800,6 +823,43 @@ func writeResponse(c net.Conn, reqBody []byte, cmd CommandID, invokeID uint32, r
 		return err
 	}
 	return nil
+}
+
+// pushNotification sends a DeviceNotification frame carrying stream, as built by
+// buildNotificationPacket, to every connected client, the way a PLC does.
+func (s *scriptableServer) pushNotification(stream []byte) {
+	s.mu.Lock()
+	conns := s.connsLocked()
+	s.mu.Unlock()
+	pushFrame(conns, stream)
+}
+
+// pushNotificationLocked is pushNotification for a handler, which runs under s.mu.
+func (s *scriptableServer) pushNotificationLocked(stream []byte) {
+	pushFrame(s.connsLocked(), stream)
+}
+
+// connsLocked snapshots the connected clients. Caller holds s.mu.
+func (s *scriptableServer) connsLocked() []net.Conn {
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	return conns
+}
+
+func pushFrame(conns []net.Conn, stream []byte) {
+	body := make([]byte, 32+len(stream))
+	binary.LittleEndian.PutUint16(body[16:18], uint16(CommandIDDeviceNotification))
+	binary.LittleEndian.PutUint16(body[18:20], 4) // State = request
+	binary.LittleEndian.PutUint32(body[20:24], uint32(len(stream)))
+	copy(body[32:], stream)
+	frame := make([]byte, 6, 6+len(body))
+	binary.LittleEndian.PutUint32(frame[2:6], uint32(len(body)))
+	frame = append(frame, body...)
+	for _, c := range conns {
+		_, _ = c.Write(frame) // one Write per frame: net.Conn never interleaves two
+	}
 }
 
 // --- Session wiring helper ---

@@ -227,7 +227,7 @@ func TestSubscribeRace_BatchOnSumUnsupportedPLC(t *testing.T) {
 
 // TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd pins the per-item bind:
 // on a PLC that rejects the sum command, each handle must be in
-// activeNotifications before the next AddDeviceNotification is issued. Binding
+// activeNotifications before fallbackWindow more Adds are issued. Binding
 // the whole batch at the end instead leaves the early handles unrecognisable
 // for the rest of the batch, which is what the PLC is streaming into.
 func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
@@ -240,7 +240,7 @@ func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 
-	const symbolCount = 4
+	const symbolCount = 3 * fallbackWindow
 	names := make([]string, symbolCount)
 	configs := make([]NotificationConfig, symbolCount)
 	for i := range names {
@@ -256,9 +256,9 @@ func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
 	nextHandle.Store(0x200)
 
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		// Every handle handed out earlier in this batch must be bound by now.
+		// Every handle handed out more than a window ago must be bound by now.
 		mu.Lock()
-		prior := append([]uint32(nil), issued...)
+		prior := append([]uint32(nil), issued[:max(0, len(issued)-(fallbackWindow-1))]...)
 		mu.Unlock()
 		sess.notifications.lock.Lock()
 		for _, h := range prior {
@@ -286,7 +286,7 @@ func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
 		}
 	}
 	if len(unboundAtNextAdd) != 0 {
-		t.Errorf("handles still unbound when the next Add was issued: %v", unboundAtNextAdd)
+		t.Errorf("handles still unbound %d Adds later: %v", fallbackWindow, unboundAtNextAdd)
 	}
 
 	sess.notifications.lock.Lock()
@@ -316,7 +316,7 @@ func TestSubscribeRace_ReloadMidBatchStrandsWholeBatch(t *testing.T) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 
-	const symbolCount = 4
+	const symbolCount = fallbackWindow + 3
 	names := make([]string, symbolCount)
 	configs := make([]NotificationConfig, symbolCount)
 	for i := range names {
@@ -338,7 +338,7 @@ func TestSubscribeRace_ReloadMidBatchStrandsWholeBatch(t *testing.T) {
 		// snapshot activeNotifications and swap the map. The amendment's
 		// correctness depends on exactly that ordering, so the test has to
 		// reproduce it rather than just move the counter.
-		if adds.Add(1) == 2 {
+		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
 			sess.bumpEpoch()
 			sess.notifications.lock.Lock()
 			for h := range sess.notifications.activeNotifications {
@@ -405,7 +405,7 @@ func TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch(t *testing.T) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 
-	const symbolCount = 3
+	const symbolCount = fallbackWindow + 2
 	names := make([]string, symbolCount)
 	configs := make([]NotificationConfig, symbolCount)
 	for i := range names {
@@ -429,7 +429,7 @@ func TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch(t *testing.T) {
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
 		// A concurrent LoadSymbols lands after the first commit: epoch moves,
 		// activeNotifications is untouched.
-		if adds.Add(1) == 2 {
+		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
 			sess.bumpEpoch()
 		}
 		return addNotifResponse{Handle: nextHandle.Add(1)}
@@ -488,7 +488,7 @@ func TestSubscribeRace_PostSweepCommitIsNotStranded(t *testing.T) {
 		t.Fatal("could not force SumDeleteNotif into the unsupported state")
 	}
 
-	const symbolCount = 2
+	const symbolCount = fallbackWindow + 1
 	names := make([]string, symbolCount)
 	configs := make([]NotificationConfig, symbolCount)
 	for i := range names {
@@ -513,7 +513,7 @@ func TestSubscribeRace_PostSweepCommitIsNotStranded(t *testing.T) {
 		// Between item 0's commit and item 1's, wipe the map the way Reconnect
 		// does — and, like Reconnect, WITHOUT bumping the epoch, so item 1's
 		// commit legitimately lands in the new map.
-		if adds.Add(1) == 2 {
+		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
 			sess.notifications.lock.Lock()
 			sess.notifications.activeNotifications = make(map[uint32]activeNotification)
 			sess.notifications.lock.Unlock()
@@ -533,24 +533,24 @@ func TestSubscribeRace_PostSweepCommitIsNotStranded(t *testing.T) {
 	}
 
 	// Item 1 committed after the sweep. It is bound, live, and owned by us.
-	if results[1].Skipped != nil {
-		t.Errorf("results[1] (%s) Skipped = %v; it committed after the sweep, so nothing stranded it",
-			names[1], results[1].Skipped)
+	if results[fallbackWindow].Skipped != nil {
+		t.Errorf("results[fallbackWindow] (%s) Skipped = %v; it committed after the sweep, so nothing stranded it",
+			names[fallbackWindow], results[fallbackWindow].Skipped)
 	}
-	if results[1].Handle == 0 {
-		t.Fatalf("results[1] (%s) has no handle despite committing", names[1])
+	if results[fallbackWindow].Handle == 0 {
+		t.Fatalf("results[fallbackWindow] (%s) has no handle despite committing", names[fallbackWindow])
 	}
 	sess.notifications.lock.Lock()
-	_, stillBound := sess.notifications.activeNotifications[results[1].Handle]
+	_, stillBound := sess.notifications.activeNotifications[results[fallbackWindow].Handle]
 	sess.notifications.lock.Unlock()
 	if !stillBound {
-		t.Errorf("handle %d is no longer bound; the batch tore down a live subscription", results[1].Handle)
+		t.Errorf("handle %d is no longer bound; the batch tore down a live subscription", results[fallbackWindow].Handle)
 	}
 	deletedMu.Lock()
-	releasedLive := slices.Contains(deleted, results[1].Handle)
+	releasedLive := slices.Contains(deleted, results[fallbackWindow].Handle)
 	deletedMu.Unlock()
 	if releasedLive {
-		t.Errorf("handle %d was deleted PLC-side while the caller still owns it", results[1].Handle)
+		t.Errorf("handle %d was deleted PLC-side while the caller still owns it", results[fallbackWindow].Handle)
 	}
 }
 
@@ -576,7 +576,7 @@ func TestSubscribeRace_StrandedSymbolCanBeResubscribed(t *testing.T) {
 	}
 	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
 
-	const symbolCount = 2
+	const symbolCount = fallbackWindow + 1
 	names := make([]string, symbolCount)
 	configs := make([]NotificationConfig, symbolCount)
 	for i := range names {
@@ -590,7 +590,7 @@ func TestSubscribeRace_StrandedSymbolCanBeResubscribed(t *testing.T) {
 	nextHandle.Store(0xA00)
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
 		// Sweep after item 0 is bound, so item 0 comes back stranded.
-		if adds.Add(1) == 2 {
+		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
 			sess.notifications.lock.Lock()
 			sess.notifications.activeNotifications = make(map[uint32]activeNotification)
 			sess.notifications.lock.Unlock()
@@ -642,7 +642,7 @@ func TestSubscribeRace_AbortedBatchStillAmendsAndReleases(t *testing.T) {
 		t.Fatal("could not force SumDeleteNotif into the unsupported state")
 	}
 
-	const symbolCount = 3
+	const symbolCount = fallbackWindow + 2
 	names := make([]string, symbolCount)
 	configs := make([]NotificationConfig, symbolCount)
 	for i := range names {
@@ -664,7 +664,7 @@ func TestSubscribeRace_AbortedBatchStillAmendsAndReleases(t *testing.T) {
 	var nextHandle atomic.Uint32
 	nextHandle.Store(0x700)
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		if adds.Add(1) == 2 {
+		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
 			// Item 0 is bound by now, so the reload lands on a committed entry and
 			// the amendment — not commitNotification's own epoch check — is what has
 			// to strand it. Then outlast the caller's deadline so the batch aborts
@@ -785,8 +785,8 @@ func TestOrphanReaperArmedAfterAbortedBatch(t *testing.T) {
 	}
 
 	// The window must be shut, or the sample below is buffered as "probably ours".
-	if n := sess.notifications.subscribeInFlight.Load(); n != 0 {
-		t.Fatalf("subscribeInFlight = %d after the batch returned; the reaper is still disabled", n)
+	if n := openSubscribeCount(sess); n != 0 {
+		t.Fatalf("open subscribes = %d after the batch returned; the reaper is still disabled", n)
 	}
 	// Past the trailing race window too.
 	time.Sleep(subscribeRaceWindow + 50*time.Millisecond)
@@ -882,8 +882,8 @@ func TestSubscribeRace_ConnectionDropsMidBatch(t *testing.T) {
 
 	// The subscribe window must have closed despite the failure, or the orphan
 	// reaper stays disabled for the life of the session.
-	if n := sess.notifications.subscribeInFlight.Load(); n != 0 {
-		t.Errorf("subscribeInFlight = %d, want 0 after the batch returned", n)
+	if n := openSubscribeCount(sess); n != 0 {
+		t.Errorf("open subscribes = %d, want 0 after the batch returned", n)
 	}
 }
 
@@ -891,7 +891,7 @@ func TestSubscribeRace_ConnectionDropsMidBatch(t *testing.T) {
 // size. It pins the cost, because the cost IS the bug: a dead transport is not
 // marked dead (only Client.Close sets tx.disconnected — listen's drop path just
 // fires ondrop), so every remaining Add waits out its own request timeout on a
-// corpse. 40 symbols dropping early means the batch holds subscribeInFlight for
+// corpse. 40 symbols dropping early means the batch holds the subscribe window open for
 // minutes, and the orphan reaper is disabled for every second of it.
 func TestSubscribeRace_ConnectionDropsMidBatchAtScale(t *testing.T) {
 	srv := startScriptableServer(t)
@@ -957,8 +957,8 @@ func TestSubscribeRace_ConnectionDropsMidBatchAtScale(t *testing.T) {
 	if transportFailures == 0 {
 		t.Errorf("no entry reported ErrNotificationTransportFailure; %d 'other' verdicts hide a link failure as something else", other)
 	}
-	if n := sess.notifications.subscribeInFlight.Load(); n != 0 {
-		t.Errorf("subscribeInFlight = %d, want 0", n)
+	if n := openSubscribeCount(sess); n != 0 {
+		t.Errorf("open subscribes = %d, want 0", n)
 	}
 }
 
@@ -1046,16 +1046,16 @@ func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	}
 	// The batch must stop issuing requests at the first refusal instead of
 	// sending all 40 against a router that has already said no.
-	if got := adds.Load(); got != 4 {
-		t.Errorf("stub answered %d Adds, want 4 — the batch carried on past the first router refusal", got)
+	if got := adds.Load(); got < 4 || got > 3+fallbackWindow {
+		t.Errorf("stub answered %d Adds, want 4 to %d (the refused one plus what was in flight) — the batch carried on past the first router refusal", got, 3+fallbackWindow)
 	}
-	if n := sess.notifications.subscribeInFlight.Load(); n != 0 {
-		t.Errorf("subscribeInFlight = %d, want 0", n)
+	if n := openSubscribeCount(sess); n != 0 {
+		t.Errorf("open subscribes = %d, want 0", n)
 	}
 }
 
 // TestOrphanDeleteAbortReason covers the reaper's last-moment guards directly.
-// The previous pair of tests for this did not: one set subscribeInFlight and
+// The previous pair of tests for this did not: one held the subscribe window open and
 // asserted no Delete RPC, but with the counter set dispatch takes the buffer
 // branch and never reaches the reaper at all, so the assertion held for the
 // wrong reason; the other raced an unsynchronised goroutine against a Store and
@@ -1089,6 +1089,17 @@ func TestOrphanDeleteAbortReason(t *testing.T) {
 			},
 			wantAbort:  true,
 			wantReason: "in flight",
+		},
+		{
+			name: "a wedged subscribe does not disable the reaper",
+			setup: func(sess *Session) {
+				tok := sess.beginSubscribe()
+				mgr := sess.notifications
+				mgr.openMu.Lock()
+				mgr.openSubscribes[tok] = time.Now().Add(-subscribeRaceMaxOpen - time.Second).UnixNano()
+				mgr.openMu.Unlock()
+			},
+			wantAbort: false,
 		},
 	}
 	for _, tt := range tests {
@@ -1257,8 +1268,8 @@ func TestEndSubscribe_DiscardIsAtomicWithDecrement(t *testing.T) {
 	if got := earlySampleCount(sess); got != 0 {
 		t.Errorf("buffered samples = %d, want 0 after the last subscribe finished", got)
 	}
-	if n := sess.notifications.subscribeInFlight.Load(); n != 0 {
-		t.Errorf("subscribeInFlight = %d, want 0", n)
+	if n := openSubscribeCount(sess); n != 0 {
+		t.Errorf("open subscribes = %d, want 0", n)
 	}
 }
 
@@ -1310,8 +1321,8 @@ func TestEndSubscribe_DiscardIsAtomicWithDecrement_Concurrent(t *testing.T) {
 	if got := earlySampleCount(sess); got != 0 {
 		t.Errorf("buffered samples = %d, want 0 once nothing is in flight", got)
 	}
-	if n := sess.notifications.subscribeInFlight.Load(); n != 0 {
-		t.Errorf("subscribeInFlight = %d, want 0", n)
+	if n := openSubscribeCount(sess); n != 0 {
+		t.Errorf("open subscribes = %d, want 0", n)
 	}
 }
 
@@ -1466,8 +1477,8 @@ func TestEndSubscribe_NestedSubscribesKeepWindowOpen(t *testing.T) {
 	if got := earlySampleCount(sess); got != 0 {
 		t.Errorf("buffered samples after last subscribe finished = %d, want 0", got)
 	}
-	if n := sess.notifications.subscribeInFlight.Load(); n != 0 {
-		t.Errorf("subscribeInFlight = %d, want 0", n)
+	if n := openSubscribeCount(sess); n != 0 {
+		t.Errorf("open subscribes = %d, want 0", n)
 	}
 }
 
@@ -1719,4 +1730,58 @@ func TestSubscribeRaceActive_ProgressKeepsSlowSubscribeOpen(t *testing.T) {
 	if len(ch) == 0 {
 		t.Errorf("first sample of a handle from a slow but progressing subscribe was dropped")
 	}
+}
+
+// With Adds in flight, a handle can stream before it is bound. Its first sample
+// must still reach the caller: here the PLC sends it even before the Add's reply.
+func TestSubscribeFallback_FirstSampleBeforeBindIsDelivered(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	sess, c := newWiredTestSession(t, srv)
+	c.SetNotificationHandler(sess.handleNotification)
+	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+		t.Fatal("could not force SumAddNotif into the unsupported state")
+	}
+	const symbolCount = 3 * fallbackWindow
+	configs := make([]NotificationConfig, symbolCount)
+	for i := range configs {
+		name := fmt.Sprintf("MAIN.first%d", i)
+		preSeedTypedSymbol(sess, name, uint32(0xC000+i))
+		configs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange}
+	}
+	var nextHandle atomic.Uint32
+	nextHandle.Store(0x400)
+	srv.onAddDeviceNotification(func(addNotifRequest) addNotifResponse {
+		h := nextHandle.Add(1)
+		srv.pushNotificationLocked(buildNotificationPacket(h, uint64(h), intSample(uint16(h))))
+		return addNotifResponse{Handle: h}
+	})
+
+	ch := make(chan *Update, 4*symbolCount)
+	results, err := sess.AddSymbolNotifications(context.Background(), configs, ch)
+	if err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	for i, r := range results {
+		if r.Skipped != nil || r.Error != ReturnCodeNoErrors {
+			t.Fatalf("results[%d]: Skipped=%v Error=0x%X", i, r.Skipped, uint32(r.Error))
+		}
+	}
+	got := map[string]bool{}
+	deadline := time.After(3 * time.Second)
+	for len(got) < symbolCount {
+		select {
+		case u := <-ch:
+			got[strings.ToLower(u.Variable)] = true
+		case <-deadline:
+			t.Fatalf("first samples delivered for %d of %d symbols", len(got), symbolCount)
+		}
+	}
+}
+
+// openSubscribeCount is how many subscribes have opened and not yet closed.
+func openSubscribeCount(sess *Session) int {
+	sess.notifications.openMu.Lock()
+	defer sess.notifications.openMu.Unlock()
+	return len(sess.notifications.openSubscribes)
 }

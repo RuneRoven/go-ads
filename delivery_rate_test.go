@@ -47,7 +47,7 @@ func TestCheckDeliveryRates_WarnsOnceAboutSlowSubscriptions(t *testing.T) {
 
 	m := sess.notifications
 	add := func(h uint32, name string, expect time.Duration) *symbolRate {
-		r := m.rateFor(name, expect)
+		r := m.rateFor(name, expect, 0)
 		m.activeNotifications[h] = activeNotification{Sym: &symbol{FullName: name}, rate: r}
 		return r
 	}
@@ -85,7 +85,7 @@ func TestDispatch_CountsSamplesPerSubscription(t *testing.T) {
 	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
 	sym := preSeedTypedSymbol(sess, "MAIN.n", 0xC0DE)
 	ch := make(chan *Update, 8)
-	rate := sess.notifications.rateFor("MAIN.n", time.Millisecond)
+	rate := sess.notifications.rateFor("MAIN.n", time.Millisecond, 0)
 	sess.notifications.activeNotifications[0x42] = activeNotification{Sym: sym, Ch: ch, rate: rate}
 	for i := range 5 {
 		sess.dispatchSample(t.Context(), 0x42, uint64(1000+i), intSample(uint16(i)), true)

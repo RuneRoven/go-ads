@@ -640,3 +640,23 @@ func TestTestLogHandler_ResolvesLogValuer(t *testing.T) {
 		t.Errorf("secret attr = %q, want %q (attrs: %v)", got, want, pw.Attrs)
 	}
 }
+
+// LoadSymbolList replaces the cache with a list that has no children, so the
+// table no longer counts as fully loaded and ListSymbols must refuse.
+func TestLoadSymbolList_AfterLoadSymbolsClearsFullyLoaded(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onRead(GroupSymbolUploadInfo2, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, make([]byte, 24) })
+	srv.onRead(GroupSymbolUpload, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
+	sess, _ := newWiredTestSession(t, srv)
+	sess.cache.lock.Lock()
+	sess.cache.symbolsFullyLoaded = true // as LoadSymbols leaves it
+	sess.cache.lock.Unlock()
+
+	if err := sess.LoadSymbolList(context.Background(), SlowDiscoveryConfig{}); err != nil {
+		t.Fatalf("LoadSymbolList: %v", err)
+	}
+	if _, err := sess.ListSymbols(); err == nil {
+		t.Error("ListSymbols succeeded on a list-only table; want the error that asks for LoadSymbols")
+	}
+}

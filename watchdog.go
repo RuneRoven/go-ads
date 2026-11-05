@@ -13,8 +13,8 @@ var monoBase = time.Now()
 // monoNow is a monotonic clock reading, immune to wall-clock steps.
 func monoNow() time.Duration { return time.Since(monoBase) }
 
-// stalledSubscriptions returns the cyclic subscriptions silent for longer than
-// both stalledCycles of their interval and floor, and one of their names.
+// stalledSubscriptions returns the cyclic subscriptions silent beyond stalledCycles
+// of their interval and floor, plus their MaxDelay, and one of their names.
 func (sess *Session) stalledSubscriptions(floor time.Duration) (map[*symbolRate]bool, string) {
 	now := monoNow()
 	stalled := map[*symbolRate]bool{}
@@ -29,7 +29,7 @@ func (sess *Session) stalledSubscriptions(floor time.Duration) (map[*symbolRate]
 		if expect <= 0 {
 			continue
 		}
-		limit := max(stalledCycles*expect, floor)
+		limit := max(stalledCycles*expect, floor) + time.Duration(e.rate.maxDelay.Load())
 		if now-time.Duration(e.rate.lastArrival.Load()) <= limit {
 			continue
 		}
@@ -113,5 +113,6 @@ func (sess *Session) handleStalled(stalled map[*symbolRate]bool, example string,
 	}
 	if sess.recoverStalledSubscriptions(stalled) != recoveryDeferred {
 		streak.attempt()
+		sess.warnIfFlapping(streak.failures)
 	}
 }

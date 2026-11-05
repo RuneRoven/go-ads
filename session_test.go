@@ -1057,7 +1057,7 @@ func TestAutoReload_NoOldHandles_SkipsDelete(t *testing.T) {
 // transport-level probe errors (RST/EOF/timeout/closed) as retryable, so
 // ensureRouteOnConnect's redial-retry path engages on transient PLC slot
 // conflicts instead of spuriously firing AddRoute.
-func TestIsProbeRetryable_TransportLevel(t *testing.T) {
+func TestIsTransportDead_TransportLevel(t *testing.T) {
 	connResetOp := &net.OpError{
 		Op:  "read",
 		Net: "tcp",
@@ -1082,8 +1082,8 @@ func TestIsProbeRetryable_TransportLevel(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := isProbeRetryable(tc.err); got != tc.want {
-				t.Errorf("isProbeRetryable(%v) = %v, want %v", tc.err, got, tc.want)
+			if got := isTransportDead(tc.err); got != tc.want {
+				t.Errorf("isTransportDead(%v) = %v, want %v", tc.err, got, tc.want)
 			}
 		})
 	}
@@ -1233,5 +1233,34 @@ func TestConnect_LocalModeDefaultsNetIDWhenUnset(t *testing.T) {
 	if want := [6]byte{127, 0, 0, 1, 1, 1}; sess.target.NetID != want {
 		t.Errorf("target NetID = %s, want %s (no fallback applied)",
 			sess.target.NetIDString(), AMSAddress{NetID: want}.NetIDString())
+	}
+}
+
+// Once the reload cap is spent, AutoReload degrades to Ignore: every active
+// handle's next sample must carry the stale flag.
+func TestSession_AutoReload_CapExhaustedMarksHandlesStale(t *testing.T) {
+	sess := newTestConnection()
+	defer sess.lifecycle.shutdown()
+	sess.versionStrategy = SymbolVersionAutoReload
+	sess.maxReloadAttempts = 1
+	sess.reloadWindow = time.Minute
+	sess.reloadAttempts = []time.Time{time.Now()} // the cap is already spent
+
+	const h1, h2 uint32 = 11, 22
+	sess.notifications.lock.Lock()
+	sess.notifications.activeNotifications[h1] = activeNotification{Sym: &symbol{FullName: "a"}}
+	sess.notifications.activeNotifications[h2] = activeNotification{Sym: &symbol{FullName: "b"}}
+	sess.notifications.lock.Unlock()
+
+	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	deadline := time.Now().Add(2 * time.Second)
+	for sess.reloadInProgress.Load() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	for _, h := range []uint32{h1, h2} {
+		if _, ok := sess.consumeStaleFlag(h); !ok {
+			t.Errorf("handle %d: no stale flag after the reload cap was exhausted", h)
+		}
 	}
 }

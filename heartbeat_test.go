@@ -129,8 +129,7 @@ func TestHeartbeat_NotDeliveredToTheCaller(t *testing.T) {
 	// beat is RECORDED (otherwise the watchdog fires spuriously and churns every
 	// subscription) and that the reaper does not mistake our own handle for a
 	// leaked one and delete it.
-	before := sess.notifications.heartbeatLastNs.Load()
-	time.Sleep(5 * time.Millisecond)
+	before := sess.notifications.heartbeatBeats.Load()
 	if err := sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1})); err != nil {
 		t.Fatalf("drivePacket: %v", err)
 	}
@@ -139,8 +138,8 @@ func TestHeartbeat_NotDeliveredToTheCaller(t *testing.T) {
 		t.Errorf("heartbeat sample delivered to the caller: %+v", u)
 	case <-time.After(300 * time.Millisecond):
 	}
-	if got := sess.notifications.heartbeatLastNs.Load(); got <= before {
-		t.Errorf("beat not recorded: lastNs %d -> %d; the watchdog would conclude the beats had stopped", before, got)
+	if got := sess.notifications.heartbeatBeats.Load(); got <= before {
+		t.Errorf("beat not recorded: beats %d -> %d; the watchdog would conclude the beats had stopped", before, got)
 	}
 	// The reaper must delete a handle that is genuinely nobody's, and must not
 	// delete the heartbeat. The first half is what makes the second half mean
@@ -312,6 +311,10 @@ func TestHeartbeat_RecoverySurvivesAnUnavailablePLC(t *testing.T) {
 	serving.Store(true)
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
+		// A runtime back in RUN delivers the registered heartbeat again.
+		if hb := sess.notifications.heartbeatHandle.Load(); hb != 0 {
+			_ = sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1}))
+		}
 		if adds.Load() > before {
 			sess.notifications.lock.Lock()
 			active := len(sess.notifications.activeNotifications)
@@ -922,9 +925,8 @@ func TestHeartbeat_DetectionSurvivesABackwardClockStep(t *testing.T) {
 	}
 	afterSetup := adds.Load()
 
-	// The clock jumps backwards by an hour: the stored "last beat" is now an hour in
-	// the future. Under the old timestamp comparison this made silence unmeasurable.
-	sess.notifications.heartbeatLastNs.Store(time.Now().Add(time.Hour).UnixNano())
+	// Silence is counted in watcher ticks, not compared against a stored wall-clock
+	// time, so a clock step has nothing to corrupt.
 
 	// Beats stop. The detector must still fire, because it counts ticks.
 	deadline := time.Now().Add(4 * time.Second)
@@ -1127,6 +1129,10 @@ func TestHeartbeat_RecoveryKeepsALargeConfigSet(t *testing.T) {
 	serving.Store(true)
 	deadline := time.Now().Add(10 * time.Second)
 	for {
+		// A runtime back in RUN delivers the registered heartbeat again.
+		if hb := sess.notifications.heartbeatHandle.Load(); hb != 0 {
+			_ = sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1}))
+		}
 		sess.notifications.lock.Lock()
 		active := len(sess.notifications.activeNotifications)
 		pending := len(sess.notifications.pending)
@@ -1400,11 +1406,17 @@ func TestHeartbeatAllowedTicks(t *testing.T) {
 		cycle:               2 * time.Second,
 		want:                10,
 	}, {
-		name:                "10s cycle: the first failure must not shrink the window below the base",
+		name:                "the default 2s cycle doubles up to a 5 minute window",
+		base:                5,
+		consecutiveFailures: maxFailureBackoffShift,
+		cycle:               2 * time.Second,
+		want:                150, // 5<<6 = 320 ticks, capped at 300s/2s
+	}, {
+		name:                "a cycle of a third of the cap: the first failure must not shrink the window below the base",
 		base:                5,
 		consecutiveFailures: 1,
-		cycle:               10 * time.Second,
-		want:                5, // cap is 3 ticks here; flooring at base keeps 50s, not 30s
+		cycle:               maxHeartbeatRecoveryBackoff / 3,
+		want:                5, // cap is 3 ticks here; flooring at base keeps the window, not the cap
 	}, {
 		name:                "cycle exactly at the cap boundary still floors at the base",
 		base:                5,
@@ -1412,23 +1424,23 @@ func TestHeartbeatAllowedTicks(t *testing.T) {
 		cycle:               maxHeartbeatRecoveryBackoff,
 		want:                5, // cap is 1 tick
 	}, {
-		name:                "31s cycle: the cap still binds even though it truncates to zero ticks",
+		name:                "a cycle past the cap: the cap still binds even though it truncates to zero ticks",
 		base:                5,
 		consecutiveFailures: 1,
-		cycle:               31 * time.Second,
-		want:                5, // without the floor the cap is skipped and this is 10 (~5min)
+		cycle:               maxHeartbeatRecoveryBackoff + time.Second,
+		want:                5, // without the floor the cap is skipped and this is 10
 	}, {
-		name:                "31s cycle, many failures: bounded, not base*64",
+		name:                "a cycle past the cap, many failures: bounded, not base*64",
 		base:                5,
 		consecutiveFailures: 20,
-		cycle:               31 * time.Second,
-		want:                5, // 5<<6 = 320 ticks = ~2.7h if the cap is skipped
+		cycle:               maxHeartbeatRecoveryBackoff + time.Second,
+		want:                5, // 5<<6 = 320 ticks of 5 minutes each if the cap is skipped
 	}, {
 		name:                "failures beyond the shift limit stop doubling",
 		base:                5,
 		consecutiveFailures: maxFailureBackoffShift + 4,
 		cycle:               10 * time.Millisecond,
-		want:                320, // 5<<6; the 3000-tick wall-clock cap is not reached
+		want:                320, // 5<<6; the wall-clock cap is not reached
 	}, {
 		name:                "at the shift limit itself the answer is the same",
 		base:                5,
@@ -1436,11 +1448,11 @@ func TestHeartbeatAllowedTicks(t *testing.T) {
 		cycle:               10 * time.Millisecond,
 		want:                320,
 	}, {
-		name:                "short cycle: the wall-clock cap binds before the shift limit",
+		name:                "the wall-clock cap binds before the shift limit",
 		base:                5,
 		consecutiveFailures: 4,
-		cycle:               time.Second,
-		want:                30, // 5<<4 = 80 ticks, capped to 30s/1s
+		cycle:               maxHeartbeatRecoveryBackoff / 30,
+		want:                30, // 5<<4 = 80 ticks, capped at 30 ticks
 	}, {
 		name:                "sub-base cap and no failures is still the base",
 		base:                7,
@@ -1958,8 +1970,8 @@ func TestRecoveryStreak_FlappingKeepsBackingOff(t *testing.T) {
 	if r.failures != 0 {
 		t.Errorf("failures=%d after a stable stretch, want 0", r.failures)
 	}
-	if got := heartbeatAllowedTicks(5, 3, 2*time.Second); got != 15 {
-		t.Errorf("allowed ticks after 3 flaps = %d, want the cap 15", got)
+	if got := heartbeatAllowedTicks(5, 3, 2*time.Second); got != 40 {
+		t.Errorf("allowed ticks after 3 flaps = %d, want 40 (80s, still doubling)", got)
 	}
 }
 
@@ -2006,4 +2018,96 @@ func TestHeartbeat_WaitsForAnInFlightSubscribe(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Errorf("the subscribe finished, the beats are still silent, and nothing re-subscribed within 4s")
+}
+
+// A PLC that keeps losing the subscriptions right after each re-subscribe is
+// reported once, as a load problem the caller has to fix, not retried silently.
+func TestWarnIfFlapping_ReportsOncePerConnection(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	logs := &testLogHandler{}
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	sess.logger = slog.New(logs)
+	const msg = "the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load"
+
+	sess.warnIfFlapping(flappingAfter - 1)
+	if n := logs.countByMessage(msg); n != 0 {
+		t.Fatalf("reported after %d recoveries, before the threshold", flappingAfter-1)
+	}
+	sess.warnIfFlapping(flappingAfter)
+	sess.warnIfFlapping(flappingAfter + 1)
+	errs := 0
+	for _, r := range logs.recordsByLevel(slog.LevelError) {
+		if r.Message == msg {
+			errs++
+		}
+	}
+	if errs != 1 {
+		t.Errorf("%d Error reports for one flapping connection, want 1", errs)
+	}
+	if n := logs.countByMessage(msg); n != 2 {
+		t.Errorf("%d reports in all, want 2 (the repeat at Debug)", n)
+	}
+}
+
+// After a full re-subscribe that did not hold, the next silences are checked with
+// the heartbeat alone: one Add, not one per symbol. Everything is re-subscribed
+// again only once beats flow.
+func TestHeartbeat_ProbesWithTheBeatAfterAFailedRecovery(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var dataAdds, beatAdds atomic.Int32
+	var nextHandle atomic.Uint32
+	nextHandle.Store(0x700)
+	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+		if Group(req.Group) == GroupSymbolVersion {
+			beatAdds.Add(1)
+		} else {
+			dataAdds.Add(1)
+		}
+		return addNotifResponse{Handle: nextHandle.Add(1)}
+	})
+	srv.onDeleteDeviceNotification(func(uint32) ReturnCode { return ReturnCodeNoErrors })
+	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(100*time.Millisecond, 2))
+	c.SetNotificationHandler(sess.handleNotification)
+	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+		t.Fatal("could not force the sum commands into the unsupported state")
+	}
+	const tags = 20
+	cfgs := make([]NotificationConfig, tags)
+	for i := range cfgs {
+		name := fmt.Sprintf("MAIN.n%d", i)
+		preSeedTypedSymbol(sess, name, 0x2000+uint32(i))
+		cfgs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange}
+	}
+	if _, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 64)); err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	beat := func() {
+		hb := sess.notifications.heartbeatHandle.Load()
+		_ = sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1}))
+	}
+	for range 6 {
+		beat()
+		time.Sleep(60 * time.Millisecond)
+	}
+
+	waitUntil(t, 3*time.Second, "the first full re-subscribe", func() bool { return dataAdds.Load() >= 2*tags })
+	beat() // one beat, then silence again: the re-subscribe did not hold
+	time.Sleep(1500 * time.Millisecond)
+	if got := dataAdds.Load(); got != 2*tags {
+		t.Errorf("data Adds = %d while the PLC stayed silent after a failed recovery, want %d: each check re-subscribed everything", got, 2*tags)
+	}
+	if beatAdds.Load() < 3 {
+		t.Errorf("heartbeat Adds = %d, want the silence checked with the heartbeat", beatAdds.Load())
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for dataAdds.Load() < 3*tags && time.Now().Before(deadline) {
+		beat()
+		time.Sleep(60 * time.Millisecond)
+	}
+	if got := dataAdds.Load(); got != 3*tags {
+		t.Errorf("data Adds = %d once beats flowed again, want %d: everything re-subscribed once", got, 3*tags)
+	}
 }

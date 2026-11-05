@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -40,6 +41,9 @@ type notificationManager struct {
 	activeNotifications map[uint32]activeNotification
 	// rates outlive handles: one per subscribed symbol, keyed like configsByKey.
 	rates map[string]*symbolRate
+	// unreleased are handles a release never got to the PLC; the next
+	// takeNotificationHandles hands them out again.
+	unreleased []uint32
 	// pending holds the resubscribe-aware copy of every active user
 	// subscription. Internal type — exposed via NotificationConfig in public
 	// API. configsByKey mirrors pending for O(1) duplicate-subscribe probes
@@ -66,15 +70,6 @@ type notificationManager struct {
 	openMu             sync.Mutex
 	openSubscribes     map[subscribeToken]int64
 	nextSubscribeToken uint64
-
-	// subscribeInFlight mirrors len(openSubscribes) for lock-free reads on the
-	// dispatch path and in tests. Written under openMu; authoritative answers
-	// about the window come from newestOpenSubscribe. A subscribe is in flight
-	// once it has issued the PLC-side Add and before it has committed every
-	// handle into activeNotifications: during that gap an unknown handle is
-	// presumed ours, so the sample is buffered (see earlySamples) and the orphan
-	// reaper stays out.
-	subscribeInFlight atomic.Int64
 
 	// earlySamples holds samples that arrived for a handle before its
 	// activeNotifications insert landed, keyed by handle. Guarded by
@@ -119,12 +114,9 @@ type notificationManager struct {
 	orphanWarnNs   atomic.Int64
 	orphanDeletes  atomic.Int64
 	orphanDeleteNs atomic.Int64
-	// heartbeatLastNs is kept for the log line only ("silentFor"), never for the
-	// decision. A stepped clock makes it a confusing number, not a wrong outcome.
-	heartbeatLastNs atomic.Int64
 
-	// resubscribeMu serialises whole re-subscribe sequences. Three paths run one --
-	// reconnect, auto-reload after an online change, heartbeat recovery -- and each
+	// resubscribeMu serialises whole re-subscribe sequences. Four paths run one --
+	// reconnect, auto-reload, heartbeat recovery, stalled-subscription recovery -- and each
 	// snapshots pending and clears it, so two at once leaves one reading an empty
 	// intent or both registering the same symbols twice on the PLC. Not `lock`,
 	// which is the dispatch hot path's; never held while taking it beyond a snapshot.
@@ -419,12 +411,13 @@ func (sess *Session) takeNotificationHandles(quiesceDispatch bool) []uint32 {
 		sess.notifications.lastSubscribeNs.Store(time.Now().UnixNano())
 	}
 	sess.notifications.activeNotifications = make(map[uint32]activeNotification)
+	handles = append(handles, sess.notifications.unreleased...)
+	sess.notifications.unreleased = nil
 	sess.notifications.lock.Unlock()
 
 	if hb := sess.notifications.heartbeatHandle.Swap(0); hb != 0 {
 		handles = append(handles, hb)
 	}
-	sess.notifications.heartbeatLastNs.Store(time.Now().UnixNano())
 	return handles
 }
 
@@ -438,9 +431,15 @@ func (sess *Session) releaseNotificationHandles(ctx context.Context, handles []u
 	if len(handles) == 0 {
 		return 0
 	}
-	deleted := sess.bestEffortDeleteNotifications(ctx, handles)
+	deleted, unreached := sess.bestEffortDeleteReporting(ctx, handles)
+	if len(unreached) > 0 {
+		// The PLC still serves these; forgetting them doubles its load after the link returns.
+		sess.notifications.lock.Lock()
+		sess.notifications.unreleased = append(sess.notifications.unreleased, unreached...)
+		sess.notifications.lock.Unlock()
+	}
 	sess.logger.Info("released PLC notification handles", "why", why,
-		"requested", len(handles), "deleted", deleted)
+		"requested", len(handles), "deleted", deleted, "keptForLater", len(unreached))
 	return deleted
 }
 
@@ -550,6 +549,9 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 		}
 		return 0, fmt.Errorf("symbol %q removed from cache during subscribe (likely online change or LoadSymbols)", symbolName)
 	}
+	// Before notifications.lock: it may wait for a task-table read in flight, and
+	// every incoming sample needs that lock.
+	expected := sess.expectedInterval(notifRequest{mode: actualMode, cycle: cycleTime, ctxMask: fresh.ContextMask})
 	// Re-check under notifications.lock to defend the channel/duplicate invariants
 	// against concurrent callers that passed the pre-check while we were
 	// doing the PLC roundtrip. On mismatch, release the just-acquired PLC handle.
@@ -579,11 +581,10 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 		return 0, fmt.Errorf("symbol %q already has an active notification; delete it before re-subscribing", symbolName)
 	}
 	defer sess.notifications.lock.Unlock()
-	expected := sess.expectedInterval(notifRequest{mode: actualMode, cycle: cycleTime, ctxMask: fresh.ContextMask})
 	sess.notifications.activeNotifications[handle] = activeNotification{
 		Sym:  fresh,
 		Ch:   updateReceiver,
-		rate: sess.notifications.rateFor(symbolName, expected),
+		rate: sess.notifications.rateFor(symbolName, expected, maxDelay),
 	}
 	// The PLC gave us this handle, so it is part of what a healthy session holds.
 	sess.notifications.raiseRegistered()
@@ -628,14 +629,17 @@ func nextSubscribeChunk(size int, took time.Duration) int {
 // Error is the PLC's verdict and NoErrors means Handle is valid. Do not close ch
 // while notifications are active.
 func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []NotificationConfig, ch chan *Update) ([]SumNotificationResult, error) {
-	if len(configs) <= subscribeChunk {
-		return sess.addSymbolNotificationChunk(ctx, configs, ch)
-	}
 	results := make([]SumNotificationResult, 0, len(configs))
 	for start, size := 0, subscribeChunk; start < len(configs); {
 		end := min(start+size, len(configs))
 		began := time.Now()
 		res, err := sess.addSymbolNotificationChunk(ctx, configs[start:end], ch)
+		if err != nil && end-start > subscribeChunkMin && chunkTimedOut(ctx, err, res) {
+			size = max(subscribeChunkMin, (end-start)/2)
+			sess.logger.Warn("subscribe chunk timed out; retrying it in smaller chunks",
+				"chunk", end-start, "retryChunk", size, "error", err)
+			continue
+		}
 		if err != nil {
 			if res == nil && start == 0 {
 				return nil, err // refused before anything went out, as for a single chunk
@@ -657,6 +661,31 @@ func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []Notif
 		start = end
 	}
 	return results, nil
+}
+
+// abandonChunk marks every result of a chunk not yet decided as not attempted,
+// because the PLC stopped answering; the error is not a timeout, so no retry.
+func (sess *Session) abandonChunk(results []SumNotificationResult, cause error) ([]SumNotificationResult, error) {
+	// %v, not %w: a wrapped timeout would make chunkTimedOut send the chunk again.
+	err := fmt.Errorf("%w: the PLC answers no symbol lookup (%v)", ErrNotificationTransportFailure, cause) //nolint:errorlint // see above
+	for i := range results {
+		if results[i].Skipped == nil {
+			results[i].Skipped = err
+		}
+	}
+	sess.logger.Warn("subscribe abandoned: the PLC answers no symbol lookup", "error", cause)
+	return results, err
+}
+
+// chunkTimedOut reports a chunk the PLC did not answer in time and of which
+// nothing was committed, so it can be sent again in smaller pieces.
+func chunkTimedOut(ctx context.Context, err error, res []SumNotificationResult) bool {
+	if ctx.Err() != nil || isDeviceAnswer(err) || !errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	return !slices.ContainsFunc(res, func(r SumNotificationResult) bool {
+		return r.Skipped == nil || !errors.Is(r.Skipped, ErrNotificationTransportFailure)
+	})
 }
 
 // addSymbolNotificationChunk subscribes one chunk in one round-trip; see
@@ -725,6 +754,15 @@ func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []N
 		batchSeen[key] = struct{}{}
 
 		symbol, err := sess.getSymbol(ctx, cfg.SymbolName)
+		if err != nil && !isDeviceVerdict(err) && ctx.Err() == nil {
+			// A timeout says nothing about the symbol, and a skip loses the tag for good.
+			symbol, err = sess.getSymbol(ctx, cfg.SymbolName)
+			if isUnservedError(err) {
+				// Twice unanswered: the PLC is not answering, and asking per tag
+				// would cost every remaining tag its own timeouts.
+				return sess.abandonChunk(results, err)
+			}
+		}
 		if err != nil {
 			results[i].Skipped = fmt.Errorf("resolve symbol %q: %w", cfg.SymbolName, err)
 			sess.logger.Debug("error getting symbol for batch notification", "error", err, "symbol", cfg.SymbolName)
@@ -966,6 +1004,13 @@ func (sess *Session) commitNotification(cfg NotificationConfig, handle uint32, c
 	sess.cache.lock.Lock()
 	fresh := sess.cache.symbols[symbolKey(cfg.SymbolName)]
 	sess.cache.lock.Unlock()
+	// Before notifications.lock: it may wait for a task-table read in flight, and
+	// every incoming sample needs that lock.
+	var expected time.Duration
+	if fresh != nil {
+		mode, _ := notificationCycleField(cfg.TransmissionMode, fresh.ContextMask, cfg.CycleTime)
+		expected = sess.expectedInterval(notifRequest{mode: mode, cycle: cfg.CycleTime, ctxMask: fresh.ContextMask})
+	}
 
 	sess.notifications.lock.Lock()
 	defer sess.notifications.lock.Unlock()
@@ -990,12 +1035,10 @@ func (sess *Session) commitNotification(cfg NotificationConfig, handle uint32, c
 		return fmt.Errorf("symbol %q subscribed concurrently during batch: %w", cfg.SymbolName, ErrNotificationDuplicate)
 	}
 
-	mode, _ := notificationCycleField(cfg.TransmissionMode, fresh.ContextMask, cfg.CycleTime)
-	expected := sess.expectedInterval(notifRequest{mode: mode, cycle: cfg.CycleTime, ctxMask: fresh.ContextMask})
 	sess.notifications.activeNotifications[handle] = activeNotification{
 		Sym:  fresh,
 		Ch:   ch,
-		rate: sess.notifications.rateFor(cfg.SymbolName, expected),
+		rate: sess.notifications.rateFor(cfg.SymbolName, expected, cfg.MaxDelay),
 	}
 	// Same as the single-subscribe site: this is what a healthy session holds.
 	// Missing it here made the gap check inert for every batch subscriber, which

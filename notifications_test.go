@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1532,5 +1533,209 @@ func TestNextSubscribeChunk(t *testing.T) {
 		if got := nextSubscribeChunk(tc.size, tc.took); got != tc.want {
 			t.Errorf("nextSubscribeChunk(%d, %v) = %d, want %d", tc.size, tc.took, got, tc.want)
 		}
+	}
+}
+
+// A PLC that answers a delete with 0x715 no longer knows this client, so every
+// other handle of it is gone as well: deleting them one by one only costs time.
+func TestBestEffortDeleteNotifications_ClientUnknownEndsTheFallback(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var deletes atomic.Int32
+	srv.onDeleteDeviceNotification(func(uint32) ReturnCode {
+		deletes.Add(1)
+		return ReturnCodeDeviceClientUnknown
+	})
+	logs := &testLogHandler{}
+	sess, c := newWiredTestSession(t, srv)
+	sess.logger = slog.New(logs)
+	c.logger = slog.New(logs)
+	if !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+		t.Fatal("could not force the sum delete into the unsupported state")
+	}
+
+	handles := make([]uint32, 40)
+	for i := range handles {
+		handles[i] = uint32(i + 1)
+	}
+	if got := sess.bestEffortDeleteNotifications(context.Background(), handles); got != len(handles) {
+		t.Errorf("released %d of %d handles, want all: 0x715 means none of them exists any more", got, len(handles))
+	}
+	if n := deletes.Load(); n > fallbackWindow {
+		t.Errorf("sent %d deletes after the PLC said it no longer knows this client, want at most the %d already in flight", n, fallbackWindow)
+	}
+	if w := len(logs.recordsByLevel(slog.LevelWarn)); w != 0 {
+		t.Errorf("%d warnings for handles the PLC had already dropped, want 0", w)
+	}
+}
+
+// A release that cannot reach the PLC must not forget the handles: the PLC keeps
+// serving them, so the next release (a reconnect, a recovery, Close) tries again.
+func TestReleaseNotificationHandles_KeepsWhatTheTransportNeverDelivered(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.dropConnAlways(CommandIDDeleteDeviceNotification)
+	sess, c := newWiredTestSession(t, srv)
+	if !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+		t.Fatal("could not force the sum delete into the unsupported state")
+	}
+	sess.notifications.lock.Lock()
+	for _, h := range []uint32{0x11, 0x12, 0x13} {
+		sess.notifications.activeNotifications[h] = activeNotification{Sym: &symbol{FullName: "MAIN.n"}}
+	}
+	sess.notifications.lock.Unlock()
+
+	if deleted := sess.releaseNotificationHandles(context.Background(), sess.takeNotificationHandles(true), "test"); deleted != 0 {
+		t.Fatalf("deleted %d over a dead transport", deleted)
+	}
+	got := sess.takeNotificationHandles(false)
+	slices.Sort(got)
+	if want := []uint32{0x11, 0x12, 0x13}; !slices.Equal(got, want) {
+		t.Errorf("handles handed out for the next release = %x, want %x", got, want)
+	}
+	if again := sess.takeNotificationHandles(false); len(again) != 0 {
+		t.Errorf("handles handed out twice: %x", again)
+	}
+}
+
+// A chunk the PLC did not answer in time is retried in smaller chunks instead of
+// failing the whole subscribe: a slow PLC manages less per request.
+func TestAddSymbolNotifications_TimedOutChunkIsRetriedSmaller(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var sizes []int
+	var mu sync.Mutex
+	var nextHandle atomic.Uint32
+	nextHandle.Store(0x5000)
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		n := len(req) / 40
+		mu.Lock()
+		sizes = append(sizes, n)
+		mu.Unlock()
+		if n > subscribeChunk/2 {
+			time.Sleep(400 * time.Millisecond) // too many for this PLC: past the timeout
+		}
+		items := make([]sumNotifResponse, n)
+		for i := range items {
+			items[i] = sumNotifResponse{Handle: nextHandle.Add(1)}
+		}
+		return buildSumAddNotifPayload(items)
+	})
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	c.requestTimeout = 300 * time.Millisecond
+	cfgs := make([]NotificationConfig, subscribeChunk)
+	for i := range cfgs {
+		name := fmt.Sprintf("MAIN.slow%d", i)
+		preSeedTypedSymbol(sess, name, 0x6000+uint32(i))
+		cfgs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange}
+	}
+
+	results, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 1))
+	if err != nil {
+		t.Fatalf("AddSymbolNotifications: %v (chunk sizes sent: %v)", err, sizes)
+	}
+	for i, r := range results {
+		if r.Skipped != nil || r.Error != ReturnCodeNoErrors {
+			t.Fatalf("results[%d]: Skipped=%v Error=0x%X", i, r.Skipped, uint32(r.Error))
+		}
+	}
+	t.Logf("chunk sizes sent: %v", sizes)
+}
+
+// Only a chunk the PLC left unanswered, with nothing committed, is worth resending.
+func TestChunkTimedOut(t *testing.T) {
+	timeout := fmt.Errorf("sum command failed: %w", context.DeadlineExceeded)
+	lost := SumNotificationResult{Skipped: fmt.Errorf("%w: %w", ErrNotificationTransportFailure, timeout)}
+	done, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		res  []SumNotificationResult
+		want bool
+	}{
+		{name: "nothing committed", ctx: context.Background(), err: timeout, res: []SumNotificationResult{lost, lost}, want: true},
+		{name: "refused before sending", ctx: context.Background(), err: timeout, want: true},
+		{name: "some committed", ctx: context.Background(), err: timeout, res: []SumNotificationResult{{Handle: 1}, lost}},
+		{name: "the PLC answered", ctx: context.Background(), err: ReturnCodeDeviceBusy, res: []SumNotificationResult{lost}},
+		{name: "the caller gave up", ctx: done, err: timeout, res: []SumNotificationResult{lost}},
+		{name: "transport closed", ctx: context.Background(), err: ErrTransportClosed, res: []SumNotificationResult{lost}},
+	} {
+		if got := chunkTimedOut(tc.ctx, tc.err, tc.res); got != tc.want {
+			t.Errorf("%s: chunkTimedOut = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A PLC that answers no lookup at all must cost a subscribe a few timeouts, not
+// one per tag: the per-name fallback is for PLCs without batches, not hung ones.
+func TestAddSymbolNotifications_UnansweredLookupsEndTheBatch(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.delayBefore(CommandIDReadWrite, uint32(GroupSumupReadWrite), time.Hour)
+	srv.delayBefore(CommandIDReadWrite, uint32(GroupSymbolInfoByNameEx), time.Hour)
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	c.requestTimeout = 100 * time.Millisecond
+	cfgs := make([]NotificationConfig, 20)
+	for i := range cfgs {
+		cfgs[i] = NotificationConfig{SymbolName: fmt.Sprintf("MAIN.gone%d", i), TransmissionMode: TransModeServerOnChange}
+	}
+
+	start := time.Now()
+	results, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 1))
+	took := time.Since(start)
+	if err == nil {
+		t.Error("a subscribe against a PLC that answers nothing reported success")
+	}
+	for i, r := range results {
+		if r.Skipped == nil {
+			t.Errorf("results[%d] not skipped", i)
+		}
+	}
+	if took > 1500*time.Millisecond {
+		t.Errorf("took %v against an unanswering PLC, want a few timeouts, not one per tag", took.Round(time.Millisecond))
+	}
+}
+
+// A short last chunk that times out is halved from its own length: resending it
+// at the same size would cost another timeout for nothing.
+func TestAddSymbolNotifications_ShortChunkIsHalvedFromItsLength(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var sizes []int
+	var mu sync.Mutex
+	var nextHandle atomic.Uint32
+	nextHandle.Store(0x7000)
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		n := len(req) / 40
+		mu.Lock()
+		sizes = append(sizes, n)
+		first := len(sizes) == 1
+		mu.Unlock()
+		if !first && n > subscribeChunkMin {
+			time.Sleep(400 * time.Millisecond) // past the timeout
+		}
+		items := make([]sumNotifResponse, n)
+		for i := range items {
+			items[i] = sumNotifResponse{Handle: nextHandle.Add(1)}
+		}
+		return buildSumAddNotifPayload(items)
+	})
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	c.requestTimeout = 300 * time.Millisecond
+	cfgs := make([]NotificationConfig, subscribeChunk+2*subscribeChunkMin)
+	for i := range cfgs {
+		name := fmt.Sprintf("MAIN.short%d", i)
+		preSeedTypedSymbol(sess, name, 0x8000+uint32(i))
+		cfgs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange}
+	}
+
+	if _, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 1)); err != nil {
+		t.Fatalf("AddSymbolNotifications: %v (sizes %v)", err, sizes)
+	}
+	want := []int{subscribeChunk, 2 * subscribeChunkMin, subscribeChunkMin, subscribeChunkMin}
+	if !slices.Equal(sizes, want) {
+		t.Errorf("chunk sizes sent = %v, want %v", sizes, want)
 	}
 }

@@ -142,6 +142,9 @@ func TestIntegrationSessionDiscoversTarget(t *testing.T) {
 	if hostIP := os.Getenv("ADS_HOST_IP"); hostIP != "" {
 		opts = append(opts, WithHostIP(hostIP))
 	}
+	if bindIP := os.Getenv("ADS_LOCAL_BIND_IP"); bindIP != "" {
+		opts = append(opts, WithLocalBindIP(bindIP))
+	}
 	if user, pass := os.Getenv("ADS_ROUTE_USER"), os.Getenv("ADS_ROUTE_PASS"); user != "" && pass != "" {
 		routeName := "go-ads-discover"
 		opts = append(opts, WithRoute(routeName, user, pass))

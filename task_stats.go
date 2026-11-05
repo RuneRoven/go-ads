@@ -88,12 +88,14 @@ func (sess *Session) TaskStats(ctx context.Context) ([]TaskStats, error) {
 	}
 	c := sess.client.Load()
 	sess.plcTasksMu.Lock()
-	if sess.plcTasks.client != c {
-		sess.plcTasks = plcTasks{client: c, tasks: map[int]plcTask{}, warned: map[string]bool{}}
-	}
+	sess.plcTasksFor(c)
 	var stats []TaskStats
 	for i := 1; i <= maxPLCTasks; i++ {
-		t := sess.taskAt(ctx, c, i)
+		t, err := sess.taskAt(ctx, c, i)
+		if err != nil {
+			sess.plcTasksMu.Unlock()
+			return nil, fmt.Errorf("task table entry %d: %w", i, err)
+		}
 		if !t.exists {
 			break
 		}
@@ -119,8 +121,11 @@ func (sess *Session) TaskStats(ctx context.Context) ([]TaskStats, error) {
 		}
 		s.ReadAt = time.Now()
 		e, err := c.readOnPort(ctx, s.Port, taskCountersGroup, taskExceedOffset, 4)
-		if err != nil || len(e) < 4 {
+		if err != nil {
 			return nil, fmt.Errorf("task %q exceed counter on port %d: %w", s.Name, s.Port, err)
+		}
+		if len(e) < 4 {
+			return nil, fmt.Errorf("task %q exceed counter on port %d: %d bytes, want 4", s.Name, s.Port, len(e))
 		}
 		s.Exceeded = binary.LittleEndian.Uint32(e)
 	}
@@ -146,27 +151,9 @@ func twinCAT2Tasks(ctx context.Context, c *Client) []TaskStats {
 // readOnPort is Read addressed to another ADS port of the same target, such as a
 // task's own port.
 func (c *Client) readOnPort(ctx context.Context, port uint16, group, offset, length uint32) ([]byte, error) {
-	req := make([]byte, 12)
-	binary.LittleEndian.PutUint32(req[0:], group)
-	binary.LittleEndian.PutUint32(req[4:], offset)
-	binary.LittleEndian.PutUint32(req[8:], length)
 	target := c.target
 	target.Port = port
-	resp, err := c.sendRequestTo(ctx, target, CommandIDRead, req)
-	if err != nil {
-		return nil, err
-	}
-	if len(resp) < 8 {
-		return nil, fmt.Errorf("read on port %d: reply of %d bytes", port, len(resp))
-	}
-	if rc := ReturnCode(binary.LittleEndian.Uint32(resp)); rc != ReturnCodeNoErrors {
-		return nil, rc
-	}
-	n := binary.LittleEndian.Uint32(resp[4:])
-	if int(n) > len(resp)-8 {
-		return nil, fmt.Errorf("read on port %d: %d data bytes announced, %d sent", port, n, len(resp)-8)
-	}
-	return resp[8 : 8+n], nil
+	return c.readOn(ctx, target, group, offset, length)
 }
 
 // taskLoadWarn is the share of its cycle a task may use before the monitor warns.

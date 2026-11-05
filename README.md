@@ -579,6 +579,27 @@ Measured in the lab, ServerCycle on counters, runs of 2 to 3 minutes:
 
 A PLC over its capacity does not refuse the subscription. It delivers late, drops single subscriptions, or stops delivering while the connection stays up. A CX7000 asked for 1 ms filled its AMS router (`0x0004 mailbox full`) and answered no ADS request at all until it was power-cycled.
 
+#### Polling or notifications for hundreds of symbols
+
+Polling with `ReadMultipleSymbols` is the most reliable way to read several hundred symbols. It reads every name in one sum request, so the cost is one round trip per poll whatever the symbol count. It has no subscription the PLC can drop.
+
+Measured on four PLCs (TwinCAT 2.10, TwinCAT 2.11, CX8190 and CX7000 with TwinCAT 3), counters rising every 1 ms, runs of 30 minutes:
+
+| Symbols | Read | Result |
+|---|---|---|
+| 550 and 751 (with structs) | `ReadMultipleSymbols` in a loop | Clean on all four, apart from one 2.5 s gap on the CX7000. One read of 550 took 11 to 17 ms, 29 ms on the CX7000. 1000 symbols every 100 ms ran 3.5 hours clean on all four. |
+| 550 | ServerCycle, 100 ms | Clean on three. TwinCAT 2.10 stopped sending everything a few times per hour; the heartbeat noticed after 10 s and the re-subscribe brought it back. At 1 s it did not stop. |
+| 751 (with structs) | ServerCycle, 100 ms | Clean on three; the CX7000 is past its capacity. |
+| 751 (with structs) | ServerOnChange, 100 ms | TwinCAT 2.10, 2.11 and the CX7000 reached a state where they accepted every subscription and sent nothing. Neither waiting nor re-subscribing ended it. |
+
+For many symbols:
+
+- Poll, at 100 ms or slower, or every 500 ms or slower on a small CPU such as the CX7000.
+- Subscribe to a struct or array instead of its members; that helps polling too.
+- Keep notifications under 550 per PLC, counting every client and the heartbeat.
+- Prefer ServerCycle to ServerOnChange for large subscription sets.
+- On TwinCAT 2.10, use a CycleTime of 500 ms or more.
+
 #### What the library detects
 
 | Situation | Detected by | Action |
@@ -586,7 +607,7 @@ A PLC over its capacity does not refuse the subscription. It delivers late, drop
 | Runtime restart or CONFIG toggle (all notifications stop, nothing else changes) | heartbeat silence | re-subscribe everything from the stored configs |
 | A cyclic subscription (ServerCycle, ServerCycle2) stops while the heartbeat continues | its silence for more than ten cycles and the recovery window | re-subscribe only that subscription |
 | Connection drop or network outage | transport error or heartbeat silence | reconnect, then re-subscribe |
-| PLC keeps losing subscriptions after each re-subscribe | recovery counts as successful only after two healthy windows | back off: 10 s, 20 s, 30 s between attempts |
+| A re-subscribe is refused, or the PLC loses the subscriptions again soon after | recovery counts as successful only after two healthy windows | the silence is then checked with the heartbeat alone, one Add per check; everything is re-subscribed once beats flow again. Re-subscribes that hold only briefly back off from 10 s, doubling to 5 min; after three in a row, one Error says the PLC cannot carry the load |
 | An on-change subscription (ServerOnChange, ServerOnChange2) stops while the heartbeat continues | **not detected**: its silence can be legitimate | none |
 
 The per-subscription checks and the warnings below run on the heartbeat watcher; a session started with `WithoutNotificationHeartbeat()` has none of them.
@@ -603,6 +624,7 @@ Each is logged once per connection.
 | `notifications arrive far slower than their cycle; the PLC is not keeping up` | cyclic subscriptions delivered more than three times slower than expected over 30 s | fewer subscriptions, longer cycle times, structs instead of members |
 | `the PLC's AMS router mailbox is full` | the PLC refused a request because its router queue is full | reduce the notification load; a small PLC may need a runtime restart |
 | `cyclic subscriptions stopped delivering while the heartbeat continues` | the PLC dropped single cyclic subscriptions; they are re-subscribed | same as for slow delivery |
+| `the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load` (Error) | three recoveries in a row lost the subscriptions again; retries back off up to 5 minutes | fewer notifications, structs instead of members, a longer CycleTime, or polling |
 
 ## Process image I/O (experimental)
 

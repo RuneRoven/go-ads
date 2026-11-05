@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"time"
 )
@@ -126,7 +127,11 @@ func (c *Client) DeleteDeviceNotification(ctx context.Context, handle uint32) er
 		return fmt.Errorf("failed to parse DeleteDeviceNotification response: %w", err)
 	}
 	if adsError > 0 {
-		c.logger.Warn("error deleting handle", "handle", handle, "errorCode", uint32(adsError))
+		level := slog.LevelWarn
+		if isBestEffortDeleteSuccess(adsError) {
+			level = slog.LevelDebug // already gone PLC-side; the caller decides what it means
+		}
+		c.logger.Log(ctx, level, "error deleting handle", "handle", handle, "errorCode", uint32(adsError))
 		return fmt.Errorf("ADS error in DeleteDeviceNotification: %w", adsError)
 	}
 	// Debug, not Info: at this layer there is no symbol name to report, and
@@ -579,7 +584,6 @@ func (sess *Session) beginSubscribe() subscribeToken {
 		mgr.openSubscribes = make(map[subscribeToken]int64)
 	}
 	mgr.openSubscribes[tok] = now
-	mgr.subscribeInFlight.Store(int64(len(mgr.openSubscribes)))
 	mgr.openMu.Unlock()
 
 	mgr.lastSubscribeNs.Store(now)
@@ -603,7 +607,6 @@ func (sess *Session) endSubscribe(ctx context.Context, tok subscribeToken, commi
 	mgr.openMu.Lock()
 	delete(mgr.openSubscribes, tok)
 	remaining := len(mgr.openSubscribes)
-	mgr.subscribeInFlight.Store(int64(remaining))
 
 	mgr.earlyMu.Lock()
 	dropped := 0
@@ -767,7 +770,7 @@ func (sess *Session) orphanDeleteAbortReason(handle uint32) (string, bool) {
 	}
 	// Or a subscribe started after we scheduled this and simply has not
 	// committed its handles yet, so absence is not proof of a leak.
-	if mgr.subscribeInFlight.Load() > 0 {
+	if sess.subscribeInProgress() {
 		return "a subscribe is in flight", true
 	}
 	return "", false
@@ -970,11 +973,10 @@ const (
 	// wire field is 32-bit 100ns ticks.
 	maxADSCycleTime = 400 * time.Second
 
-	// maxHeartbeatRecoveryBackoff caps the wait between recovery attempts once they
-	// start failing. A PLC left in CONFIG is the normal reason, and it can sit there
-	// for hours; the session still has to come back on its own within a sensible
-	// time of the runtime serving again.
-	maxHeartbeatRecoveryBackoff = 30 * time.Second
+	// maxHeartbeatRecoveryBackoff caps the wait between failing recovery attempts.
+	// Each attempt re-subscribes everything, up to ~1,500 requests on a PLC without
+	// sum commands, so a PLC that cannot carry the load is not hammered with it.
+	maxHeartbeatRecoveryBackoff = 5 * time.Minute
 
 	// maxFailureBackoffShift bounds the doubling at base * 64, so the shift itself
 	// can never run off into a nonsense window if failures keep counting up.
@@ -1117,7 +1119,6 @@ func (sess *Session) establishHeartbeat(ctx context.Context) error {
 		}
 		return nil
 	}
-	sess.notifications.heartbeatLastNs.Store(time.Now().UnixNano())
 	sess.logger.Debug("notification heartbeat established", "handle", handle, "cycle", sess.heartbeatCycle())
 	sess.startHeartbeatWatch()
 	return nil
@@ -1130,7 +1131,6 @@ func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
 		return false
 	}
 	sess.notifications.heartbeatBeats.Add(1)
-	sess.notifications.heartbeatLastNs.Store(time.Now().UnixNano())
 	// The payload is the symbol version, so the beat carries online-change
 	// detection for free — no extra request needed.
 	if len(content) > 0 {
@@ -1168,6 +1168,47 @@ func (sess *Session) startHeartbeatWatch() {
 			sess.logger.Debug("not starting the heartbeat watch: the session is closed")
 		}
 	})
+}
+
+// probeWithHeartbeat drops the subscriptions and registers only the heartbeat, so
+// a PLC that keeps losing them is checked with one Add instead of one per symbol.
+func (sess *Session) probeWithHeartbeat() recoveryOutcome {
+	if !sess.admitBackgroundWork() {
+		return recoveryFailed
+	}
+	if state, known := sess.knownRuntimeState(); known && runtimeDefinitelyNotServing(state) {
+		return recoveryDeferred
+	}
+	ctx := sess.currentLifecycleCtx()
+	sess.notifications.resubscribeMu.Lock()
+	defer sess.notifications.resubscribeMu.Unlock()
+	stale := sess.takeNotificationHandles(true)
+	sess.releaseNotificationHandles(ctx, stale, "dead subscriptions before checking with the heartbeat alone")
+	if err := sess.establishHeartbeat(ctx); err != nil {
+		sess.logger.Debug("heartbeat-only check could not register the beat", "error", err)
+		return recoveryFailed
+	}
+	return recoveryDone
+}
+
+// flappingAfter is how many recoveries in a row without a stable stretch mean the
+// PLC cannot carry the subscription set, rather than having lost it once.
+const flappingAfter = 3
+
+// warnIfFlapping reports, at Error once per connection, a PLC that keeps losing
+// the subscriptions soon after each re-subscribe.
+func (sess *Session) warnIfFlapping(failures int) {
+	if failures < flappingAfter {
+		return
+	}
+	level := slog.LevelDebug
+	if sess.warnOncePerConnection("recoveryFlapping") {
+		level = slog.LevelError
+	}
+	sess.logger.Log(context.Background(), level,
+		"the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load",
+		"recoveries", failures, "maxRetryInterval", maxHeartbeatRecoveryBackoff,
+		"detail", "subscribe to fewer symbols, to structs or arrays instead of their members, use a longer CycleTime, or poll with ReadMultipleSymbols")
 }
 
 // recoveryStreak sets the recovery backoff. Every recovery counts as an attempt
@@ -1240,6 +1281,10 @@ func (sess *Session) heartbeatWatch() {
 	// HeartbeatRecoveryConfirm. Reset whenever a beat arrives or a recovery runs,
 	// so "2" always means two in a row rather than two ever.
 	silentWindows := 0
+	// probing: only the heartbeat is registered until beats flow again.
+	probing := false
+	var lastFull time.Duration // monoNow() of the last full re-subscribe
+	beatTries := 0             // failed attempts to register the heartbeat itself
 
 	for {
 		select {
@@ -1265,6 +1310,7 @@ func (sess *Session) heartbeatWatch() {
 			// therefore regains the un-backed-off rate on each reconnect; that is
 			// bounded by reconnectSleep, not by this counter.
 			streak.reset()
+			probing, beatTries = false, 0
 			rateTicks, rateSnap = 0, nil
 			taskTicks, taskSnap = 0, nil
 		}
@@ -1306,20 +1352,22 @@ func (sess *Session) heartbeatWatch() {
 			rateTicks = 0
 			rateSnap = sess.checkDeliveryRates(rateSnap, time.Duration(rateEvery)*cycle)
 		}
-		if sess.taskMonitorInterval > 0 {
-			if taskTicks++; taskTicks >= taskEvery {
-				taskTicks = 0
-				taskSnap = sess.checkTasks(taskSnap)
-			}
-		}
 		// Subscriptions can die while the beat keeps arriving, and silence is the
 		// only other trigger for recovery. Read the beat once and share it with the
 		// silence check: the gap branch must not fire on a dead beat.
 		beats := sess.notifications.heartbeatBeats.Load()
 		beatArrived := beats != lastBeats
+		// Its reads would only time out on a silent PLC and hold up the silence
+		// check, so a due check waits for a tick that saw a beat.
+		if sess.taskMonitorInterval > 0 {
+			if taskTicks++; taskTicks >= taskEvery && beatArrived {
+				taskTicks = 0
+				taskSnap = sess.checkTasks(taskSnap)
+			}
+		}
 
 		gapTicks++
-		if registered > active {
+		if registered > active && !probing {
 			// Count the gap regardless, act only on a tick that saw a beat: the
 			// ticker runs at the beat's period, so gating the count on beatArrived
 			// lets jitter reset it before it ever reaches allowed.
@@ -1354,6 +1402,25 @@ func (sess *Session) heartbeatWatch() {
 			// A beat is proof of life, so a previously-observed silent window no
 			// longer counts toward Confirm's two-in-a-row.
 			silentWindows = 0
+			beatTries = 0
+			// The heartbeat alone is back: re-subscribe everything, once the backoff
+			// for re-subscribes that held only briefly has passed.
+			if probing {
+				gate := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle)) * cycle
+				if monoNow()-lastFull >= gate {
+					switch sess.recoverDeadSubscriptions() {
+					case recoveryDone:
+						probing = false
+						streak.attempt()
+						sess.warnIfFlapping(streak.failures)
+						lastFull = monoNow()
+					case recoveryDeferred:
+					default:
+						lastFull = monoNow() // refused although beats flow: wait a gate
+					}
+				}
+				continue
+			}
 			// The beat proves the table delivers, not that every subscription does:
 			// a cyclic one silent far past its cycle has died on its own.
 			floor := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle)) * cycle
@@ -1377,7 +1444,7 @@ func (sess *Session) heartbeatWatch() {
 		// since the last one? Attempts that keep failing are evidence about the link,
 		// not the subscriptions. Spawned, not inline: this runs on the heartbeat
 		// watcher and Close waits heartbeatWG.
-		escalate := func() bool {
+		escalate := func() {
 			frames := uint64(0)
 			if c := sess.client.Load(); c != nil {
 				frames = c.framesSeen()
@@ -1385,22 +1452,24 @@ func (sess *Session) heartbeatWatch() {
 			if frames != framesAtWindow {
 				framesAtWindow = frames
 				framelessWindows = 0
-				return false
+				return
 			}
 			framelessWindows++
 			if framelessWindows < heartbeatFailuresBeforeReconnect {
-				return false
+				return
 			}
 			sess.logger.Error("no frame has arrived on either socket; treating the transport as dead and reconnecting",
 				"windows", framelessWindows, "framesSeen", frames,
 				"detail", "re-subscribing cannot fix a link that is gone, and retrying on it keeps TCP from noticing")
+			framelessWindows = 0
 			go sess.triggerReconnect()
-			return true
 		}
-		// Each consecutive failed recovery doubles the tolerated silence, capped, so
-		// a PLC that stays in CONFIG for an hour costs a handful of attempts instead
-		// of one per interval.
-		allowed := heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle)
+		// The base window: after a failed re-subscribe a silence costs one cheap check,
+		// so detection need not slow down; only registering the beat itself backs off.
+		allowed := sess.heartbeatAllowedMisses()
+		if sess.notifications.heartbeatHandle.Load() == 0 {
+			allowed = heartbeatAllowedTicks(allowed, beatTries, cycle)
+		}
 		if quietTicks < allowed {
 			continue
 		}
@@ -1411,20 +1480,16 @@ func (sess *Session) heartbeatWatch() {
 		// mean the subscriptions are dead.
 		if sess.notifications.heartbeatHandle.Load() == 0 {
 			quietTicks = 0
-			// Counted as a failure so the interval grows: a device that refuses
-			// cyclic notifications outright would otherwise get a round-trip every
-			// `allowed` ticks forever. The log is throttled already; the request
-			// rate was not.
-			streak.attempt()
+			// Counted so the interval grows: a device that refuses cyclic notifications
+			// outright would otherwise get a round-trip every `allowed` ticks forever.
+			beatTries++
 			ctx, cancel := context.WithTimeout(sess.currentLifecycleCtx(), cycle)
 			_ = sess.establishHeartbeat(ctx)
 			cancel()
 			// Checked here too, not only after a recovery: recoverDeadSubscriptions
 			// releases the heartbeat handle, so once one attempt has failed the loop
 			// lives in this branch and never reaches the recovery path again.
-			if escalate() {
-				return
-			}
+			escalate() // the watcher outlives any reconnect it starts
 			continue
 		}
 		quietTicks = 0
@@ -1484,19 +1549,30 @@ func (sess *Session) heartbeatWatch() {
 			silentWindows = 0
 		}
 
+		// A re-subscribe that was refused or did not hold: check with the heartbeat
+		// alone, and re-subscribe everything once beats flow again (see probing).
+		if probing || streak.failures > 0 {
+			if sess.probeWithHeartbeat() != recoveryDeferred {
+				probing = true
+			}
+			escalate()
+			continue
+		}
 		switch sess.recoverDeadSubscriptions() {
 		case recoveryDone:
 			streak.attempt()
+			lastFull = monoNow()
+			sess.warnIfFlapping(streak.failures)
 		case recoveryDeferred:
 			// Nothing was attempted, so this says nothing about how hard recovery is.
 			// Counting it doubled the wait every window while a runtime sat in CONFIG,
 			// so by the time it returned to RUN the next attempt was minutes out —
 			// measured on 192.168.3.118, which never recovered inside a 2 minute grace.
 		default:
-			streak.attempt()
-			if escalate() {
-				return
-			}
+			// Refused: the PLC is not serving, so wait for its beats before trying
+			// everything again. Not a flap, so it does not lengthen the backoff.
+			probing = true
+			escalate()
 		}
 	}
 }
@@ -1600,7 +1676,6 @@ func (sess *Session) recoverDeadSubscriptions() recoveryOutcome {
 			"configs", len(intent))
 		return recoveryFailed
 	}
-	sess.notifications.heartbeatLastNs.Store(time.Now().UnixNano())
 	_ = sess.establishHeartbeat(ctx)
 	sess.notifications.lock.Lock()
 	sess.notifications.raiseRegistered()

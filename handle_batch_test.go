@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // handleBatchItem is one decoded sub-request of a 0xF082 handle batch, parsed
@@ -671,8 +672,8 @@ func TestPrefetchHandles_SingleNameSkipsTheBatch(t *testing.T) {
 	}
 }
 
-// A PLC that refuses 0xF082 with any ADS code, not only "unsupported", must
-// stop being asked: small devices answer an oversized request with 0x705.
+// A non-transient ADS code, not only "unsupported", stops batching for the
+// connection: small devices answer an oversized request with 0x705.
 func TestGetHandlesByName_AnyDeviceErrorStopsTheBatch(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -696,6 +697,34 @@ func TestGetHandlesByName_AnyDeviceErrorStopsTheBatch(t *testing.T) {
 	}
 	if n := countWriteReads(srv, GroupSumupReadWrite); n != 1 {
 		t.Errorf("0xF082 was tried %d times after a 0x705, want 1", n)
+	}
+}
+
+// A busy PLC refuses this request only: it is served one by one and the next
+// request batches again, rather than costing one round-trip per name for good.
+func TestGetHandlesByName_TransientDeviceErrorFallsBackOnce(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	names := []string{"MAIN.a", "MAIN.b"}
+	plc := newFakeHandlePLC(t, srv, names...)
+	srv.onSumReadWrite(func(uint32, []byte) (ReturnCode, []byte) {
+		return ReturnCodeDeviceBusy, nil
+	})
+	_, client := newWiredTestSession(t, srv)
+
+	for call := 1; call <= 2; call++ {
+		got, err := client.getHandlesByName(context.Background(), names)
+		if err != nil {
+			t.Fatalf("call %d: getHandlesByName: %v", call, err)
+		}
+		for i, r := range got {
+			if r.Error != ReturnCodeNoErrors || r.Handle != plc.handleFor(names[i]) {
+				t.Errorf("call %d result %d = %+v, want handle 0x%X", call, i, r, plc.handleFor(names[i]))
+			}
+		}
+	}
+	if n := countWriteReads(srv, GroupSumupReadWrite); n != 2 {
+		t.Errorf("0xF082 was tried %d times over two calls refused with 0x708, want 2", n)
 	}
 }
 
@@ -1086,5 +1115,68 @@ func TestBatch_ItemFailuresReturnedNotLoggedAsError(t *testing.T) {
 				t.Errorf("no Debug record %q for the failed item", tc.logged)
 			}
 		})
+	}
+}
+
+// A lookup that times out says nothing about the symbol: the subscribe asks once
+// more instead of skipping it, which would lose the tag for good.
+func TestAddSymbolNotifications_RetriesALookupThatTimedOut(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	names := testNames("GVL.slow", 3)
+	newFakeHandlePLC(t, srv, names...)
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithoutBatchHandleAcquisition())
+	c.requestTimeout = 300 * time.Millisecond
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		n := len(req) / 40
+		resp := make([]byte, 8*n)
+		for i := 0; i < n; i++ {
+			binary.LittleEndian.PutUint32(resp[i*8+4:], 0x9000+uint32(i))
+		}
+		return resp
+	})
+	// Only the first info lookup is held past the timeout.
+	srv.delayBefore(CommandIDReadWrite, uint32(GroupSymbolInfoByNameEx), 400*time.Millisecond)
+	go func() {
+		for countWriteReads(srv, GroupSymbolInfoByNameEx) == 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+		srv.delayBefore(CommandIDReadWrite, uint32(GroupSymbolInfoByNameEx), 0)
+	}()
+	cfgs := make([]NotificationConfig, len(names))
+	for i, n := range names {
+		cfgs[i] = NotificationConfig{SymbolName: n, TransmissionMode: TransModeServerOnChange}
+	}
+
+	results, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, len(names)))
+	if err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	for i, r := range results {
+		if r.Skipped != nil || r.Error != ReturnCodeNoErrors {
+			t.Errorf("%s: Skipped=%v Error=%v", names[i], r.Skipped, r.Error)
+		}
+	}
+}
+
+// A symbol the PLC says does not exist is skipped at once: asking again cannot help.
+func TestAddSymbolNotifications_DoesNotRetryAMissingSymbol(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithoutBatchHandleAcquisition())
+	srv.onWriteReadCode(GroupSymbolInfoByNameEx, func([]byte) (ReturnCode, []byte) {
+		return ReturnCodeDeviceSymbolNoFound, nil
+	})
+
+	results, err := sess.AddSymbolNotifications(context.Background(),
+		[]NotificationConfig{{SymbolName: "GVL.nope", TransmissionMode: TransModeServerOnChange}}, make(chan *Update, 1))
+	if err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	if results[0].Skipped == nil {
+		t.Fatal("a missing symbol was not skipped")
+	}
+	if n := countWriteReads(srv, GroupSymbolInfoByNameEx); n != 1 {
+		t.Errorf("looked up a missing symbol %d times, want 1", n)
 	}
 }

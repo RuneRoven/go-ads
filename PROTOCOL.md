@@ -241,6 +241,11 @@ Only a 4-byte return code. No data payload.
 |------|-------|-----------------|
 | 4    | Error | ADS return code |
 
+Two errors mean the handle is already gone, and they differ in scope:
+
+- `0x0714` (notification handle invalid): this handle does not exist, for example after a runtime restart.
+- `0x0715` (notification client not registered): the device holds no notifications for this client at all, so every other handle of the same client is gone too. Measured on TwinCAT 2.10: the device stopped sending notifications to a client with 551 registrations, and all 551 deletes of each of 5 such episodes answered `0x0715`.
+
 ### DeviceNotification (Command 8)
 
 Pushed from PLC to client. Not a request/response — sent asynchronously.
@@ -591,7 +596,7 @@ ServerCycle2 (CyclicInContext) and ServerOnChange2 (OnChangeInContext) bind the 
 
 Beckhoff gives three figures:
 - "We recommend to announce not more than 550 notifications per device. Otherwise increase the payload by working with structures or use sum commands." (ADS protocol)
-- "Per ADS-Port a limited number of 550 notifications are available." (TcAdsDll, AdsSyncAddDeviceNotificationReq)
+- "Per ADS-Port a limited number of 550 notifications are available." 
 - "A system limit for server side notification registrations is 1024." (AdsTransMode)
 
 The library heartbeat uses one registration of its own. In the lab, 1000 registrations per client worked on all four PLCs at 100 ms; past roughly 1600-1800 a TwinCAT 2 runtime stopped with a page fault instead of returning an error. The PLC cost is per notification rather than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550 separate struct notifications carrying the same 22 KB did not.

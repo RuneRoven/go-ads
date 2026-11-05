@@ -215,7 +215,7 @@ type Client struct {
 
 	tx *transport
 
-	capabilities capabilities //nolint:unused // capability state lives here, accessed via Client methods.
+	capabilities capabilities
 
 	// notify is invoked from recvWorker when a DeviceNotification packet
 	// arrives. nil means raw Client (no dispatch). Session installs a
@@ -226,14 +226,14 @@ type Client struct {
 	// ondrop is invoked once on listen / transmitWorker error. nil means
 	// raw Client (no auto-recovery — caller observes via ErrTransportClosed
 	// from subsequent RPCs). Session installs s.triggerReconnect.
-	ondropMu sync.RWMutex
-	ondrop   func()
+	ondropMu    sync.RWMutex
+	ondrop      func()
+	ondropFired atomic.Bool // listen and transmitWorker can both report the same drop
 
 	// handshaking counts route probe / registration regions in flight; see
 	// beginHandshake for why transport faults are demoted to Debug then. A
 	// counter rather than a flag so overlapping regions cannot have the inner
-	// one re-enable ERROR logging while the outer is still running — the same
-	// reason subscribeInFlight is a counter.
+	// one re-enable ERROR logging while the outer is still running.
 	handshaking atomic.Int64
 
 	// AMS frames decoded, split by which socket they arrived on. Together they
@@ -498,6 +498,9 @@ func (c *Client) callOnDrop() {
 	// Session reuses and which Session owns. Setting it here let a stale client's
 	// listen goroutine flip it back after the replacement had cleared it.
 	c.markDropped()
+	if !c.ondropFired.CompareAndSwap(false, true) {
+		return
+	}
 	c.ondropMu.RLock()
 	fn := c.ondrop
 	c.ondropMu.RUnlock()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 )
@@ -39,10 +40,11 @@ func (c *Client) dataTypesByName(ctx context.Context, names []string) (found map
 	return found, missing, nil
 }
 
-// fetchTypes resolves one chunk: batched when the PLC allows it, one by one for
-// the rest and for answers larger than the batch reserve.
+// fetchTypes resolves one chunk, batched when the PLC allows it. A transient
+// refusal leaves a type neither found nor missing and is returned at the end.
 func (c *Client) fetchTypes(ctx context.Context, names []string, found map[string]SymbolUploadDataType, missing *[]string) error {
 	single := names
+	var transient error
 	if c.capabilities.SumReadWriteStateLoad() != 2 {
 		items, err := c.typeChunk(ctx, names)
 		switch {
@@ -52,11 +54,13 @@ func (c *Client) fetchTypes(ctx context.Context, names []string, found map[strin
 		default:
 			single = nil
 			for i, it := range items {
-				switch it.code {
-				case ReturnCodeNoErrors:
+				switch {
+				case it.code == ReturnCodeNoErrors:
 					c.addParsedType(found, names[i], it.data, missing)
-				case ReturnCodeDeviceInvalidSize:
+				case it.code == ReturnCodeDeviceInvalidSize:
 					single = append(single, names[i])
+				case isTransientDeviceCode(it.code):
+					transient = fmt.Errorf("datatype %q: %w", names[i], it.code)
 				default:
 					*missing = append(*missing, names[i])
 				}
@@ -65,40 +69,24 @@ func (c *Client) fetchTypes(ctx context.Context, names []string, found map[strin
 	}
 	for _, name := range single {
 		b, err := c.WriteRead(ctx, 0xF011, 0, typeSingleReserve, append([]byte(name), 0))
-		var rc ReturnCode
 		switch {
 		case err == nil:
 			c.addParsedType(found, name, b, missing)
-		case errors.As(err, &rc):
+		case isDeviceVerdict(err):
 			*missing = append(*missing, name)
 		default:
 			return fmt.Errorf("datatype %q: %w", name, err)
 		}
 	}
-	return nil
+	return transient
 }
 
 func (c *Client) typeChunk(ctx context.Context, names []string) ([]sumRWItem, error) {
-	desc := make([]byte, 0, len(names)*16)
-	var payload []byte
-	for _, name := range names {
-		desc = appendSubRequest(desc, 0xF011, typeInfoReserve, len(name)+1)
-		payload = append(append(payload, name...), 0)
+	reqs := make([]sumRWRequest, len(names))
+	for i, name := range names {
+		reqs[i] = sumRWRequest{group: 0xF011, readLen: typeInfoReserve, name: name}
 	}
-	readLen := uint32(len(names) * (8 + typeInfoReserve))
-	resp, err := c.WriteRead(ctx, uint32(GroupSumupReadWrite), uint32(len(names)), readLen, append(desc, payload...))
-	if err != nil {
-		var rc ReturnCode
-		if !errors.As(err, &rc) {
-			return nil, fmt.Errorf("batch datatype lookup (%d types): %w", len(names), err)
-		}
-		if c.capabilities.SumReadWriteStateCAS(0, 2) {
-			c.logger.Warn("PLC refused SumReadWrite, fetching datatypes one at a time", "error", err)
-		}
-		return nil, errSumReadWriteUnsupported
-	}
-	c.capabilities.SumReadWriteStateCAS(0, 1)
-	return parseSumRWResponse(resp, len(names))
+	return c.sumReadWrite(ctx, reqs, "batch datatype lookup", "fetching datatypes one at a time")
 }
 
 // addParsedType decodes one 0xF011 answer; it has the same layout as a bulk
@@ -114,14 +102,19 @@ func (c *Client) addParsedType(found map[string]SymbolUploadDataType, name strin
 		found[name] = dt
 		return
 	}
-	for _, dt := range parsed { // one entry; its own name differs only in spelling
-		found[name] = dt
+	for key, dt := range parsed { // its own name may differ only in spelling
+		if len(parsed) == 1 || symbolKey(key) == symbolKey(name) {
+			found[name] = dt
+			return
+		}
 	}
+	c.logger.Debug("datatype answer names other types", "type", name, "entries", len(parsed))
+	*missing = append(*missing, name)
 }
 
-// ensureTypes fetches the datatypes syms and their members need, breadth-first,
-// and links their children, so structs decode without LoadSymbols.
-func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) {
+// ensureTypes fetches and links the datatypes syms need; call it before syms
+// reach the cache, as Children is read unlocked. An error means try again.
+func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) error {
 	gen := sess.epoch()
 	sess.cache.lock.Lock()
 	queue := sess.unknownTypesLocked(syms)
@@ -130,17 +123,18 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) {
 	c := sess.client.Load()
 	for depth := 0; len(queue) > 0 && depth < typeFetchMaxDepth; depth++ {
 		found, missing, err := c.dataTypesByName(ctx, queue)
-		if err != nil {
-			sess.logger.Debug("datatype lookup incomplete", "requested", len(queue), "error", err)
-		}
 		sess.cache.lock.Lock()
 		if sess.epoch() != gen {
 			// A reload ran meanwhile; these answers may describe the old program.
 			sess.cache.lock.Unlock()
-			return
+			return nil
 		}
-		if sess.cache.datatypes == nil {
-			sess.cache.datatypes = map[string]SymbolUploadDataType{}
+		if len(found) > 0 {
+			// Readers keep the map past the lock (writeToNode): replace it, never edit it.
+			dts := make(map[string]SymbolUploadDataType, len(sess.cache.datatypes)+len(found))
+			maps.Copy(dts, sess.cache.datatypes)
+			maps.Copy(dts, found)
+			sess.cache.datatypes = dts
 		}
 		if sess.cache.missingTypes == nil {
 			sess.cache.missingTypes = map[string]bool{}
@@ -150,8 +144,7 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) {
 		}
 		var next []string
 		seen := map[string]bool{}
-		for name, dt := range found {
-			sess.cache.datatypes[name] = dt
+		for _, dt := range found {
 			if isEnumDataType(&dt) {
 				continue // enum constants are not members
 			}
@@ -164,7 +157,7 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) {
 		}
 		sess.cache.lock.Unlock()
 		if err != nil {
-			break
+			return fmt.Errorf("datatype lookup: %w", err)
 		}
 		queue = next
 	}
@@ -172,7 +165,7 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) {
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
 	if sess.epoch() != gen {
-		return
+		return nil
 	}
 	for _, sym := range syms {
 		if len(sym.Children) > 0 {
@@ -182,6 +175,7 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) {
 			sym.Children = dt.addOffset(sym, sess.cache.datatypes, sym.Group, sess.logger)
 		}
 	}
+	return nil
 }
 
 // unknownTypesLocked lists the distinct types of syms that are neither

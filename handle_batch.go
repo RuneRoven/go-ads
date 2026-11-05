@@ -24,50 +24,98 @@ type handleResult struct {
 	Error  ReturnCode
 }
 
-// encodeHandleBatch builds a SumReadWrite (0xF082) request of one
-// GetHandleByName sub-request per name: N descriptors, then the NUL-terminated names.
-func encodeHandleBatch(names []string) (writeData []byte, readLen uint32) {
-	size := len(names) * 16
-	for _, name := range names {
-		size += len(name) + 1
-	}
-	writeData = make([]byte, size)
-	payload := len(names) * 16
-	for i, name := range names {
-		d := writeData[i*16:]
-		binary.LittleEndian.PutUint32(d[0:], uint32(GroupSymbolHandleByName))
-		binary.LittleEndian.PutUint32(d[4:], 0)
-		binary.LittleEndian.PutUint32(d[8:], 4)
-		binary.LittleEndian.PutUint32(d[12:], uint32(len(name)+1))
-		payload += copy(writeData[payload:], name) + 1 // NUL already zero
-	}
-	return writeData, uint32(len(names) * (8 + 4))
+// sumRWRequest is one SumReadWrite sub-request: an index group, how many bytes
+// to read back, and the name it writes, NUL-terminated.
+type sumRWRequest struct {
+	group, readLen uint32
+	name           string
 }
 
-// parseHandleBatchResponse decodes N x {error, length} plus data. A short data
-// section or a non-4-byte success breaks alignment and fails every later item.
-func parseHandleBatchResponse(resp []byte, n int) ([]handleResult, error) {
-	if len(resp) < n*8 {
-		return nil, fmt.Errorf("handle batch response too short: got %d bytes, want at least %d for %d items", len(resp), n*8, n)
+// encodeSumRW builds a SumReadWrite (0xF082) request: one descriptor per
+// sub-request, then the names; readLen is what the answer can take.
+func encodeSumRW(reqs []sumRWRequest) (writeData []byte, readLen uint32) {
+	desc := make([]byte, 0, len(reqs)*16)
+	var payload []byte
+	for _, r := range reqs {
+		desc = appendSubRequest(desc, r.group, r.readLen, len(r.name)+1)
+		payload = append(append(payload, r.name...), 0)
+		readLen += 8 + r.readLen
 	}
-	results := make([]handleResult, n)
-	off := uint64(n * 8)
-	for i := range results {
-		rc := ReturnCode(binary.LittleEndian.Uint32(resp[i*8:]))
-		length := uint64(binary.LittleEndian.Uint32(resp[i*8+4:]))
-		if off+length > uint64(len(resp)) || (rc == ReturnCodeNoErrors && length != 4) {
-			for j := i; j < n; j++ {
+	return append(desc, payload...), readLen
+}
+
+// encodeHandleBatch builds a SumReadWrite request of one GetHandleByName per name.
+func encodeHandleBatch(names []string) (writeData []byte, readLen uint32) {
+	reqs := make([]sumRWRequest, len(names))
+	for i, name := range names {
+		reqs[i] = sumRWRequest{group: uint32(GroupSymbolHandleByName), readLen: 4, name: name}
+	}
+	return encodeSumRW(reqs)
+}
+
+// parseHandleBatchResponse decodes a handle batch answer.
+func parseHandleBatchResponse(resp []byte, n int) ([]handleResult, error) {
+	items, err := parseSumRWResponse(resp, n)
+	if err != nil {
+		return nil, err
+	}
+	return handleResults(items), nil
+}
+
+// handleResults reads one handle per item. A success that is not 4 bytes means
+// the answer is misaligned, so it and every later item fail.
+func handleResults(items []sumRWItem) []handleResult {
+	results := make([]handleResult, len(items))
+	for i, it := range items {
+		if it.code == ReturnCodeNoErrors && len(it.data) != 4 {
+			for j := i; j < len(items); j++ {
 				results[j].Error = ReturnCodeDeviceInvalidSize
 			}
 			break
 		}
-		results[i].Error = rc
-		if rc == ReturnCodeNoErrors {
-			results[i].Handle = binary.LittleEndian.Uint32(resp[off:])
+		results[i].Error = it.code
+		if it.code == ReturnCodeNoErrors {
+			results[i].Handle = binary.LittleEndian.Uint32(it.data)
 		}
-		off += length
 	}
-	return results, nil
+	return results
+}
+
+// nextNameChunk returns where the chunk of names starting at start ends: at most
+// max names and maxHandleBatchBytes of request, each name sent copies times.
+func nextNameChunk(names []string, start, max, copies int) int {
+	end, size := start, 0
+	for end < len(names) && end-start < max {
+		item := copies * (16 + len(names[end]) + 1)
+		if end > start && size+item > maxHandleBatchBytes {
+			break
+		}
+		size += item
+		end++
+	}
+	return end
+}
+
+// sumReadWrite sends reqs as one SumReadWrite and splits the answer. A refusal
+// returns errSumReadWriteUnsupported; what names the request in other errors.
+func (c *Client) sumReadWrite(ctx context.Context, reqs []sumRWRequest, what, fallback string) ([]sumRWItem, error) {
+	if c.capabilities.SumReadWriteStateLoad() == 2 {
+		return nil, errSumReadWriteUnsupported
+	}
+	writeData, readLen := encodeSumRW(reqs)
+	resp, err := c.WriteRead(ctx, uint32(GroupSumupReadWrite), uint32(len(reqs)), readLen, writeData)
+	if err != nil {
+		// A transport failure is returned for the caller to retry; an ADS code is
+		// the device refusing, see sumReadWriteRefused.
+		var rc ReturnCode
+		if !errors.As(err, &rc) {
+			return nil, fmt.Errorf("%s (%d items): %w", what, len(reqs), err)
+		}
+		c.sumReadWriteRefused(err, fallback)
+		return nil, errSumReadWriteUnsupported
+	}
+	c.capabilities.SumReadWriteStateCAS(0, 1)
+	return parseSumRWResponse(resp, len(reqs))
 }
 
 // getHandlesByName resolves names to handles in bounded SumReadWrite batches.
@@ -75,15 +123,7 @@ func parseHandleBatchResponse(resp []byte, n int) ([]handleResult, error) {
 func (c *Client) getHandlesByName(ctx context.Context, names []string) ([]handleResult, error) {
 	results := make([]handleResult, 0, len(names))
 	for start := 0; start < len(names); {
-		end, size := start, 0
-		for end < len(names) && end-start < maxHandleBatch {
-			item := 16 + len(names[end]) + 1
-			if end > start && size+item > maxHandleBatchBytes {
-				break
-			}
-			size += item
-			end++
-		}
+		end := nextNameChunk(names, start, maxHandleBatch, 1)
 		got, err := c.getHandleChunk(ctx, names[start:end])
 		if err != nil {
 			return results, err
@@ -95,25 +135,31 @@ func (c *Client) getHandlesByName(ctx context.Context, names []string) ([]handle
 }
 
 func (c *Client) getHandleChunk(ctx context.Context, names []string) ([]handleResult, error) {
-	if c.capabilities.SumReadWriteStateLoad() == 2 {
+	reqs := make([]sumRWRequest, len(names))
+	for i, name := range names {
+		reqs[i] = sumRWRequest{group: uint32(GroupSymbolHandleByName), readLen: 4, name: name}
+	}
+	items, err := c.sumReadWrite(ctx, reqs, "batch handle acquisition", "acquiring handles one at a time")
+	if errors.Is(err, errSumReadWriteUnsupported) {
 		return c.getHandlesOneByOne(ctx, names)
 	}
-	writeData, readLen := encodeHandleBatch(names)
-	resp, err := c.WriteRead(ctx, uint32(GroupSumupReadWrite), uint32(len(names)), readLen, writeData)
 	if err != nil {
-		// Any ADS code means the device answered and refused; only a transport
-		// failure is worth retrying the batch for.
-		var rc ReturnCode
-		if !errors.As(err, &rc) {
-			return nil, fmt.Errorf("batch handle acquisition (%d names): %w", len(names), err)
-		}
-		if c.capabilities.SumReadWriteStateCAS(0, 2) {
-			c.logger.Warn("PLC refused SumReadWrite, acquiring handles one at a time", "error", err)
-		}
-		return c.getHandlesOneByOne(ctx, names)
+		return nil, err
 	}
-	c.capabilities.SumReadWriteStateCAS(0, 1)
-	return parseHandleBatchResponse(resp, len(names))
+	return handleResults(items), nil
+}
+
+// sumReadWriteRefused stops batching for the connection unless the refusal is
+// transient: small devices answer every oversized request with 0x705.
+func (c *Client) sumReadWriteRefused(err error, fallback string) {
+	var rc ReturnCode
+	if errors.As(err, &rc) && isTransientDeviceCode(rc) {
+		c.logger.Debug("PLC refused SumReadWrite for now, "+fallback, "error", err)
+		return
+	}
+	if c.capabilities.SumReadWriteStateCAS(0, 2) {
+		c.logger.Warn("PLC refused SumReadWrite, "+fallback, "error", err)
+	}
 }
 
 func (c *Client) getHandlesOneByOne(ctx context.Context, names []string) ([]handleResult, error) {
@@ -150,15 +196,7 @@ type resolveResult struct {
 func (c *Client) resolveByName(ctx context.Context, names []string) ([]resolveResult, error) {
 	results := make([]resolveResult, 0, len(names))
 	for start := 0; start < len(names); {
-		end, size := start, 0
-		for end < len(names) && end-start < maxResolveBatch {
-			item := 2 * (16 + len(names[end]) + 1)
-			if end > start && size+item > maxHandleBatchBytes {
-				break
-			}
-			size += item
-			end++
-		}
+		end := nextNameChunk(names, start, maxResolveBatch, 2)
 		got, err := c.resolveChunk(ctx, names[start:end])
 		if err != nil {
 			return results, err
@@ -170,32 +208,14 @@ func (c *Client) resolveByName(ctx context.Context, names []string) ([]resolveRe
 }
 
 func (c *Client) resolveChunk(ctx context.Context, names []string) ([]resolveResult, error) {
-	if c.capabilities.SumReadWriteStateLoad() == 2 {
-		return nil, errSumReadWriteUnsupported
-	}
 	n := len(names)
-	desc := make([]byte, 0, 2*n*16)
-	var payload []byte
+	reqs := make([]sumRWRequest, 0, 2*n)
 	for _, name := range names {
-		desc = appendSubRequest(desc, uint32(GroupSymbolInfoByNameEx), resolveInfoReserve, len(name)+1)
-		desc = appendSubRequest(desc, uint32(GroupSymbolHandleByName), 4, len(name)+1)
-		payload = append(append(payload, name...), 0)
-		payload = append(append(payload, name...), 0)
+		reqs = append(reqs,
+			sumRWRequest{group: uint32(GroupSymbolInfoByNameEx), readLen: resolveInfoReserve, name: name},
+			sumRWRequest{group: uint32(GroupSymbolHandleByName), readLen: 4, name: name})
 	}
-	readLen := uint32(n * (8 + resolveInfoReserve + 8 + 4))
-	resp, err := c.WriteRead(ctx, uint32(GroupSumupReadWrite), uint32(2*n), readLen, append(desc, payload...))
-	if err != nil {
-		var rc ReturnCode
-		if !errors.As(err, &rc) {
-			return nil, fmt.Errorf("batch symbol resolution (%d names): %w", n, err)
-		}
-		if c.capabilities.SumReadWriteStateCAS(0, 2) {
-			c.logger.Warn("PLC refused SumReadWrite, resolving symbols one at a time", "error", err)
-		}
-		return nil, errSumReadWriteUnsupported
-	}
-	c.capabilities.SumReadWriteStateCAS(0, 1)
-	items, err := parseSumRWResponse(resp, 2*n)
+	items, err := c.sumReadWrite(ctx, reqs, "batch symbol resolution", "resolving symbols one at a time")
 	if err != nil {
 		return nil, err
 	}
@@ -327,13 +347,20 @@ func (sess *Session) prefetchUnknown(ctx context.Context, c *Client, gen uint64,
 		sess.logger.Debug("batch symbol resolution incomplete, the rest resolve one by one",
 			"resolved", len(results), "requested", len(names), "error", err)
 	}
-	var orphans []uint32
-	var inserted []*symbol
-	defer func() {
-		if len(inserted) > 0 {
-			sess.ensureTypes(ctx, inserted)
+	// Members are linked before the symbols are shared; after an incomplete
+	// lookup none are kept, and getSymbol asks again per name.
+	var resolved []*symbol
+	for _, r := range results {
+		if r.handle != 0 && r.sym != nil {
+			resolved = append(resolved, r.sym)
 		}
-	}()
+	}
+	typesErr := sess.ensureTypes(ctx, resolved)
+	if typesErr != nil {
+		sess.logger.Debug("batch symbol resolution left datatypes unresolved, the names resolve one by one",
+			"requested", len(names), "error", typesErr)
+	}
+	var orphans []uint32
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
 	stale := sess.epoch() != gen
@@ -344,7 +371,7 @@ func (sess *Session) prefetchUnknown(ctx context.Context, c *Client, gen uint64,
 		key := symbolKey(names[i])
 		// No info means getSymbol redoes this name alone; a cache entry that
 		// appeared meanwhile belongs to whoever put it there.
-		if r.sym == nil || stale || sess.cache.symbols[key] != nil {
+		if r.sym == nil || stale || typesErr != nil || sess.cache.symbols[key] != nil {
 			orphans = append(orphans, r.handle)
 			continue
 		}
@@ -352,7 +379,6 @@ func (sess *Session) prefetchUnknown(ctx context.Context, c *Client, gen uint64,
 		stampLogger(r.sym, sess.logger, 0)
 		sess.cache.symbols[key] = r.sym
 		sess.cache.onDemandSymbols[key] = true
-		inserted = append(inserted, r.sym)
 	}
 	return orphans
 }
@@ -363,10 +389,8 @@ func (sess *Session) releaseBatchOrphans(ctx context.Context, c *Client, orphans
 	if len(orphans) == 0 || sess.client.Load() != c {
 		return
 	}
-	buf := make([]byte, 4)
 	for _, h := range orphans {
-		binary.LittleEndian.PutUint32(buf, h)
-		if err := c.Write(ctx, uint32(GroupSymbolReleaseHandle), 0, buf); err != nil {
+		if err := c.ReleaseHandle(ctx, h); err != nil {
 			sess.logger.Warn("failed to release orphan symbol handle from batch", "handle", h, "error", err)
 		}
 	}

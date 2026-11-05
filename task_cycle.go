@@ -51,10 +51,19 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 	}
 	sess.plcTasksMu.Lock()
 	defer sess.plcTasksMu.Unlock()
-	if sess.plcTasks.client != c {
-		sess.plcTasks = plcTasks{client: c, tasks: map[int]plcTask{}, warned: map[string]bool{}}
+	sess.plcTasksFor(c)
+	// A task that could not be read skips the checks that need it, and one failure
+	// ends the PLC reads for this call: each would wait out its own timeout.
+	failed := false
+	task := func(i int) plcTask {
+		if t, ok := sess.plcTasks.tasks[i]; ok || failed {
+			return t
+		}
+		t, err := sess.taskAt(ctx, c, i)
+		failed = err != nil
+		return t
 	}
-	first := sess.taskAt(ctx, c, 1)
+	first := task(1)
 	if first.cycle == 0 {
 		return
 	}
@@ -64,14 +73,14 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 		case isStandardMode(r.mode) && r.cycle > 0 && r.cycle < first.cycle:
 			slow = append(slow, r)
 		case isInContextMode(r.mode) && r.ctxMask != 0:
-			if owner := sess.taskAt(ctx, c, int(r.ctxMask)+1); owner.cycle > 0 && r.cycle > owner.cycle {
+			if owner := task(int(r.ctxMask) + 1); owner.cycle > 0 && r.cycle > owner.cycle {
 				ignored = append(ignored, r)
 			}
 		default:
 		}
 		if r.mode == TransModeServerCycle && r.ctxMask != 0 {
 			sampled := max(r.cycle, first.cycle)
-			if owner := sess.taskAt(ctx, c, int(r.ctxMask)+1); owner.cycle > 0 && sampled < owner.cycle {
+			if owner := task(int(r.ctxMask) + 1); owner.cycle > 0 && sampled < owner.cycle {
 				repeat = append(repeat, r)
 			}
 		}
@@ -85,7 +94,7 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 	}
 	if len(repeat) > 0 && sess.warnOnce("repeat") {
 		r := fastest(repeat)
-		owner := sess.taskAt(ctx, c, int(r.ctxMask)+1)
+		owner := task(int(r.ctxMask) + 1)
 		sampled := max(r.cycle, first.cycle)
 		sess.logger.Warn("ServerCycle samples faster than the task that writes the variable; most samples repeat the previous value",
 			"requested", r.cycle, "sampledEvery", sampled, "writtenBy", owner.name, "writtenEvery", owner.cycle,
@@ -95,7 +104,7 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 	}
 	if len(ignored) > 0 && sess.warnOnce("ignored") {
 		r := ignored[0]
-		owner := sess.taskAt(ctx, c, int(r.ctxMask)+1)
+		owner := task(int(r.ctxMask) + 1)
 		sess.logger.Warn("in-context notifications ignore the CycleTime and arrive every cycle of the owning task",
 			"requested", r.cycle, "deliveredEvery", owner.cycle, "owningTask", owner.name,
 			"symbol", r.name, "affectedSubscriptions", len(ignored),
@@ -114,10 +123,16 @@ func (sess *Session) warnOncePerConnection(kind string) bool {
 	c := sess.client.Load()
 	sess.plcTasksMu.Lock()
 	defer sess.plcTasksMu.Unlock()
+	sess.plcTasksFor(c)
+	return sess.warnOnce(kind)
+}
+
+// plcTasksFor starts the task cache and warnings afresh when c is a new
+// connection. Caller holds plcTasksMu.
+func (sess *Session) plcTasksFor(c *Client) {
 	if sess.plcTasks.client != c {
 		sess.plcTasks = plcTasks{client: c, tasks: map[int]plcTask{}, warned: map[string]bool{}}
 	}
-	return sess.warnOnce(kind)
 }
 
 func (sess *Session) warnOnce(kind string) bool {
@@ -138,46 +153,72 @@ func fastest(reqs []notifRequest) notifRequest {
 	return f
 }
 
-// taskAt returns task index i (1-based, as _TaskInfo), reading it on first use.
-// Caller holds plcTasksMu.
-func (sess *Session) taskAt(ctx context.Context, c *Client, i int) plcTask {
+// taskAt returns task i (1-based, as _TaskInfo), caching only a PLC verdict so
+// a timeout is read again next call. Caller holds plcTasksMu.
+func (sess *Session) taskAt(ctx context.Context, c *Client, i int) (plcTask, error) {
 	if t, ok := sess.plcTasks.tasks[i]; ok {
-		return t
+		return t, nil
 	}
-	t := readTask(ctx, c, i)
+	t, err := readTask(ctx, c, i)
+	if err != nil {
+		return plcTask{}, err
+	}
 	sess.plcTasks.tasks[i] = t
-	return t
+	return t, nil
 }
 
-// readTask reads a task's name and cycle with raw requests, so the system
-// symbols never enter the cache. Any failure yields a zero cycle.
-func readTask(ctx context.Context, c *Client, i int) plcTask {
+// readTask reads a task's name, cycle and port. A missing entry, as on
+// TwinCAT 2, is a zero task; an error means the PLC did not answer.
+func readTask(ctx context.Context, c *Client, i int) (plcTask, error) {
 	prefix := fmt.Sprintf("TwinCAT_SystemInfoVarList._TaskInfo[%d].", i)
-	info, err := c.GetSymbolInfoByName(ctx, prefix+"CycleTime")
+	cycle, err := readTaskField(ctx, c, prefix+"CycleTime", 4)
+	if err != nil || cycle == nil {
+		return plcTask{}, err
+	}
+	t := plcTask{exists: true, cycle: time.Duration(binary.LittleEndian.Uint32(cycle)) * 100 * time.Nanosecond}
+	port, err := readTaskField(ctx, c, prefix+"AdsPort", 2)
 	if err != nil {
-		return plcTask{}
+		return plcTask{}, err
 	}
-	data, err := c.Read(ctx, info.Group, info.Offset, 4)
-	if err != nil || len(data) < 4 {
-		return plcTask{}
+	if port != nil {
+		t.port = binary.LittleEndian.Uint16(port)
 	}
-	t := plcTask{exists: true, cycle: time.Duration(binary.LittleEndian.Uint32(data)) * 100 * time.Nanosecond}
-	if info, err := c.GetSymbolInfoByName(ctx, prefix+"AdsPort"); err == nil {
-		if p, err := c.Read(ctx, info.Group, info.Offset, 2); err == nil && len(p) >= 2 {
-			t.port = binary.LittleEndian.Uint16(p)
-		}
-	}
-	info, err = c.GetSymbolInfoByName(ctx, prefix+"TaskName")
+	name, err := readTaskField(ctx, c, prefix+"TaskName", 0)
 	if err != nil {
-		return t
-	}
-	name, err := c.Read(ctx, info.Group, info.Offset, info.Length)
-	if err != nil {
-		return t
+		return plcTask{}, err
 	}
 	if n := bytes.IndexByte(name, 0); n >= 0 {
 		name = name[:n]
 	}
 	t.name = string(name)
-	return t
+	return t, nil
+}
+
+// readTaskField reads a system symbol with raw requests, so it never enters the
+// symbol cache; size 0 reads all of it. nil, nil means the PLC has no such field.
+func readTaskField(ctx context.Context, c *Client, name string, size uint32) ([]byte, error) {
+	info, err := c.GetSymbolInfoByName(ctx, name)
+	if err != nil {
+		return nil, unlessVerdict(err)
+	}
+	if size == 0 {
+		size = info.Length
+	}
+	b, err := c.Read(ctx, info.Group, info.Offset, size)
+	if err != nil {
+		return nil, unlessVerdict(err)
+	}
+	if uint32(len(b)) < size {
+		return nil, nil
+	}
+	return b, nil
+}
+
+// unlessVerdict drops an error that is the PLC's final answer, keeping the ones
+// that say nothing about the request.
+func unlessVerdict(err error) error {
+	if isDeviceVerdict(err) {
+		return nil
+	}
+	return err
 }

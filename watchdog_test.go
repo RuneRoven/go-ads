@@ -15,7 +15,7 @@ func TestStalledSubscriptions(t *testing.T) {
 	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
 	m := sess.notifications
 	add := func(h uint32, name string, expect, silentFor time.Duration) *symbolRate {
-		r := m.rateFor(name, expect)
+		r := m.rateFor(name, expect, 0)
 		r.lastArrival.Store(int64(monoNow() - silentFor))
 		m.activeNotifications[h] = activeNotification{Sym: &symbol{FullName: name}, rate: r}
 		return r
@@ -28,6 +28,28 @@ func TestStalledSubscriptions(t *testing.T) {
 	stalled, example := sess.stalledSubscriptions(10 * time.Second)
 	if len(stalled) != 1 || !stalled[dead] || example != "MAIN.dead" {
 		t.Errorf("stalled=%d example=%q, want only MAIN.dead", len(stalled), example)
+	}
+}
+
+// With a MaxDelay the PLC collects samples and sends them in bursts up to
+// MaxDelay apart; a gap that long is not a stall.
+func TestStalledSubscriptions_AllowsMaxDelay(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	m := sess.notifications
+	add := func(h uint32, name string, maxDelay, silentFor time.Duration) *symbolRate {
+		r := m.rateFor(name, 10*time.Millisecond, maxDelay)
+		r.lastArrival.Store(int64(monoNow() - silentFor))
+		m.activeNotifications[h] = activeNotification{Sym: &symbol{FullName: name}, rate: r}
+		return r
+	}
+	add(1, "MAIN.batched", 5*time.Second, 4*time.Second)
+	dead := add(2, "MAIN.batchedDead", 5*time.Second, 20*time.Second)
+
+	stalled, _ := sess.stalledSubscriptions(time.Second)
+	if len(stalled) != 1 || !stalled[dead] {
+		t.Errorf("stalled=%d, want only MAIN.batchedDead", len(stalled))
 	}
 }
 

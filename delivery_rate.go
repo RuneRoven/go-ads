@@ -17,12 +17,13 @@ const (
 type symbolRate struct {
 	samples     atomic.Uint64
 	expect      atomic.Int64 // time.Duration; 0 = no expectation
+	maxDelay    atomic.Int64 // time.Duration the PLC may hold samples back
 	lastArrival atomic.Int64 // monoNow() of the last sample or (re)subscribe
 }
 
 // rateFor returns the symbol's rate, creating it on first subscribe, and sets
 // its expectation. Caller holds notifications.lock.
-func (m *notificationManager) rateFor(name string, expect time.Duration) *symbolRate {
+func (m *notificationManager) rateFor(name string, expect, maxDelay time.Duration) *symbolRate {
 	if m.rates == nil {
 		m.rates = make(map[string]*symbolRate)
 	}
@@ -33,6 +34,7 @@ func (m *notificationManager) rateFor(name string, expect time.Duration) *symbol
 		m.rates[key] = r
 	}
 	r.expect.Store(int64(expect))
+	r.maxDelay.Store(int64(maxDelay))
 	r.lastArrival.Store(int64(monoNow())) // a fresh subscription is not stalled yet
 	return r
 }

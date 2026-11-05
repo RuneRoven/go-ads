@@ -14,6 +14,11 @@ import (
 
 // Read issues ADS Read (cmd 2) against the given index group/offset.
 func (c *Client) Read(ctx context.Context, group uint32, offset uint32, length uint32) (data []byte, err error) {
+	return c.readOn(ctx, c.target, group, offset, length)
+}
+
+// readOn is Read addressed to target, such as another port of the same device.
+func (c *Client) readOn(ctx context.Context, target AMSAddress, group, offset, length uint32) (data []byte, err error) {
 	request := new(bytes.Buffer)
 	type readCommandPacket struct {
 		Group  uint32
@@ -35,7 +40,7 @@ func (c *Client) Read(ctx context.Context, group uint32, offset uint32, length u
 	c.logger.Log(context.Background(), LevelTrace, "request", "request", content)
 
 	// Try to send the request
-	resp, err := c.sendRequest(ctx, CommandIDRead, request.Bytes())
+	resp, err := c.sendRequestTo(ctx, target, CommandIDRead, request.Bytes())
 	if err != nil {
 		c.logger.Log(ctx, c.transportFaultLevel(), "send request failed", "error", err)
 		return

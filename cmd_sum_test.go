@@ -10,6 +10,7 @@ import (
 	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -1031,5 +1032,76 @@ func TestBatchSymbols_FullSuccessIsNotAnError(t *testing.T) {
 	}
 	if len(codes) != 2 {
 		t.Errorf("got codes = %v, want both symbols", codes)
+	}
+}
+
+// inFlight keeps at most window calls running and waits for every call it started.
+func TestInFlight(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		n, window int
+	}{
+		{name: "more work than window", n: 50, window: 4},
+		{name: "window larger than the work", n: 3, window: 8},
+		{name: "one at a time", n: 5, window: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var running, peak atomic.Int32
+			finished := make([]atomic.Bool, tc.n)
+			var order []int // appended without a lock: done runs on this goroutine
+			started := inFlight(tc.n, tc.window, func(i int) bool {
+				if r := running.Add(1); r > peak.Load() {
+					peak.Store(r)
+				}
+				// done(i) must have run before i+window starts
+				if i >= tc.window && !finished[i-tc.window].Load() {
+					t.Errorf("call %d started before call %d finished", i, i-tc.window)
+				}
+				time.Sleep(time.Duration(tc.n-i) * 100 * time.Microsecond) // later ones finish first
+				running.Add(-1)
+				finished[i].Store(true)
+				return false
+			}, func(i int) { order = append(order, i) })
+			if started != tc.n {
+				t.Errorf("started %d of %d", started, tc.n)
+			}
+			if p := int(peak.Load()); p > tc.window {
+				t.Errorf("%d calls ran at once, window is %d", p, tc.window)
+			}
+			for i := range finished {
+				if !finished[i].Load() {
+					t.Errorf("call %d still running after inFlight returned", i)
+				}
+			}
+			for i, got := range order {
+				if got != i {
+					t.Fatalf("done order %v, want 0..%d in order", order, tc.n-1)
+				}
+			}
+			if len(order) != tc.n {
+				t.Errorf("done called %d times for %d calls", len(order), tc.n)
+			}
+		})
+	}
+}
+
+// After a stop nothing new starts; the calls already running are waited for.
+func TestInFlight_StopHaltsNewStarts(t *testing.T) {
+	release := make(chan struct{})
+	time.AfterFunc(50*time.Millisecond, func() { close(release) })
+	var finished atomic.Int32
+	started := inFlight(50, 4, func(i int) bool {
+		defer finished.Add(1)
+		if i == 2 {
+			return true // the only call that returns before the others are released
+		}
+		<-release
+		return false
+	}, func(int) {})
+	if started != 4 {
+		t.Errorf("started %d, want the 4 of the first window and nothing after the stop", started)
+	}
+	if n := finished.Load(); n != int32(started) {
+		t.Errorf("%d of %d started calls finished before inFlight returned", n, started)
 	}
 }

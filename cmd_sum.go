@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 )
 
@@ -427,9 +428,9 @@ func (c *Client) SumAddDeviceNotification(ctx context.Context, requests []SumNot
 // handle as it creates it, so a caller waiting for the whole batch cannot
 // recognise the early ones -- several hundred ms on a 40-symbol TC2 batch.
 //
-// onItem runs synchronously, once per request, in order: progressively on the
-// fallback path and after decode on the batched one, so callers get a single
-// commit path either way.
+// onItem runs on the calling goroutine, once per request, in order: progressively
+// on the fallback path and after decode on the batched one, so callers get a
+// single commit path either way.
 func (c *Client) sumAddDeviceNotificationFunc(
 	ctx context.Context,
 	requests []SumNotificationRequest,
@@ -517,15 +518,55 @@ func (c *Client) SumDeleteDeviceNotification(ctx context.Context, handles []uint
 	return executeSumCommand(ctx, c, spec, handles)
 }
 
+// fallbackWindow is how many single requests a fallback keeps in flight: 4x
+// faster on TC2 than one at a time, and no failures on any lab PLC.
+const fallbackWindow = 4
+
+// inFlight runs do(i) for i in [0, n) and calls done(i) on this goroutine in index
+// order. Fewer than window calls are ever started but not yet done, so done(i) has
+// run before do(i+window) starts. After a do reports stop nothing new starts; it
+// waits for every started call and returns how many started.
+func inFlight(n, window int, do func(i int) (stop bool), done func(i int)) int {
+	finished := make(chan int, window)
+	stop := make([]bool, n)
+	complete := make([]bool, n)
+	started, next, halted := 0, 0, false
+	for {
+		for !halted && started < n && started-next < window {
+			go func(i int) {
+				stop[i] = do(i)
+				finished <- i
+			}(started)
+			started++
+		}
+		if next == started {
+			return started
+		}
+		i := <-finished
+		complete[i] = true
+		halted = halted || stop[i]
+		for next < started && complete[next] {
+			done(next)
+			next++
+		}
+	}
+}
+
 // sumAddNotificationFallback adds notifications individually when sum commands are not supported.
 // It also downgrades v2 transmission modes to v1 equivalents since older PLCs silently ignore v2 modes.
 //
-// onItem, when non-nil, is called with each result as that Add returns — before
-// the remaining requests are sent. The PLC is already streaming that handle by
-// then, so reporting it now is what lets the caller bind it in time.
+// onItem, when non-nil, is called with each result in index order on this goroutine,
+// before Add i+fallbackWindow is sent: the PLC streams a handle from its Add on.
 func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumNotificationRequest, onItem func(int, SumNotificationResult)) ([]SumNotificationResult, error) {
 	results := make([]SumNotificationResult, len(requests))
-	for i, req := range requests {
+	transport := make([]error, len(requests))
+	report := func(i int) {
+		if onItem != nil {
+			onItem(i, results[i])
+		}
+	}
+	started := inFlight(len(requests), fallbackWindow, func(i int) bool {
+		req := requests[i]
 		// Downgrade v2 modes for older PLCs that don't support them
 		transMode := downgradeTransMode(req.TransmissionMode)
 		if transMode != req.TransmissionMode {
@@ -535,37 +576,35 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 				"index", i)
 		}
 		h, err := c.AddDeviceNotification(ctx, req.Group, req.Offset, req.Length, transMode, req.MaxDelay, req.CycleTime)
-		if err != nil {
-			var rc ReturnCode
-			if !errors.As(err, &rc) {
-				// Not a PLC verdict — the transport or the context failed. Two
-				// reasons to stop here rather than carry on: labelling a link
-				// failure as a device error blames the PLC for something it never
-				// said, and every remaining item would burn its own timeout
-				// against a connection that is already gone.
-				results[i].Skipped = fmt.Errorf("%w: %w", ErrNotificationTransportFailure, err)
-				for j := i + 1; j < len(requests); j++ {
-					results[j].Skipped = fmt.Errorf("%w: batch aborted at item %d", ErrNotificationTransportFailure, i)
-				}
-				if onItem != nil {
-					for j := i; j < len(requests); j++ {
-						onItem(j, results[j])
-					}
-				}
-				c.logger.Warn("AddDeviceNotification fallback aborted: transport failed mid-batch",
-					"error", err, "index", i, "abandoned", len(requests)-i)
-				return results, err
-			}
-			results[i].Error = rc
-			c.logger.Warn("individual AddDeviceNotification failed in fallback", "error", err, "index", i)
-		} else {
+		if err == nil {
 			results[i].Handle = h
+			return false
 		}
-		if onItem != nil {
-			onItem(i, results[i])
+		var rc ReturnCode
+		if !errors.As(err, &rc) {
+			// Not a PLC verdict: the transport or the context failed, and every
+			// further Add would burn its own timeout on a connection that is gone.
+			transport[i] = err
+			results[i].Skipped = fmt.Errorf("%w: %w", ErrNotificationTransportFailure, err)
+			return true
 		}
+		results[i].Error = rc
+		c.logger.Warn("individual AddDeviceNotification failed in fallback", "error", err, "index", i)
+		return false
+	}, report)
+	failedAt := slices.IndexFunc(transport[:started], func(err error) bool { return err != nil })
+	if failedAt < 0 {
+		return results, nil
 	}
-	return results, nil
+	// Adds already in flight when the transport failed keep their outcome: one that
+	// succeeded is registered on the PLC and must be bound, not abandoned.
+	for j := started; j < len(requests); j++ {
+		results[j].Skipped = fmt.Errorf("%w: batch aborted at item %d", ErrNotificationTransportFailure, failedAt)
+		report(j)
+	}
+	c.logger.Warn("AddDeviceNotification fallback aborted: transport failed mid-batch",
+		"error", transport[failedAt], "index", failedAt, "abandoned", len(requests)-started)
+	return results, transport[failedAt]
 }
 
 // bestEffortDeleteNotifications deletes handles for cleanup paths that cannot act
@@ -573,8 +612,15 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 // went. 0x714 and 0x715 count as gone. On *Session because it routes through the
 // wrapper that keeps activeNotifications consistent with the PLC.
 func (sess *Session) bestEffortDeleteNotifications(ctx context.Context, handles []uint32) int {
+	deleted, _ := sess.bestEffortDeleteReporting(ctx, handles)
+	return deleted
+}
+
+// bestEffortDeleteReporting is bestEffortDeleteNotifications that also returns the
+// handles no delete reached, because the transport or the context failed first.
+func (sess *Session) bestEffortDeleteReporting(ctx context.Context, handles []uint32) (int, []uint32) {
 	if len(handles) == 0 {
-		return 0
+		return 0, nil
 	}
 	// userTeardown=false: this is recovery cleanup, not a user releasing their
 	// last subscription, so it must not clear notificationChannel — the
@@ -595,46 +641,60 @@ func (sess *Session) bestEffortDeleteNotifications(ctx context.Context, handles 
 			"error", err,
 			"partial_deleted", deleted,
 			"handles", len(handles))
-		return deleted
+		if isDeviceAnswer(err) || len(errors) >= len(handles) {
+			return deleted, nil // the PLC answered: asking again gets the same answer
+		}
+		return deleted, slices.Clone(handles[len(errors):])
 	}
 	if deleted < len(handles) {
 		sess.logger.Warn("bestEffortDelete: some handles not cleaned up",
 			"deleted", deleted,
 			"requested", len(handles))
 	}
-	return deleted
+	return deleted, nil
 }
 
 // sumDeleteNotificationFallback deletes individually when sum commands are
-// unsupported. An ADS-level code is stored and the loop continues; anything else
-// (transport closed, ctx cancelled) short-circuits with partial codes, since every
-// later handle would fail identically and bury the root cause.
+// unsupported, fallbackWindow at a time. An ADS code is stored and the rest go on;
+// anything else (transport closed, ctx cancelled) ends it with the codes before it.
 func (c *Client) sumDeleteNotificationFallback(ctx context.Context, handles []uint32) ([]ReturnCode, error) {
 	codes := make([]ReturnCode, len(handles))
-	for i, h := range handles {
-		err := c.DeleteDeviceNotification(ctx, h)
+	transport := make([]error, len(handles))
+	started := inFlight(len(handles), fallbackWindow, func(i int) bool {
+		err := c.DeleteDeviceNotification(ctx, handles[i])
 		if err == nil {
-			codes[i] = ReturnCodeNoErrors
-			continue
+			return false
 		}
 		var rc ReturnCode
 		if !errors.As(err, &rc) {
-			// Transport / ctx / non-ADS failure: don't synthesize a
-			// ReturnCode that would lie about the cause downstream. Short-
-			// circuit with the partial codes processed so far.
-			c.logger.Warn("individual DeleteDeviceNotification: transport-level failure, aborting fallback",
-				"error", err, "handle", h, "processed", i, "remaining", len(handles)-i)
-			return codes[:i], fmt.Errorf("sumDeleteNotificationFallback aborted at handle index %d: %w", i, err)
+			transport[i] = err
+			return true
 		}
 		codes[i] = rc
-		// 0x714 / 0x715 = handle already gone PLC-side (typical after
-		// reconnect or in best-effort cleanup paths). Log Debug; the
-		// caller's reduction via isBestEffortDeleteSuccess still counts
-		// these as cleanup wins. Other codes = real failure → Warn.
-		if isBestEffortDeleteSuccess(codes[i]) {
-			c.logger.Debug("individual DeleteDeviceNotification: handle already gone PLC-side", "error", err, "handle", h, "code", codes[i])
-		} else {
-			c.logger.Warn("individual DeleteDeviceNotification failed in fallback", "error", err, "handle", h, "code", codes[i])
+		// 0x715: the PLC no longer knows this client, so none of its handles exist.
+		return rc == ReturnCodeDeviceClientUnknown
+	}, func(int) {})
+	if i := slices.IndexFunc(transport[:started], func(err error) bool { return err != nil }); i >= 0 {
+		// Don't synthesize codes that would lie about the cause downstream.
+		c.logger.Warn("individual DeleteDeviceNotification: transport-level failure, aborting fallback",
+			"error", transport[i], "handle", handles[i], "processed", i, "remaining", len(handles)-i)
+		return codes[:i], fmt.Errorf("sumDeleteNotificationFallback aborted at handle index %d: %w", i, transport[i])
+	}
+	if started < len(handles) {
+		for j := started; j < len(handles); j++ {
+			codes[j] = ReturnCodeDeviceClientUnknown
+		}
+		c.logger.Debug("individual DeleteDeviceNotification: PLC no longer knows this client, the rest are gone too",
+			"skipped", len(handles)-started)
+	}
+	for i, code := range codes[:started] {
+		switch {
+		case code == ReturnCodeNoErrors:
+		case isBestEffortDeleteSuccess(code):
+			// 0x714 / 0x715: already gone PLC-side, typical after a reconnect.
+			c.logger.Debug("individual DeleteDeviceNotification: handle already gone PLC-side", "handle", handles[i], "code", code)
+		default:
+			c.logger.Warn("individual DeleteDeviceNotification failed in fallback", "handle", handles[i], "code", code)
 		}
 	}
 	return codes, nil

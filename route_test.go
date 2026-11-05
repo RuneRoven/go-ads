@@ -391,8 +391,9 @@ func TestAwaitRouterAwake_DeafRouterIsRetryable(t *testing.T) {
 	routerDeafGrace = 2 * time.Second
 
 	sess := &Session{
-		ip:     net.JoinHostPort(host, strconv.Itoa(port)),
-		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ip:         host,
+		routerPort: port,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	start := time.Now()
 	err := sess.awaitRouterAwake(context.Background())
@@ -404,6 +405,25 @@ func TestAwaitRouterAwake_DeafRouterIsRetryable(t *testing.T) {
 	}
 }
 
+// A session's router port comes from AMSEndpoint.RouterPort, not from the host
+// string: the wake-up probe must use it, as discovery and verification do.
+func TestAwaitRouterAwake_UsesTheSessionsRouterPortAndBind(t *testing.T) {
+	host, port, stop := startFlakyIdentifyResponder(t, 0, false)
+	defer stop()
+	defer func(d time.Duration) { routerDeafGrace = d }(routerDeafGrace)
+	routerDeafGrace = 2 * time.Second
+
+	sess := &Session{
+		ip:          host,
+		routerPort:  port,
+		localBindIP: net.ParseIP(host),
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := sess.awaitRouterAwake(context.Background()); err != nil {
+		t.Fatalf("the router answers on port %d but the probe got %v", port, err)
+	}
+}
+
 // And it must not wait when the router is answering, which is every other call.
 func TestAwaitRouterAwake_ReturnsWhileTheRouterAnswers(t *testing.T) {
 	host, port, stop := startFlakyIdentifyResponder(t, 0, false)
@@ -412,8 +432,9 @@ func TestAwaitRouterAwake_ReturnsWhileTheRouterAnswers(t *testing.T) {
 	routerDeafGrace = 5 * time.Second
 
 	sess := &Session{
-		ip:     net.JoinHostPort(host, strconv.Itoa(port)),
-		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		ip:         host,
+		routerPort: port,
+		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 	start := time.Now()
 	if err := sess.awaitRouterAwake(context.Background()); err != nil {
