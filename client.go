@@ -212,6 +212,7 @@ type Client struct {
 
 	requestTimeout time.Duration
 	logger         *slog.Logger
+	repeats        *repeatLog // shared with the Session; nil on a raw Client
 
 	tx *transport
 

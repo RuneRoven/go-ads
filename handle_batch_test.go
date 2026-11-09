@@ -672,9 +672,9 @@ func TestPrefetchHandles_SingleNameSkipsTheBatch(t *testing.T) {
 	}
 }
 
-// A non-transient ADS code, not only "unsupported", stops batching for the
-// connection: small devices answer an oversized request with 0x705.
-func TestGetHandlesByName_AnyDeviceErrorStopsTheBatch(t *testing.T) {
+// A request refused with 0x705 is served one by one for this call only, and
+// the next call batches again: the code says nothing about the command.
+func TestGetHandlesByName_InvalidSizeFallsBackForThisCallOnly(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	names := []string{"MAIN.a", "MAIN.b"}
@@ -695,8 +695,36 @@ func TestGetHandlesByName_AnyDeviceErrorStopsTheBatch(t *testing.T) {
 			}
 		}
 	}
+	if n := countWriteReads(srv, GroupSumupReadWrite); n != 2 {
+		t.Errorf("0xF082 was tried %d times over two calls refused with 0x705, want 2", n)
+	}
+}
+
+// Only a code saying the command does not exist turns batching off for the
+// connection.
+func TestGetHandlesByName_UnsupportedCommandStopsTheBatch(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	names := []string{"MAIN.a", "MAIN.b"}
+	plc := newFakeHandlePLC(t, srv, names...)
+	srv.onSumReadWrite(func(uint32, []byte) (ReturnCode, []byte) {
+		return ReturnCodeDeviceServiceNotSupported, nil
+	})
+	_, client := newWiredTestSession(t, srv)
+
+	for call := 1; call <= 2; call++ {
+		got, err := client.getHandlesByName(context.Background(), names)
+		if err != nil {
+			t.Fatalf("call %d: getHandlesByName: %v", call, err)
+		}
+		for i, r := range got {
+			if r.Error != ReturnCodeNoErrors || r.Handle != plc.handleFor(names[i]) {
+				t.Errorf("call %d result %d = %+v, want handle 0x%X", call, i, r, plc.handleFor(names[i]))
+			}
+		}
+	}
 	if n := countWriteReads(srv, GroupSumupReadWrite); n != 1 {
-		t.Errorf("0xF082 was tried %d times after a 0x705, want 1", n)
+		t.Errorf("0xF082 was tried %d times after a 0x701, want 1", n)
 	}
 }
 

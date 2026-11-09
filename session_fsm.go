@@ -161,6 +161,22 @@ func (s *sessionFSM) transitionToOnce(want SessionState) (from SessionState, ok 
 	return from, true
 }
 
+// markDropped records a transport drop. A drop while Reconnecting is the
+// reconnect loop's own failed dial; that loop retries, so the state stays.
+func (s *sessionFSM) markDropped() (from SessionState, ok bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	from = s.load()
+	if from == SessionStateReconnecting || from == SessionStateDisconnected {
+		return from, true
+	}
+	if _, ok := allowedTransitions[from][SessionStateDisconnected]; !ok {
+		return from, false
+	}
+	s.value.Store(uint32(SessionStateDisconnected))
+	return from, true
+}
+
 // transitionState advances the FSM state and logs invalid transitions at
 // WARN.
 func (sess *Session) transitionState(want SessionState) {

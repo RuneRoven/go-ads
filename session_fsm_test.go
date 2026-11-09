@@ -151,3 +151,24 @@ func TestFSM_EpochBumpsOnlyOnConnected(t *testing.T) {
 		t.Errorf("epoch after ->Disconnected: %d, want %d (no bump)", got, beforeNonConn)
 	}
 }
+
+// A drop of the connection the reconnect loop just dialed belongs to that
+// loop: the state stays Reconnecting and nothing is refused.
+func TestFSM_MarkDropped(t *testing.T) {
+	cases := []struct{ from, want SessionState }{
+		{SessionStateConnected, SessionStateDisconnected},
+		{SessionStateReloading, SessionStateDisconnected},
+		{SessionStateReconnecting, SessionStateReconnecting},
+		{SessionStateDisconnected, SessionStateDisconnected},
+	}
+	for _, tc := range cases {
+		fsm := &sessionFSM{}
+		fsm.value.Store(uint32(tc.from))
+		if _, ok := fsm.markDropped(); !ok {
+			t.Errorf("drop from %v refused", tc.from)
+		}
+		if got := fsm.load(); got != tc.want {
+			t.Errorf("drop from %v left %v, want %v", tc.from, got, tc.want)
+		}
+	}
+}

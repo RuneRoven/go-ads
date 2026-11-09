@@ -478,7 +478,7 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 
 	actualMode, cycleField := notificationCycleField(transMode, symbol.ContextMask, cycleTime)
 	if actualMode != transMode {
-		sess.logger.Warn("InContext mode not available for symbol (ContextMask=0), falling back",
+		sess.logger.Log(ctx, sess.repeats.level("inContextFallback"), "InContext mode not available for symbol (ContextMask=0), falling back",
 			"symbol", symbolName,
 			"requested", transMode.String(),
 			"using", actualMode.String(),
@@ -739,6 +739,8 @@ func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []N
 		}
 	}
 	sess.prefetchHandles(ctx, names)
+	var fallbacks int
+	var firstFallback string
 	for i, cfg := range configs {
 		key := symbolKey(cfg.SymbolName)
 		if _, dup := existing[key]; dup {
@@ -772,7 +774,11 @@ func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []N
 
 		actualMode, cycleField := notificationCycleField(cfg.TransmissionMode, symbol.ContextMask, cfg.CycleTime)
 		if actualMode != cfg.TransmissionMode {
-			sess.logger.Warn("InContext mode not available for symbol (ContextMask=0), falling back",
+			if fallbacks == 0 {
+				firstFallback = cfg.SymbolName
+			}
+			fallbacks++
+			sess.logger.Debug("InContext mode not available for symbol (ContextMask=0), falling back",
 				"symbol", cfg.SymbolName,
 				"requested", cfg.TransmissionMode.String(),
 				"using", actualMode.String(),
@@ -790,6 +796,11 @@ func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []N
 		})
 	}
 
+	if fallbacks > 0 {
+		sess.logger.Log(ctx, sess.repeats.level("inContextFallback"),
+			"InContext mode not available for some symbols (ContextMask=0), falling back to the plain mode; each symbol is logged at Debug",
+			"symbols", fallbacks, "first", firstFallback)
+	}
 	if len(requests) == 0 {
 		return results, nil
 	}

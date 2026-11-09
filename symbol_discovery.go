@@ -205,6 +205,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	// so records produced later while parsing or serialising them reach the
 	// caller's handler instead of stderr. See symbol.logger.
 	stampLoggerOnAll(symbols, sess.logger)
+	zeroOldSymbolHandles(sess.cache.symbols)
 	sess.cache.symbols = symbols
 	sess.cache.symbolsFullyLoaded = true
 	sess.cache.onDemandSymbols = map[string]bool{}
@@ -678,6 +679,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	// so records produced later while parsing or serialising them reach the
 	// caller's handler instead of stderr. See symbol.logger.
 	stampLoggerOnAll(symbols, sess.logger)
+	zeroOldSymbolHandles(sess.cache.symbols)
 	sess.cache.symbols = symbols
 	sess.cache.symbolListLoaded = true
 	// The list replaces a full table: its symbols have no children until datatypes load.

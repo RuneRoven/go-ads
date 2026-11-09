@@ -440,16 +440,13 @@ func TestWriteToNodeStructPartialFields(t *testing.T) {
 		Children: map[string]*symbol{"x": child1, "y": child2},
 	}
 
-	// Only write "x", "y" should remain zero
+	// Writing only "x" would overwrite "y" on the PLC with 0, so it is refused.
 	data, err := parent.writeToNode(`{"x":"7"}`, nil)
-	if err != nil {
-		t.Fatalf("error: %v", err)
+	if err == nil {
+		t.Fatalf("partial struct write = % x, want an error naming the missing member", data)
 	}
-	if data[0] != 7 {
-		t.Errorf("x: got %d, want 7", data[0])
-	}
-	if data[1] != 0 {
-		t.Errorf("y: got %d, want 0 (unset)", data[1])
+	if !strings.Contains(err.Error(), "y") {
+		t.Errorf("error %q does not name the missing member y", err)
 	}
 }
 
@@ -1484,5 +1481,60 @@ func TestWriteToNode_ChildOffsetOverflow(t *testing.T) {
 	_, err := parent.writeToNode(`{"Field": "42"}`, nil)
 	if err == nil {
 		t.Fatal("expected error for child Offset+Length overflow, got nil")
+	}
+}
+
+// Without a datatype entry, a write uses the base type the PLC reported for the
+// symbol, as a read does, before guessing from the size.
+func TestWriteToNode_UsesTheADSTBaseTypeBeforeGuessing(t *testing.T) {
+	cases := []struct {
+		name     string
+		baseType ADSDataType
+		length   uint32
+		value    string
+		want     []byte
+		wantErr  bool
+	}{
+		{"unsigned alias takes 255", ADSTUint8, 1, "255", []byte{0xFF}, false},
+		{"unsigned alias refuses -1", ADSTUint8, 1, "-1", nil, true},
+		{"BOOL alias", ADSTBool, 1, "true", []byte{0x01}, false},
+		{"REAL alias", ADSTReal32, 4, "1.5", []byte{0x00, 0x00, 0xC0, 0x3F}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sym := &symbol{Name: "x", DataType: "T_Alias", BaseType: tc.baseType, Length: tc.length}
+			got, err := sym.writeToNode(tc.value, nil)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("writeToNode(%q) = % x, want an error", tc.value, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("writeToNode(%q): %v", tc.value, err)
+			}
+			if !bytes.Equal(got, tc.want) {
+				t.Errorf("writeToNode(%q) = % x, want % x", tc.value, got, tc.want)
+			}
+		})
+	}
+}
+
+// A key that matches no member is refused: the caller meant a member that the
+// write would not touch.
+func TestWriteToNodeStructUnknownMember(t *testing.T) {
+	child1 := &symbol{Name: "x", FullName: "s.x", DataType: "BYTE", Length: 1, Offset: 0}
+	child2 := &symbol{Name: "y", FullName: "s.y", DataType: "BYTE", Length: 1, Offset: 1}
+	parent := &symbol{
+		Name: "s", FullName: "s", DataType: "ST_S", Length: 2,
+		Children: map[string]*symbol{"x": child1, "y": child2},
+	}
+
+	data, err := parent.writeToNode(`{"x":"7","y":"1","extra":3}`, nil)
+	if err == nil {
+		t.Fatalf("write with an unknown member = % x, want an error", data)
+	}
+	if !strings.Contains(err.Error(), "extra") {
+		t.Errorf("error %q does not name the unknown member extra", err)
 	}
 }

@@ -660,3 +660,42 @@ func TestLoadSymbolList_AfterLoadSymbolsClearsFullyLoaded(t *testing.T) {
 		t.Error("ListSymbols succeeded on a list-only table; want the error that asks for LoadSymbols")
 	}
 }
+
+// LoadDataTypes relinks the children of symbols already cached while a write may
+// be serialising one of them; the write must not read Children unlocked (-race).
+func TestWriteToSymbol_RacesNoChildrenRebuild(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onWrite(GroupSymbolValueByHandle, func(_, _ uint32, _ []byte) ReturnCode { return ReturnCodeNoErrors })
+	sess, _ := newWiredTestSession(t, srv)
+
+	const typeName = "ARRAY [0..1] OF DINT"
+	datatypes := map[string]SymbolUploadDataType{
+		typeName: {
+			Name: typeName, DataType: "DINT", DatatypeEntry: datatypeEntry{Size: 8, ArrayDim: 1},
+			Children: makeArrayChildren([]datatypeArrayInfo{{LBound: 0, Elements: 2}}, "DINT", 8, nil),
+		},
+	}
+	sym := addSymbol(symbolUploadSymbol{Name: "MAIN.a", DataType: typeName, SymbolEntry: symbolEntry{Size: 8}}, datatypes, nil)
+	sym.Handle = 0x1234
+	sess.cache.lock.Lock()
+	sess.cache.symbols[symbolKey("MAIN.a")] = sym
+	sess.cache.datatypes = datatypes
+	sess.cache.lock.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			sess.cache.lock.Lock()
+			sess.rebuildSymbolChildrenLocked()
+			sess.cache.lock.Unlock()
+		}
+	}()
+	for range 200 {
+		if err := sess.WriteToSymbol(context.Background(), "MAIN.a", `{"[0]":1,"[1]":2}`); err != nil {
+			t.Fatalf("WriteToSymbol: %v", err)
+		}
+	}
+	<-done
+}

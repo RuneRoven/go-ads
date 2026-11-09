@@ -135,19 +135,19 @@ func TestHandshakeGating_PerSite(t *testing.T) {
 			name:    "read request times out",
 			arm:     func(srv *scriptableServer) { srv.delayBefore(CommandIDRead, uint32(GroupSymbolVersion), stall) },
 			provoke: func(t *testing.T, c *Client) error { _, err := c.GetSymbolVersion(t.Context()); return err },
-			wantMsg: "send request failed",
+			wantMsg: "sendRequest aborted due to timeout",
 		},
 		{
 			name:    "write request times out",
 			arm:     func(srv *scriptableServer) { srv.delayBefore(CommandIDWrite, 0x4020, stall) },
 			provoke: func(t *testing.T, c *Client) error { return c.Write(t.Context(), 0x4020, 0, []byte{1}) },
-			wantMsg: "error during send request for write",
+			wantMsg: "sendRequest aborted due to timeout",
 		},
 		{
 			name:    "read state times out",
 			arm:     func(srv *scriptableServer) { srv.delayBefore(CommandIDReadState, 0, stall) },
 			provoke: func(t *testing.T, c *Client) error { _, err := c.ReadState(t.Context()); return err },
-			wantMsg: "error during read state",
+			wantMsg: "sendRequest aborted due to timeout",
 		},
 		{
 			name:    "connection dropped mid-request",
@@ -199,6 +199,29 @@ func TestHandshakeGating_PerSite(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// One failed request is one Error line: the command's own "failed" line repeats
+// what the returned error already says, so it goes to Debug.
+func TestRequestTimeout_LogsOneError(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	logs := &testLogHandler{}
+	c, err := Dial(srv.host, srv.port, AMSAddress{}, AMSAddress{}, 300*time.Millisecond,
+		WithClientLogger(slog.New(logs)))
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer func() { _ = c.Close() }()
+	srv.delayBefore(CommandIDRead, uint32(GroupSymbolVersion), time.Second)
+
+	if _, err := c.GetSymbolVersion(t.Context()); err == nil {
+		t.Fatal("read unexpectedly succeeded")
+	}
+	rec := logs.findByMessage("send request failed")
+	if rec == nil || rec.Level != slog.LevelDebug {
+		t.Errorf("send request failed logged as %+v, want at Debug", rec)
 	}
 }
 

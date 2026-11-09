@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf16"
 )
@@ -298,14 +299,38 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 		if err := json.Unmarshal([]byte(value), &fields); err != nil {
 			return nil, fmt.Errorf("struct write requires JSON input: %w", err)
 		}
+		// The whole struct is written, so a member left out would be set to 0 on the PLC,
+		// and a key that matches no member names a write that would not happen.
+		var missing, unknown []string
+		known := make(map[string]bool, 2*len(s.Children))
+		for name := range s.Children {
+			known[name], known[jsonKey(name)] = true, true
+			if _, ok := fields[name]; !ok {
+				if _, ok := fields[jsonKey(name)]; !ok {
+					missing = append(missing, name)
+				}
+			}
+		}
+		for key := range fields {
+			if !known[key] {
+				unknown = append(unknown, key)
+			}
+		}
+		if len(unknown) > 0 {
+			slices.Sort(unknown)
+			return nil, fmt.Errorf("write to %s: unknown member %s", s.FullName, strings.Join(unknown[:min(5, len(unknown))], ", "))
+		}
+		if len(missing) > 0 {
+			slices.Sort(missing)
+			shown := missing[:min(5, len(missing))]
+			return nil, fmt.Errorf("write to %s needs every member, %d missing (%s); a partial write would set them to 0 on the PLC",
+				s.FullName, len(missing), strings.Join(shown, ", "))
+		}
 		buf := make([]byte, s.Length)
 		for name, child := range s.Children {
 			raw, ok := fields[name]
 			if !ok {
-				raw, ok = fields[jsonKey(name)]
-			}
-			if !ok {
-				continue
+				raw = fields[jsonKey(name)]
 			}
 			// Convert JSON value to string for writeToNode:
 			// - JSON strings ("hello") → unquoted (hello)
@@ -349,6 +374,13 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 		// If still not parseable after table lookup, infer from byte size.
 		// Only 1/2 byte widths are inferred (signed-int) — see inferBaseType
 		// doc for why 4/8 are refused (REAL/LREAL ambiguity).
+		// Then the base type the PLC reported, as parse does; an array reports its
+		// element's, so only a matching width counts.
+		if !slices.Contains(parseableTypes, dt) {
+			if resolved := adsTypeToString(s.BaseType); resolved != "" && adsTypeWidth(s.BaseType) == s.Length {
+				dt = resolved
+			}
+		}
 		if !slices.Contains(parseableTypes, dt) {
 			if inferred := inferBaseType(s.Length, s.BaseType); inferred != "" {
 				s.warnInferenceOnce("inferring base type from size for write (no datatype table loaded; LoadSymbols() recommended)",

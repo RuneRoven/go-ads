@@ -1563,3 +1563,36 @@ func TestClose_UnresponsivePLCCostsOneTimeout(t *testing.T) {
 		t.Logf("Close returned after %s", time.Since(start).Round(time.Millisecond))
 	}
 }
+
+// A system restart (CONFIG and back) invalidates every symbol handle and TC3
+// hands the numbers out again, so the cached handles must go; a steady RUN keeps them.
+func TestRuntimeState_LeavingOrReturningToRunDropsSymbolHandles(t *testing.T) {
+	sess := newTestConnection()
+	defer sess.lifecycle.shutdown()
+	sym := &symbol{FullName: "GVL.a", Handle: 0x1800001}
+	sess.cache.lock.Lock()
+	sess.cache.symbols[symbolKey("GVL.a")] = sym
+	sess.cache.lock.Unlock()
+	handle := func() uint32 {
+		sess.cache.lock.Lock()
+		defer sess.cache.lock.Unlock()
+		return sym.Handle
+	}
+
+	sess.recordRuntimeState(ADSStateRun)
+	sess.recordRuntimeState(ADSStateRun)
+	if h := handle(); h != 0x1800001 {
+		t.Fatalf("handle %#x after a steady RUN, want it kept", h)
+	}
+	sess.recordRuntimeState(ADSStateConfig)
+	if h := handle(); h != 0 {
+		t.Errorf("handle %#x after the system left RUN, want 0", h)
+	}
+	sess.cache.lock.Lock()
+	sym.Handle = 0x1800002 // re-acquired while not serving
+	sess.cache.lock.Unlock()
+	sess.recordRuntimeState(ADSStateRun)
+	if h := handle(); h != 0 {
+		t.Errorf("handle %#x after the system returned to RUN, want 0", h)
+	}
+}

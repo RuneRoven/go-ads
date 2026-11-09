@@ -1739,3 +1739,70 @@ func TestAddSymbolNotifications_ShortChunkIsHalvedFromItsLength(t *testing.T) {
 		t.Errorf("chunk sizes sent = %v, want %v", sizes, want)
 	}
 }
+
+// A config the PLC refuses during a re-subscribe stays on file for the next
+// attempt; dropping it left "want" above "have" with nothing ever retrying it.
+func TestResubscribe_PLCRefusalStaysOnFile(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		return buildSumAddNotifPayload([]sumNotifResponse{
+			{Error: ReturnCodeDeviceInvalidOffset}, // stale handle after a restart
+			{Handle: 0x7001},
+		})
+	})
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	preSeedTypedSymbol(sess, "MAIN.refused", 0x8001)
+	preSeedTypedSymbol(sess, "MAIN.ok", 0x8002)
+	sess.notifications.lock.Lock()
+	sess.notifications.addPending(pendingNotification{Config: NotificationConfig{SymbolName: "MAIN.refused", TransmissionMode: TransModeServerOnChange}})
+	sess.notifications.addPending(pendingNotification{Config: NotificationConfig{SymbolName: "MAIN.ok", TransmissionMode: TransModeServerOnChange}})
+	sess.notifications.notificationChannel = make(chan *Update, 4)
+	sess.notifications.lock.Unlock()
+
+	_ = sess.resubscribeNotifications()
+
+	sess.notifications.lock.Lock()
+	defer sess.notifications.lock.Unlock()
+	if !sess.notifications.hasConfig("MAIN.refused") {
+		t.Error("the config the PLC refused is no longer on file; no later attempt can restore it")
+	}
+}
+
+// Subscribing many symbols without a task context warns once per session with
+// a count; each symbol, and every later batch, is logged at Debug.
+func TestAddSymbolNotifications_InContextFallbackWarnsOncePerSession(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		n := len(req) / 24
+		resp := make([]sumNotifResponse, n)
+		for i := range resp {
+			resp[i] = sumNotifResponse{Handle: 0x1001 + uint32(i), Error: ReturnCodeNoErrors}
+		}
+		return buildSumAddNotifPayload(resp)
+	})
+	logs := &testLogHandler{}
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithLogger(slog.New(logs)))
+	ch := make(chan *Update, 8)
+	for _, batch := range [][]string{{"MAIN.a", "MAIN.b"}, {"MAIN.c", "MAIN.d"}} {
+		cfgs := make([]NotificationConfig, len(batch))
+		for i, name := range batch {
+			seedContextSymbol(sess, name, 0)
+			cfgs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerCycle2, CycleTime: 10 * time.Millisecond}
+		}
+		if _, err := sess.AddSymbolNotifications(context.Background(), cfgs, ch); err != nil {
+			t.Fatalf("AddSymbolNotifications %v: %v", batch, err)
+		}
+	}
+
+	var warns []logRecord
+	for _, r := range logs.root().records {
+		if strings.Contains(r.Message, "InContext mode not available") && r.Level >= slog.LevelWarn {
+			warns = append(warns, r)
+		}
+	}
+	if len(warns) != 1 || warns[0].Attrs["symbols"] != "2" {
+		t.Errorf("InContext warnings %+v, want one with symbols=2", warns)
+	}
+}

@@ -199,6 +199,10 @@ type Session struct {
 	ip   string
 	port int
 
+	// repeats keeps per-symbol and per-connection warnings to one Warn per
+	// session; the rest go to Debug.
+	repeats repeatLog
+
 	// The PLC's task table, read lazily per connection for the notification
 	// cycle warnings; see checkNotificationCycles.
 	plcTasksMu sync.Mutex
@@ -1442,6 +1446,10 @@ func (sess *Session) autoReloadOnStaleDetection(reason Reason) {
 // change, deleting the old handles first: left behind they hold table slots for
 // ~10 min and repeated changes flood the router (Beckhoff #268).
 func (sess *Session) reloadSymbolsAndResubscribe() error {
+	// One sequence under resubscribeMu: a heartbeat recovery adding chunks meanwhile
+	// re-added the configs this reload re-adds, and both lost some to "duplicate".
+	sess.notifications.resubscribeMu.Lock()
+	defer sess.notifications.resubscribeMu.Unlock()
 	// Transport is alive here, so quiesce dispatch: samples still arriving for the
 	// handles being deleted are race-window noise, not orphans.
 	oldHandles := sess.takeNotificationHandles(true)
@@ -1450,7 +1458,7 @@ func (sess *Session) reloadSymbolsAndResubscribe() error {
 	if err := sess.LoadSymbols(sess.currentLifecycleCtx()); err != nil {
 		return fmt.Errorf("LoadSymbols: %w", err)
 	}
-	return sess.resubscribeNotifications()
+	return sess.resubscribeNotificationsLocked()
 }
 
 // trackGoroutine registers a background goroutine with the session's WaitGroup and
@@ -1818,7 +1826,10 @@ func (sess *Session) triggerReconnect() {
 	// detecting the same TCP failure) skip the callback to avoid double-firing.
 	firstDetector := sess.tx.disconnected.CompareAndSwap(false, true)
 	if firstDetector {
-		sess.transitionState(SessionStateDisconnected)
+		if from, ok := sess.lifecycle.state.markDropped(); !ok {
+			sess.logger.Warn("FSM invalid transition (ignoring)",
+				"from", from, "to", SessionStateDisconnected)
+		}
 	}
 	// Fire disconnect callback in goroutine (must not block).
 	// Callback must not call Session methods — connection may be closing.
@@ -2295,6 +2306,7 @@ func (sess *Session) reloadSymbols() error {
 		for k, v := range sess.cache.onDemandSymbols {
 			oldSymbols[k] = v
 		}
+		zeroOldSymbolHandles(sess.cache.symbols)
 		sess.cache.symbols = make(map[string]*symbol)
 		sess.bumpEpoch()
 		sess.cache.lock.Unlock()
@@ -2472,6 +2484,7 @@ func (sess *Session) publishWiredClient() *Client {
 		source:         sess.sourceAddr(),
 		requestTimeout: sess.requestTimeout,
 		logger:         sess.logger,
+		repeats:        &sess.repeats,
 		tx:             sess.tx,
 		dropped:        make(chan struct{}),
 		ctx:            clientCtx,
@@ -2792,7 +2805,9 @@ func (sess *Session) resubscribeNotificationsLocked() error {
 		if r.Skipped != nil && r.Handle != 0 {
 			orphanHandles = append(orphanHandles, r.Handle)
 		}
-		if r.Skipped != nil && i < len(validPending) {
+		// A PLC refusal is re-queued too: dropped, it stayed in "want" and no attempt
+		// ever retried it. The attempt cap still ends a permanent refusal.
+		if (r.Skipped != nil || r.Error != ReturnCodeNoErrors) && i < len(validPending) {
 			entry := validPending[i]
 			entry.resubscribeAttempts++
 			if entry.resubscribeAttempts >= resubscribeMaxAttempts {
@@ -3062,6 +3077,13 @@ func (sess *Session) recordRuntimeState(state ADSState) {
 		return
 	}
 	sess.logger.Info("PLC runtime state changed", "from", previous, "to", state)
+	if previous == ADSStateRun || state == ADSStateRun {
+		// A system restart invalidates every handle and TC3 hands the numbers out
+		// again, so an old one can read another variable; re-resolve by name.
+		sess.cache.lock.Lock()
+		zeroOldSymbolHandles(sess.cache.symbols)
+		sess.cache.lock.Unlock()
+	}
 	// No nudge into the heartbeat watcher. One was written and removed: with
 	// deferrals no longer counted as failures the interval never inflates while the
 	// runtime is away, so no test could tell the nudge from its absence.

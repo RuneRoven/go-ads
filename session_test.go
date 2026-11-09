@@ -1264,3 +1264,73 @@ func TestSession_AutoReload_CapExhaustedMarksHandlesStale(t *testing.T) {
 		}
 	}
 }
+
+// Auto-reload must not take or release subscriptions while another resubscribe
+// holds resubscribeMu, or the two re-add the same configs over each other.
+func TestAutoReload_WaitsForAResubscribeInProgress(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	sess, c := newWiredTestSession(t, srv)
+	c.requestTimeout = 200 * time.Millisecond
+	sess.notifications.lock.Lock()
+	sess.notifications.activeNotifications[0x11] = activeNotification{Sym: &symbol{FullName: "a"}}
+	sess.notifications.lock.Unlock()
+
+	sess.notifications.resubscribeMu.Lock() // a heartbeat recovery is running
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = sess.reloadSymbolsAndResubscribe()
+	}()
+	time.Sleep(300 * time.Millisecond)
+	sess.notifications.lock.Lock()
+	active := len(sess.notifications.activeNotifications)
+	sess.notifications.lock.Unlock()
+	sess.notifications.resubscribeMu.Unlock()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("auto-reload did not finish after the resubscribe released the lock")
+	}
+	if active != 1 {
+		t.Errorf("auto-reload took the subscriptions while a resubscribe held the lock: %d active, want 1", active)
+	}
+}
+
+// Every path that replaces the symbol table clears the old records, so code still
+// holding one cannot use its handle or value after the swap (R-CACHE-004).
+func TestCacheSwap_EveryPathClearsOldRecords(t *testing.T) {
+	cases := []struct {
+		name string
+		swap func(*Session) error
+	}{
+		{"LoadSymbolsSlow", func(s *Session) error { return s.LoadSymbolsSlow(context.Background(), SlowDiscoveryConfig{}) }},
+		{"LoadSymbolList", func(s *Session) error { return s.LoadSymbolList(context.Background(), SlowDiscoveryConfig{}) }},
+		{"on-demand reset", func(s *Session) error { return s.reloadSymbols() }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			srv.onRead(GroupSymbolUploadInfo2, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, make([]byte, 24) })
+			srv.onRead(GroupSymbolUpload, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
+			srv.onRead(GroupSymbolDataTypeUpload, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
+			sess, c := newWiredTestSession(t, srv)
+			c.requestTimeout = 200 * time.Millisecond
+			old := &symbol{FullName: "MAIN.a", Handle: 0x1800001, Value: "7", Valid: true}
+			sess.cache.lock.Lock()
+			sess.cache.symbols[symbolKey("MAIN.a")] = old
+			sess.cache.onDemandSymbols["MAIN.a"] = true
+			sess.cache.lock.Unlock()
+
+			_ = tc.swap(sess) // the on-demand lookup may fail here; the swap still happened
+
+			sess.cache.lock.Lock()
+			defer sess.cache.lock.Unlock()
+			if old.Handle != 0 || old.Valid {
+				t.Errorf("old record after %s: handle %#x, valid %v; want 0 and false", tc.name, old.Handle, old.Valid)
+			}
+		})
+	}
+}

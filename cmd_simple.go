@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log/slog"
 )
 
 // Single-symbol ADS commands on *Client: Read, Write, WriteRead,
@@ -42,7 +43,7 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group, offset, l
 	// Try to send the request
 	resp, err := c.sendRequestTo(ctx, target, CommandIDRead, request.Bytes())
 	if err != nil {
-		c.logger.Log(ctx, c.transportFaultLevel(), "send request failed", "error", err)
+		c.logger.Log(ctx, slog.LevelDebug, "send request failed", "error", err)
 		return
 	}
 
@@ -98,7 +99,7 @@ func (c *Client) Write(ctx context.Context, group uint32, offset uint32, data []
 	// Try to send the request
 	resp, err := c.sendRequest(ctx, CommandIDWrite, request.Bytes())
 	if err != nil {
-		c.logger.Log(ctx, c.transportFaultLevel(), "error during send request for write", "error", err)
+		c.logger.Log(ctx, slog.LevelDebug, "error during send request for write", "error", err)
 		return err
 	}
 	respBuffer := bytes.NewBuffer(resp)
@@ -193,7 +194,7 @@ func (c *Client) readStateOn(ctx context.Context, target AMSAddress) (response S
 	// Try to send the request
 	resp, err := c.sendRequestTo(ctx, target, CommandIDReadState, []byte{})
 	if err != nil {
-		c.logger.Log(ctx, c.transportFaultLevel(), "error during read state", "error", err)
+		c.logger.Log(ctx, slog.LevelDebug, "error during read state", "error", err)
 		return
 	}
 	c.logger.Log(context.Background(), LevelTrace, "response from plc for state", "data", resp)

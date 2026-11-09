@@ -24,15 +24,12 @@ func (sess *Session) writeToSymbolRetry(ctx context.Context, symbolName string, 
 		return fmt.Errorf("write to %q: %w", symbolName, err)
 	}
 
-	// Snapshot datatypes and handle under lock, then serialize without holding the lock.
-	// writeToNode reads symbol.Length and symbol.DataType internally — these fields are
-	// set at construction and never mutated, so no lock is needed for them.
+	// Serialize under cache.lock like the parse paths: a child rebuild swaps
+	// symbol.Children, and writeToNode walks it.
 	sess.cache.lock.Lock()
-	datatypes := sess.cache.datatypes
 	handle := symbol.Handle
+	data, err := symbol.writeToNode(value, sess.cache.datatypes)
 	sess.cache.lock.Unlock()
-
-	data, err := symbol.writeToNode(value, datatypes)
 	if err != nil {
 		return fmt.Errorf("write to %q: serialization failed: %w", symbolName, err)
 	}
@@ -365,7 +362,9 @@ func (sess *Session) writeMultipleSymbolsRetry(ctx context.Context, values map[s
 			continue
 		}
 
+		sess.cache.lock.Lock()
 		data, err := symbol.writeToNode(value, datatypes)
+		sess.cache.lock.Unlock()
 		if err != nil {
 			sess.logger.Debug("error serializing symbol for batch write", "error", err, "symbol", name)
 			failed = append(failed, BatchItemError{

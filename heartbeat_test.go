@@ -793,6 +793,10 @@ func TestRuntimeState_RefusesSymbolWorkOutsideRun(t *testing.T) {
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
 		return addNotifResponse{Handle: 0x1234}
 	})
+	var lookups atomic.Int32
+	srv.onWriteRead(GroupSymbolHandleByName, func(_ []byte) []byte {
+		return buildHandlePayload(uint32(0xFD00 + lookups.Add(1)))
+	})
 
 	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
 	c.SetNotificationHandler(sess.handleNotification)
@@ -826,11 +830,14 @@ func TestRuntimeState_RefusesSymbolWorkOutsideRun(t *testing.T) {
 		t.Errorf("LoadSymbols error = %v, want ErrRuntimeNotRunning", lerr)
 	}
 
-	// Back to RUN: work is allowed again without rebuilding anything.
+	// Back to RUN: work is allowed again, on a handle looked up after the restart.
 	sess.recordRuntimeState(ADSStateRun)
 	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.cfg3", 0, 0,
 		TransModeServerOnChange, ch); err != nil {
 		t.Errorf("subscribe still refused after the runtime returned to RUN: %v", err)
+	}
+	if lookups.Load() == 0 {
+		t.Error("subscribed after the restart on the handle cached before it; want a fresh lookup")
 	}
 }
 

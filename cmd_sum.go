@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"math"
 	"slices"
 	"time"
@@ -67,8 +68,11 @@ func executeSumCommand[Req any, Res any](ctx context.Context, c *Client, spec su
 	resp, err := c.WriteRead(ctx, uint32(spec.group), uint32(n), readLen, writeData)
 	if err != nil {
 		if isSumCommandUnsupportedError(err) {
-			spec.stateCASToUnsupported()
-			c.logger.Warn("sum command not supported by PLC, using fallback",
+			level := slog.LevelDebug
+			if spec.stateCASToUnsupported() {
+				level = c.repeats.level(fmt.Sprintf("sumUnsupported:%X", uint32(spec.group)))
+			}
+			c.logger.Log(ctx, level, "sum command not supported by PLC, using fallback",
 				"group", uint32(spec.group),
 				"error", err)
 			return spec.fallback(ctx, requests)
@@ -98,9 +102,9 @@ type SumReadResult struct {
 // SumRead performs a batch read of multiple index group/offset/length combinations
 // in a single ADS round-trip.
 //
-// Tries SumReadEx2 (0xF084; TC3 and TC2 2.11), then SumReadEx (0xF083), then
-// individual reads. Both sum variants share one response format, and the detected
-// level is cached until reconnect. Deliberately not on executeSumCommand: the
+// Tries SumReadEx2 (0xF084; TC3 and TC2 2.11), then SumRead (0xF080), then
+// SumReadEx (0xF083), then individual reads. The detected level is cached until
+// reconnect. Deliberately not on executeSumCommand: the
 // two-command-ID fallback does not fit its single-spec contract.
 func (c *Client) SumRead(ctx context.Context, requests []SumReadRequest) ([]SumReadResult, error) {
 	if len(requests) == 0 {
@@ -153,7 +157,20 @@ func (c *Client) sumReadProbe(ctx context.Context, count uint32, readLen uint32,
 	if !isSumCommandUnsupportedError(err) {
 		return nil, fmt.Errorf("SumRead failed: %w", err)
 	}
-	c.logger.Info("SumReadEx2 not supported, trying SumReadEx", "error", err)
+	c.logger.Info("SumReadEx2 not supported, trying SumRead", "error", err)
+
+	// 0xF080 next: faster on the PLC than 0xF083, and on TwinCAT 2 0xF083 only
+	// echoes the requested lengths, so it reports nothing more.
+	resp, err = c.WriteRead(ctx, uint32(GroupSumupRead), count, sumReadPlainLen(requests), writeData)
+	if err == nil {
+		c.capabilities.SumReadCmdStore(uint32(GroupSumupRead))
+		c.logger.Info("SumRead using SumRead (0xF080)")
+		return c.parseSumReadPlainResponse(resp, requests)
+	}
+	if !isSumCommandUnsupportedError(err) {
+		return nil, fmt.Errorf("SumRead failed: %w", err)
+	}
+	c.logger.Info("SumRead (0xF080) not supported, trying SumReadEx", "error", err)
 
 	// Try SumReadEx (0xF083)
 	resp, err = c.WriteRead(ctx, uint32(GroupSumupReadEx), count, readLen, writeData)
@@ -174,11 +191,46 @@ func (c *Client) sumReadProbe(ctx context.Context, count uint32, readLen uint32,
 
 // sumReadExec performs a sum read with a known-good command.
 func (c *Client) sumReadExec(ctx context.Context, group Group, count uint32, readLen uint32, writeData []byte, requests []SumReadRequest) ([]SumReadResult, error) {
+	if group == GroupSumupRead {
+		readLen = sumReadPlainLen(requests)
+	}
 	resp, err := c.WriteRead(ctx, uint32(group), count, readLen, writeData)
 	if err != nil {
 		return nil, fmt.Errorf("SumRead failed: %w", err)
 	}
+	if group == GroupSumupRead {
+		return c.parseSumReadPlainResponse(resp, requests)
+	}
 	return c.parseSumReadResponse(resp, int(count), requests)
+}
+
+// sumReadPlainLen is the 0xF080 answer size: N codes, then each item's
+// requested bytes. SumRead has already checked it fits a uint32.
+func sumReadPlainLen(requests []SumReadRequest) uint32 {
+	n := uint32(len(requests)) * 4
+	for _, r := range requests {
+		n += r.Length
+	}
+	return n
+}
+
+// parseSumReadPlainResponse parses a 0xF080 answer: [N × error][data]. Every
+// item, failed or not, fills its requested length (measured on TwinCAT 2 and 3),
+// so anything but the exact size cannot be split.
+func (c *Client) parseSumReadPlainResponse(resp []byte, requests []SumReadRequest) ([]SumReadResult, error) {
+	if want := sumReadPlainLen(requests); uint32(len(resp)) != want {
+		return nil, fmt.Errorf("SumRead (0xF080) answer is %d bytes, want %d for %d items", len(resp), want, len(requests))
+	}
+	results := make([]SumReadResult, len(requests))
+	off := uint32(len(requests)) * 4
+	for i, r := range requests {
+		results[i].Error = ReturnCode(binary.LittleEndian.Uint32(resp[i*4:]))
+		if results[i].Error == ReturnCodeNoErrors {
+			results[i].Data = resp[off : off+r.Length]
+		}
+		off += r.Length
+	}
+	return results, nil
 }
 
 // parseSumReadResponse parses the [N × (error, length)][data] response format

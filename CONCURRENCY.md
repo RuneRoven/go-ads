@@ -32,7 +32,7 @@ The following are leaf locks: nothing else is taken while one of them is held.
 
 | Lock | Guards | Rule |
 |---|---|---|
-| `resubscribeMu` | a whole resubscribe sequence (reconnect, dead-subscription recovery, stall recovery) | Taken first, never while holding another session lock. |
+| `resubscribeMu` | a whole resubscribe sequence (reconnect, dead-subscription recovery, stall recovery, heartbeat probe, auto-reload after an online change) | Taken first, never while holding another session lock. Auto-reload holds it across take, release, LoadSymbols and re-add, so a recovery cannot add chunks in between. |
 | `notifications.lock` | `activeNotifications`, `pending`, `configsByKey`, `rates`, `notificationChannel`, `registered` | Every incoming sample needs it to look up its handle, so hold it briefly and never across a network request. |
 | `handleOrder.mu` | one handle's `lastStamp` | Held while a sample is checked, parsed and sent. That send never blocks: `deliverNotification` uses `select` with `default`. |
 | `cache.lock` | `symbols`, `datatypes`, `missingTypes`, symbol fields | Never across a network request. See the datatypes rule below. |

@@ -1105,3 +1105,64 @@ func TestInFlight_StopHaltsNewStarts(t *testing.T) {
 		t.Errorf("%d of %d started calls finished before inFlight returned", n, started)
 	}
 }
+
+// A PLC without 0xF084 (TwinCAT 2) is read with 0xF080, which every PLC
+// answers faster than 0xF083 and which reports no less: on TwinCAT 2, 0xF083
+// echoes the requested lengths. A failed item keeps its slot in the data.
+func TestSumRead_WithoutEx2UsesSumRead(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var ex, plain atomic.Int32
+	srv.onWriteReadCode(GroupSumupReadEx2, func([]byte) (ReturnCode, []byte) {
+		return ReturnCodeDeviceServiceNotSupported, nil
+	})
+	srv.onWriteReadCode(GroupSumupReadEx, func([]byte) (ReturnCode, []byte) {
+		ex.Add(1)
+		return ReturnCodeDeviceServiceNotSupported, nil
+	})
+	srv.onWriteReadCode(GroupSumupRead, func(req []byte) (ReturnCode, []byte) {
+		plain.Add(1)
+		out := binary.LittleEndian.AppendUint32(nil, 0)
+		out = binary.LittleEndian.AppendUint32(out, uint32(ReturnCodeDeviceSymbolVersionInvalid))
+		out = binary.LittleEndian.AppendUint32(out, 0)
+		out = append(out, 0xAA, 0xAA, 0xAA, 0xAA, 0, 0, 0, 0, 0xCC, 0xCC)
+		return ReturnCodeNoErrors, out
+	})
+	c, err := Dial(srv.host, srv.port, AMSAddress{}, AMSAddress{}, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer c.Close()
+	reqs := []SumReadRequest{{Length: 4}, {Length: 4}, {Length: 2}}
+
+	for call := 1; call <= 2; call++ {
+		res, err := c.SumRead(context.Background(), reqs)
+		if err != nil {
+			t.Fatalf("call %d: SumRead: %v", call, err)
+		}
+		if res[0].Error != 0 || !bytes.Equal(res[0].Data, []byte{0xAA, 0xAA, 0xAA, 0xAA}) {
+			t.Errorf("call %d item 0 = %+v", call, res[0])
+		}
+		if res[1].Error != ReturnCodeDeviceSymbolVersionInvalid {
+			t.Errorf("call %d item 1 error %v, want 0x711", call, res[1].Error)
+		}
+		if res[2].Error != 0 || !bytes.Equal(res[2].Data, []byte{0xCC, 0xCC}) {
+			t.Errorf("call %d item 2 = %+v, want CC CC after the failed item's slot", call, res[2])
+		}
+	}
+	if ex.Load() != 0 || plain.Load() != 2 {
+		t.Errorf("0xF083 tried %d times, 0xF080 %d times; want 0 and 2", ex.Load(), plain.Load())
+	}
+	if got := c.capabilities.SumReadCmdLoad(); got != uint32(GroupSumupRead) {
+		t.Errorf("cached command 0x%X, want 0xF080", got)
+	}
+}
+
+// A 0xF080 answer of the wrong size cannot be split; every item fails.
+func TestParseSumReadPlainResponse_WrongSize(t *testing.T) {
+	c := &Client{logger: slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))}
+	reqs := []SumReadRequest{{Length: 4}, {Length: 4}}
+	if _, err := c.parseSumReadPlainResponse(make([]byte, 2*4+7), reqs); err == nil {
+		t.Error("short answer accepted")
+	}
+}

@@ -149,12 +149,11 @@ func (c *Client) getHandleChunk(ctx context.Context, names []string) ([]handleRe
 	return handleResults(items), nil
 }
 
-// sumReadWriteRefused stops batching for the connection unless the refusal is
-// transient: small devices answer every oversized request with 0x705.
+// sumReadWriteRefused stops batching for the connection only when the device
+// says it has no such command; any other code refused this request alone.
 func (c *Client) sumReadWriteRefused(err error, fallback string) {
-	var rc ReturnCode
-	if errors.As(err, &rc) && isTransientDeviceCode(rc) {
-		c.logger.Debug("PLC refused SumReadWrite for now, "+fallback, "error", err)
+	if !isSumCommandUnsupportedError(err) {
+		c.logger.Debug("PLC refused SumReadWrite for this request, "+fallback, "error", err)
 		return
 	}
 	if c.capabilities.SumReadWriteStateCAS(0, 2) {
