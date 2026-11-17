@@ -28,6 +28,19 @@ func craftSumReadResponse(errs []ReturnCode, dataLengths []uint32, data []byte) 
 	return buf
 }
 
+// craftSumReadAnswer is craftSumReadResponse for the request actually sent:
+// items past those the test describes (the library adds its own, such as the
+// symbol version) answer with no error and zeros, as a PLC would.
+func craftSumReadAnswer(req []byte, errs []ReturnCode, dataLengths []uint32, data []byte) []byte {
+	for i := len(errs); i < len(req)/12; i++ {
+		l := binary.LittleEndian.Uint32(req[i*12+8:])
+		errs = append(errs, ReturnCodeNoErrors)
+		dataLengths = append(dataLengths, l)
+		data = append(data, make([]byte, l)...)
+	}
+	return craftSumReadResponse(errs, dataLengths, data)
+}
+
 // F-09: a malicious / buggy PLC sending lengths[i] = 0xFFFFFFFE must not cause
 // a negative int cast (32-bit Go) or huge make() allocation.
 // On 64-bit Go this is defense-in-depth; on 32-bit it is a real bug.
@@ -316,8 +329,8 @@ func TestSession_ReadMultipleSymbols_StaleDetection(t *testing.T) {
 
 	// SumReadEx2 (0xF084) handler: respond with one stale code + one OK.
 	// Response shape: [N × (error(4), length(4))][data].
-	srv.onWriteRead(GroupSumupReadEx2, func(_ []byte) []byte {
-		resp := craftSumReadResponse(
+	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
+		resp := craftSumReadAnswer(req,
 			[]ReturnCode{ReturnCodeDeviceSymbolVersionInvalid, ReturnCodeNoErrors},
 			[]uint32{0, 1},
 			[]byte{0x00},
@@ -369,8 +382,8 @@ func TestSession_ReadMultipleSymbols_FiresCallbackOncePerBatch(t *testing.T) {
 	seedSymbol(sess, "MAIN.c", 0x2003)
 
 	// Three stale codes — implementation must break after first.
-	srv.onWriteRead(GroupSumupReadEx2, func(_ []byte) []byte {
-		return craftSumReadResponse(
+	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
+		return craftSumReadAnswer(req,
 			[]ReturnCode{
 				ReturnCodeDeviceSymbolVersionInvalid,
 				ReturnCodeDeviceSymbolVersionInvalid,
@@ -690,8 +703,8 @@ func TestReadMultipleSymbols_AllItemsFailedIsNotSuccess(t *testing.T) {
 	seedSymbol(sess, "MAIN.b", 0x4002)
 	seedSymbol(sess, "MAIN.c", 0x4003)
 
-	srv.onWriteRead(GroupSumupReadEx2, func(_ []byte) []byte {
-		return craftSumReadResponse(
+	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
+		return craftSumReadAnswer(req,
 			[]ReturnCode{
 				ReturnCodeDeviceSymbolNoFound,
 				ReturnCodeDeviceSymbolNoFound,
@@ -740,8 +753,8 @@ func TestReadMultipleSymbols_OneAbsentSymbolKeepsTheRest(t *testing.T) {
 	seedSymbol(sess, "MAIN.absent", 0x4102)
 	seedSymbol(sess, "MAIN.c", 0x4103)
 
-	srv.onWriteRead(GroupSumupReadEx2, func(_ []byte) []byte {
-		return craftSumReadResponse(
+	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
+		return craftSumReadAnswer(req,
 			[]ReturnCode{ReturnCodeNoErrors, ReturnCodeDeviceSymbolNoFound, ReturnCodeNoErrors},
 			[]uint32{1, 0, 1},
 			[]byte{0x01, 0x00},
@@ -784,8 +797,8 @@ func TestReadMultipleSymbols_UnresolvedSymbolIsReported(t *testing.T) {
 	// MAIN.typo is not seeded, and the server answers no handle lookup, so
 	// getSymbol fails for it before any request is built.
 
-	srv.onWriteRead(GroupSumupReadEx2, func(_ []byte) []byte {
-		return craftSumReadResponse([]ReturnCode{ReturnCodeNoErrors}, []uint32{1}, []byte{0x01})
+	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
+		return craftSumReadAnswer(req, []ReturnCode{ReturnCodeNoErrors}, []uint32{1}, []byte{0x01})
 	})
 
 	values, err := sess.ReadMultipleSymbols(context.Background(), []string{"MAIN.a", "MAIN.typo"})
@@ -834,12 +847,12 @@ func TestReadMultipleSymbols_VanishedAndUnparsableAreReported(t *testing.T) {
 	// loop takes cache.lock, so it can stage exactly the two races: drop one
 	// entry from the cache, and widen another's Length past the payload the PLC
 	// is about to return.
-	srv.onWriteRead(GroupSumupReadEx2, func(_ []byte) []byte {
+	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
 		sess.cache.lock.Lock()
 		delete(sess.cache.symbols, symbolKey("MAIN.gone"))
 		sess.cache.symbols[symbolKey("MAIN.widened")].Length = 8
 		sess.cache.lock.Unlock()
-		return craftSumReadResponse(
+		return craftSumReadAnswer(req,
 			[]ReturnCode{ReturnCodeNoErrors, ReturnCodeNoErrors, ReturnCodeNoErrors},
 			[]uint32{1, 1, 1},
 			[]byte{0x01, 0x01, 0x01},
@@ -1004,8 +1017,8 @@ func TestBatchSymbols_FullSuccessIsNotAnError(t *testing.T) {
 	seedSymbol(sess, "MAIN.a", 0x4701)
 	seedSymbol(sess, "MAIN.b", 0x4702)
 
-	srv.onWriteRead(GroupSumupReadEx2, func(_ []byte) []byte {
-		return craftSumReadResponse(
+	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
+		return craftSumReadAnswer(req,
 			[]ReturnCode{ReturnCodeNoErrors, ReturnCodeNoErrors},
 			[]uint32{1, 1},
 			[]byte{0x01, 0x00},
@@ -1164,5 +1177,36 @@ func TestParseSumReadPlainResponse_WrongSize(t *testing.T) {
 	reqs := []SumReadRequest{{Length: 4}, {Length: 4}}
 	if _, err := c.parseSumReadPlainResponse(make([]byte, 2*4+7), reqs); err == nil {
 		t.Error("short answer accepted")
+	}
+}
+
+// 0xF080 is tried first: every lab PLC answers it, and faster than the Ex
+// variants (550 values on a CX8190: 6.4 ms against 10.1 ms for 0xF084).
+func TestSumRead_PrefersSumRead(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var ex2, plain atomic.Int32
+	srv.onWriteReadCode(GroupSumupReadEx2, func([]byte) (ReturnCode, []byte) {
+		ex2.Add(1)
+		return ReturnCodeNoErrors, nil
+	})
+	srv.onWriteReadCode(GroupSumupRead, func([]byte) (ReturnCode, []byte) {
+		plain.Add(1)
+		return ReturnCodeNoErrors, append(binary.LittleEndian.AppendUint32(nil, 0), 0xAA, 0xBB)
+	})
+	c, err := Dial(srv.host, srv.port, AMSAddress{}, AMSAddress{}, 2*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer c.Close()
+
+	for call := 1; call <= 2; call++ {
+		res, err := c.SumRead(context.Background(), []SumReadRequest{{Length: 2}})
+		if err != nil || !bytes.Equal(res[0].Data, []byte{0xAA, 0xBB}) {
+			t.Fatalf("call %d: %+v, %v", call, res, err)
+		}
+	}
+	if ex2.Load() != 0 || plain.Load() != 2 {
+		t.Errorf("0xF084 tried %d times, 0xF080 %d; want 0 and 2", ex2.Load(), plain.Load())
 	}
 }

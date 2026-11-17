@@ -2,6 +2,8 @@
 
 A pure Go library for communicating with Beckhoff TwinCAT PLCs using the ADS (Automation Device Specification) protocol.
 
+> **v2.4 behaviour change**: writing a struct or array with `WriteToSymbol` / `WriteMultipleSymbols` now fails when the value leaves a member out or names a key the type does not have. Before, the missing members were written as zero and unknown keys were ignored. Online changes now hold reads and writes for about a second while the symbols in use are checked; see [Online changes](#online-changes).
+>
 > **v2.2 breaking change**: every RPC method takes a `context.Context` as the first argument. `NewSession` accepts a typed `AMSEndpoint` plus options instead of 7 positional arguments. `Connect` takes `ctx` instead of a local-mode bool (use `WithLocalMode()`). `Symbol` is unexported (use `SymbolView`). `Update.Stale` is now `*StaleInfo`. See [CHANGELOG.md](CHANGELOG.md) for the full migration sketch.
 >
 > **v2.1 breaking change**: the previous `Connection` type has been renamed to `Session`, and the raw RPC surface has been split off into a separate `Client` type.
@@ -22,6 +24,11 @@ A pure Go library for communicating with Beckhoff TwinCAT PLCs using the ADS (Au
 - Stale handle detection across reconnects (epoch counter)
 - Disconnect/reconnect event callbacks
 - Symbol version change detection and refresh
+- Online changes detected through the PLC's online-change counter (TwinCAT 3, and TwinCAT 2 with TcSystem.lib); only the symbols that changed are re-subscribed
+- Whole structs and arrays decode without `LoadSymbols`: datatypes are fetched on demand
+- Symbol lookups and handles in batches (SumReadWrite): 1200 unknown names resolve in 0.4 to 1.6 s instead of 6 to 25 s
+- Subscribing stops before the PLC's AMS router runs out of memory
+- Optional monitor that warns when the PLC's CPU or tasks are overloaded (`WithTaskMonitor`)
 
 ## Install
 
@@ -330,7 +337,7 @@ sess, _ := ads.NewSession(ctx, ads.AMSEndpoint{IP: ip, Port: 48898, AMS: target}
 | `WithSymbolVersionStrategy(s)` | `SymbolVersionAutoReload` | Online-change handling strategy (`AutoReload` / `Close` / `Ignore`) |
 | `WithMaxSymbolVersionReloadAttempts(n)` | `3` | Cap reload attempts within the sliding window (AutoReload only) |
 | `WithSymbolVersionReloadWindow(d)` | `60s` | Sliding window length for the reload-attempt cap |
-| `WithOnSymbolVersionChanged(fn)` | None | Callback fired once per online-change detection (`reason` is one of the `Reason*` constants). Also fires with `ReasonHeartbeatSilent` under `WithHeartbeatRecovery(HeartbeatRecoveryObserve)` |
+| `WithOnSymbolVersionChanged(fn)` | None | Callback fired once per stale-cache detection (`reason` is one of the `Reason*` constants), once per online change the PLC reports (`ReasonOnlineChange`), and with `ReasonHeartbeatSilent` under `WithHeartbeatRecovery(HeartbeatRecoveryObserve)` |
 | `WithLocalAMS(addr)` | NetID auto-derived; Port random in 32768-49151 | Override source AMSAddress in outgoing ADS headers. The AMS port is a logical identifier inside the header, NOT the TCP source port (kernel-assigned) and NOT the TCP destination port (always 48898). Each Session randomizes by default so distinct Session instances present distinct AMS source identities to the PLC |
 | `WithLocalBindIP(ip)` | Unset — OS picks via routing table | Pin the outbound TCP source IP. Used for multi-Session deployments on hosts with IP aliases. Invalid IP → Warn + nil (OS routing). See §Limitations for the multi-Session constraint |
 | `WithSkipRouteRegistration()` | Off | Explicit opt-out from probe+AddRoute. Required when routes are managed externally (TC3 UI pre-registered, AmsRouterDaemon front-end). Equivalent to omitting `WithRoute` but explicit |
@@ -344,6 +351,7 @@ sess, _ := ads.NewSession(ctx, ads.AMSEndpoint{IP: ip, Port: 48898, AMS: target}
 | `WithoutRuntimeStateWatch()` | Watch on | Turn the state poll off. The gates on symbol and subscription calls then fall back to permitting, so a PLC in CONFIG fails the older, more obscure way |
 | `WithAmsPeerListen(port)` | Off (fallback binds 48898 on demand) | Listen on `port` for a connection the PLC opens to US. Needed for devices that treat their route to this host as a peer route and answer only on their own connection |
 | `WithoutAmsPeerFallback()` | Fallback on | Never bind the AMS port. Use on hosts where a local TwinCAT router owns 48898 |
+| `WithTaskMonitor(d)` | Off | Every `d` (at least 10 s), read the PLC's real-time CPU load and task counters and log a Warn when the CPU reaches 90 % of its limit, a task overran its cycle, or a task used more than 80 % of its cycle. Needs the heartbeat |
 
 ### Combining options
 
@@ -394,6 +402,30 @@ not executing.
 The gate only ever fires on a positive reading. A device that does not serve the
 system service port behaves exactly as before, and the poll gives up after five
 consecutive failures.
+
+## Online changes
+
+An online change keeps the connection up and, measured on TwinCAT 2 and 3, never moves the symbol version. A variable can change type or move in memory; its handle follows it, but a value decoded with the old type is wrong without any error. For example, a DINT that became an INT still answers with four bytes, two of them left over.
+
+The session watches the PLC's online-change counter from the moment it connects, also when it only polls:
+
+| PLC | Counter |
+|---|---|
+| TwinCAT 3 | `TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt` |
+| TwinCAT 2 | `.SYSTEMINFO.ONLINECHANGECOUNT`, present when the project uses TcSystem.lib |
+
+When the counter moves:
+
+1. `WithOnSymbolVersionChanged` fires with `ReasonOnlineChange`.
+2. Until the check below is done, every notification sample carries `Update.Stale` with `ReasonOnlineChange`, and `ReadFromSymbol`, `ReadMultipleSymbols`, `WriteToSymbol` and `WriteMultipleSymbols` wait.
+3. The symbols in use (subscribed, or read before) are compared with what the PLC has now: type, size, address and the type definitions. Only the ones that differ are dropped from the cache and re-subscribed; the others keep running.
+4. The check runs a second time one second later, because TwinCAT 2 moves the counter before it rewrites its symbol table.
+
+The wait lasts about one second on each online change. Every `ReadMultipleSymbols` also carries the counter and the symbol version as two extra items, so a poll never returns values read before an online change was noticed, nor, under the default `SymbolVersionAutoReload`, before a full download was. On the lab PLCs this costs under half a millisecond per poll.
+
+A symbol version change (a full download, and on TwinCAT 2 a runtime restart) runs the same comparison under the default `SymbolVersionAutoReload`. Every symbol handle is dropped at once and taken again on next use. Only subscriptions whose symbol changed are re-subscribed; the others keep delivering. A session that resolves symbols on demand uploads no symbol table for this. If the PLC is not in RUN, the check waits for RUN. A check the PLC does not answer is tried again after 1, 2 and 4 seconds. After that, all symbols are reloaded the way the session first loaded them, and everything is re-subscribed.
+
+A PLC without either counter (TwinCAT 2 without TcSystem.lib) gets one Warn per session, and the symbols in use are checked every minute instead. Between two checks, a type change can deliver wrong values. Load such changes with a full download, or add TcSystem.lib to the project.
 
 ## Diagnosing a dropped connection
 
@@ -511,10 +543,11 @@ The library actively prevents PLC notification-handle accumulation
    Session no longer tracks (typically leaked by a prior process
    crash), the library asynchronously issues a best-effort Delete RPC
    for that handle. Throttled, sem-bounded, race-aware.
-2. **Auto-reload pre-delete.** On `SymbolVersionAutoReload`, the
-   library snapshots all current handles, wipes them locally, deletes
-   them PLC-side, then reloads and re-subscribes. Prevents handle
-   retention across online-change boundaries.
+2. **Auto-reload pre-delete.** On `SymbolVersionAutoReload`, a changed
+   symbol's subscription is deleted PLC-side before it is re-subscribed.
+   When the check falls back to a full reload, every current handle is
+   deleted first. Prevents handle retention across online-change
+   boundaries.
 3. **Reconnect pre-delete.** On TCP reconnect, the library snapshots
    pre-reconnect handles, deletes them on the new transport, then
    re-subscribes with fresh handles. `0x715 DeviceClientUnknown` (PLC
@@ -553,7 +586,26 @@ Workarounds for multi-process / multi-Session-same-PLC:
 | 1024 server-side notification registrations, system-wide | [AdsTransMode](https://infosys.beckhoff.com/content/1033/tcadsnetref/7313078411.html) |
 | At most 500 sub-commands per sum command; the PLC works through a whole sum request before starting its next cycle | [ADS system services](https://infosys.beckhoff.com/content/1033/tc3_grundlagen/117463563.html), [ISumCommand](https://infosys.beckhoff.com/content/1033/tc3_adsnetref/7313686667.html) |
 
-The library enforces none of these. It subscribes large batches in chunks of up to 100, which keeps each sum request well under 500 and short for the PLC cycle; reads and writes go out as requested, so a `ReadMultipleSymbols` with more than 500 names is one sum request above Beckhoff's limit. The notification heartbeat takes one registration of its own. Past the registration limit a PLC may answer `0x716 NoMoreHandles`, but a TwinCAT 2 runtime has also been seen to stop with a page fault instead.
+The library enforces none of these counts; it does guard the router's memory, see [Router memory](#router-memory). It subscribes large batches in chunks of up to 100, which keeps each sum request well under 500 and short for the PLC cycle; reads and writes go out as requested, so a `ReadMultipleSymbols` with more than 500 names is one sum request above Beckhoff's limit. The notification heartbeat takes one registration of its own. Past the registration limit a PLC may answer `0x716 NoMoreHandles`, but a TwinCAT 2 runtime has also been seen to stop with a page fault instead.
+
+#### Router memory
+
+Every notification takes memory in the PLC's AMS router, and a full router gives no error first: on TwinCAT 2 with a 2 MB router, around 1,700 on-change notifications stopped the whole runtime, and only a power cycle brought it back.
+
+Before each subscribe chunk the session reads the router's free memory and estimates what the chunk takes. It sends only what leaves a reserve free, a tenth of the router but at least 128 KB. The rest comes back per item with `ErrRouterMemoryLow` in `Skipped`, and an Error says why. Below a quarter free it logs a Warn.
+
+The estimate per notification is the most the four lab PLCs used:
+
+| | Cyclic | On-change |
+|---|---|---|
+| TwinCAT 2 | 220 bytes + 2 × size | 1,200 bytes + 2 × size |
+| TwinCAT 3 | 200 bytes + 2 × size | 240 bytes + 2 × size |
+
+Large symbols took up to twice their size: an 18 KB array cost 37 KB on-change. On TwinCAT 3 a MaxDelay longer than the CycleTime holds samples in the router. The estimate adds 2 × samples × (8 + size), but at most three times the size or 8 KB, whichever is larger. With a 10 ms cycle and a 1 s MaxDelay, a 40-byte struct took 7.9 KB. TwinCAT 2 showed no such increase. [Beckhoff's sizing rule](https://infosys.beckhoff.com/content/1033/tcadscommon/12439668747.html) counts every buffered sample and rounds up to 1 KB per notification. The lab PLCs held far fewer samples for large symbols, so the estimate follows the measurements.
+
+Measured on the same TwinCAT 2 PLC: the guard stopped at 1,571 on-change notifications with 224 KB free, and the PLC kept running.
+
+Other clients on the PLC, an HMI for example, use the same router. A router that cannot be read does not block subscribing.
 
 #### Which task delivers
 
@@ -567,6 +619,8 @@ ServerCycle2 and ServerOnChange2 are checked in the task that owns the variable 
 #### PLC capacity
 
 The PLC pays per notification more than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550 separate struct notifications carrying the same 22 KB did not. Subscribe to a struct or array rather than to each of its members.
+
+There is a limit on the other side too. One of the TwinCAT 2 CX controllers could not send one 18 KB array every 100 ms next to 550 counter subscriptions: within 10 s it dropped every subscription of the connection, each time it was re-subscribed. The same 550 counters with 200 separate struct elements ran clean at 7,500 samples per second. On a small TwinCAT 2 controller, subscribe to large arrays in slices, or give them a longer cycle time.
 
 Measured in the lab, ServerCycle on counters, runs of 2 to 3 minutes:
 
@@ -587,7 +641,7 @@ Measured on four PLCs (TwinCAT 2.10, TwinCAT 2.11, CX8190 and CX7000 with TwinCA
 
 | Symbols | Read | Result |
 |---|---|---|
-| 550 and 751 (with structs) | `ReadMultipleSymbols` in a loop | Clean on all four, apart from one 2.5 s gap on the CX7000. One read of 550 took 11 to 17 ms, 29 ms on the CX7000. 1000 symbols every 100 ms ran 3.5 hours clean on all four. |
+| 550 and 751 (with structs) | `ReadMultipleSymbols` in a loop | Clean on all four, apart from one 2.5 s gap on the CX7000. One read of 550 took 4 to 8 ms, 16 ms on the CX7000 (cable). 1000 symbols every 100 ms ran 3.5 hours clean on all four. |
 | 550 | ServerCycle, 100 ms | Clean on three. TwinCAT 2.10 stopped sending everything a few times per hour; the heartbeat noticed after 10 s and the re-subscribe brought it back. At 1 s it did not stop. |
 | 751 (with structs) | ServerCycle, 100 ms | Clean on three; the CX7000 is past its capacity. |
 | 751 (with structs) | ServerOnChange, 100 ms | TwinCAT 2.10, 2.11 and the CX7000 reached a state where they accepted every subscription and sent nothing. Neither waiting nor re-subscribing ended it. |
@@ -607,24 +661,30 @@ For many symbols:
 | Runtime restart or CONFIG toggle (all notifications stop, nothing else changes) | heartbeat silence | re-subscribe everything from the stored configs |
 | A cyclic subscription (ServerCycle, ServerCycle2) stops while the heartbeat continues | its silence for more than ten cycles and the recovery window | re-subscribe only that subscription |
 | Connection drop or network outage | transport error or heartbeat silence | reconnect, then re-subscribe |
-| A re-subscribe is refused, or the PLC loses the subscriptions again soon after | recovery counts as successful only after two healthy windows | the silence is then checked with the heartbeat alone, one Add per check; everything is re-subscribed once beats flow again. Re-subscribes that hold only briefly back off from 10 s, doubling to 5 min; after three in a row, one Error says the PLC cannot carry the load |
+| A re-subscribe is refused, or the PLC loses the subscriptions again soon after | recovery counts as successful only after two healthy windows | the silence is then checked with the heartbeat alone, one Add per check; everything is re-subscribed once beats flow again. Re-subscribes that hold only briefly back off from 10 s, doubling to 30 s, or to 5 min on a PLC without sum commands (TwinCAT 2.10), where each attempt is one request per subscription; after three in a row, one Error says the PLC cannot carry the load |
 | An on-change subscription (ServerOnChange, ServerOnChange2) stops while the heartbeat continues | **not detected**: its silence can be legitimate | none |
 
 The per-subscription checks and the warnings below run on the heartbeat watcher; a session started with `WithoutNotificationHeartbeat()` has none of them.
 
 #### Warnings
 
-Each is logged once per connection.
+Each is logged once per connection, unless the table says once per session.
 
 | Message | Meaning | What to do |
 |---|---|---|
 | `notifications cannot arrive faster than the PLC's first task` | the CycleTime is shorter than the first task's cycle | make the fast task the first task, or accept the slower rate |
 | `ServerCycle samples faster than the task that writes the variable` | most samples repeat the previous value, with fresh timestamps | use ServerOnChange, a CycleTime of at least the writing task's cycle, or ServerCycle2 |
+| `subscriptions with maxDelay 0 on a PLC whose first task runs faster than 1 ms may stop` (TwinCAT 3) | in tests the PLC deleted such subscriptions itself after about a second | set a maxDelay of 10 ms or more |
 | `in-context notifications ignore the CycleTime` | ServerCycle2/ServerOnChange2 deliver at the owning task's cycle | use ServerCycle/ServerOnChange for a slower rate |
 | `notifications arrive far slower than their cycle; the PLC is not keeping up` | cyclic subscriptions delivered more than three times slower than expected over 30 s | fewer subscriptions, longer cycle times, structs instead of members |
 | `the PLC's AMS router mailbox is full` | the PLC refused a request because its router queue is full | reduce the notification load; a small PLC may need a runtime restart |
 | `cyclic subscriptions stopped delivering while the heartbeat continues` | the PLC dropped single cyclic subscriptions; they are re-subscribed | same as for slow delivery |
 | `the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load` (Error) | three recoveries in a row lost the subscriptions again; retries back off up to 5 minutes | fewer notifications, structs instead of members, a longer CycleTime, or polling |
+| `the PLC router will have less than a quarter of its memory free after this subscribe` (once per session) | the router is filling up | fewer notifications, structs instead of members, or polling |
+| `not subscribing all of these: the PLC router would be left with less than its reserve` (Error, every time) | some subscriptions were not sent; they carry `ErrRouterMemoryLow` | as above; on TwinCAT 2 do not raise the load further |
+| `this PLC has no online-change counter` (once per session) | online changes that change a type are only found by the check every minute | add TcSystem.lib to the TwinCAT 2 project, or load changes with a full download |
+| `symbols changed on the PLC without an online-change signal` | the check every minute found changed symbols and re-subscribed them; values before may have been wrong | as above |
+| `InContext mode not available for some symbols` (once per session, with the count) | ServerCycle2/ServerOnChange2 asked for symbols without a task context; they use the standard mode | use ServerCycle/ServerOnChange for those symbols |
 
 ## Process image I/O (experimental)
 

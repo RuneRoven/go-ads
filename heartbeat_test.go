@@ -392,6 +392,10 @@ func TestHeartbeat_ReEstablishedAfterReconnect(t *testing.T) {
 	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{9}
 	})
+	// A reconnect drops cached handles, so the symbol is looked up again.
+	srv.onWriteRead(GroupSymbolHandleByName, func(_ []byte) []byte {
+		return buildHandlePayload(0xF300)
+	})
 
 	sess := newDialableTestSession(t, srv.host, srv.port, 5)
 	// Long enough that the watchdog never fires during the test: this is about the
@@ -1399,8 +1403,16 @@ func TestHeartbeatAllowedTicks(t *testing.T) {
 		base                int
 		consecutiveFailures int
 		cycle               time.Duration
+		ceiling             time.Duration // 0: maxHeartbeatRecoveryBackoff
 		want                int
 	}{{
+		name:                "with sum commands the window stops at 30 seconds",
+		base:                5,
+		consecutiveFailures: maxFailureBackoffShift,
+		cycle:               2 * time.Second,
+		ceiling:             sumRecoveryBackoff,
+		want:                15,
+	}, {
 		name:                "no failures leaves the base window untouched",
 		base:                5,
 		consecutiveFailures: 0,
@@ -1476,7 +1488,11 @@ func TestHeartbeatAllowedTicks(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := heartbeatAllowedTicks(tt.base, tt.consecutiveFailures, tt.cycle)
+			ceiling := tt.ceiling
+			if ceiling == 0 {
+				ceiling = maxHeartbeatRecoveryBackoff
+			}
+			got := heartbeatAllowedTicks(tt.base, tt.consecutiveFailures, tt.cycle, ceiling)
 			if got != tt.want {
 				t.Errorf("heartbeatAllowedTicks(base=%d, failures=%d, cycle=%v) = %d, want %d",
 					tt.base, tt.consecutiveFailures, tt.cycle, got, tt.want)
@@ -1489,10 +1505,10 @@ func TestHeartbeatAllowedTicks(t *testing.T) {
 			}
 			// And it may never exceed the wall-clock budget by more than the one tick
 			// the base floor is allowed to cost.
-			if wall := time.Duration(got) * tt.cycle; tt.cycle > 0 && wall > maxHeartbeatRecoveryBackoff &&
+			if wall := time.Duration(got) * tt.cycle; tt.cycle > 0 && wall > ceiling &&
 				got > tt.base {
 				t.Errorf("heartbeatAllowedTicks(base=%d, failures=%d, cycle=%v) = %d ticks = %v, want <= %v",
-					tt.base, tt.consecutiveFailures, tt.cycle, got, wall, maxHeartbeatRecoveryBackoff)
+					tt.base, tt.consecutiveFailures, tt.cycle, got, wall, ceiling)
 			}
 		})
 	}
@@ -1977,7 +1993,7 @@ func TestRecoveryStreak_FlappingKeepsBackingOff(t *testing.T) {
 	if r.failures != 0 {
 		t.Errorf("failures=%d after a stable stretch, want 0", r.failures)
 	}
-	if got := heartbeatAllowedTicks(5, 3, 2*time.Second); got != 40 {
+	if got := heartbeatAllowedTicks(5, 3, 2*time.Second, maxHeartbeatRecoveryBackoff); got != 40 {
 		t.Errorf("allowed ticks after 3 flaps = %d, want 40 (80s, still doubling)", got)
 	}
 }
@@ -2116,5 +2132,21 @@ func TestHeartbeat_ProbesWithTheBeatAfterAFailedRecovery(t *testing.T) {
 	}
 	if got := dataAdds.Load(); got != 3*tags {
 		t.Errorf("data Adds = %d once beats flowed again, want %d: everything re-subscribed once", got, 3*tags)
+	}
+}
+
+// Re-subscribing everything is cheap with sum commands, so recovery retries
+// within 30 seconds there; a PLC without them, one request per subscription,
+// keeps the 5-minute ceiling.
+func TestRecoveryBackoffCeiling(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	if got := sess.recoveryBackoffCeiling(); got != sumRecoveryBackoff {
+		t.Errorf("ceiling before any subscribe = %v, want %v", got, sumRecoveryBackoff)
+	}
+	c.capabilities.sumAddNotifState.Store(2)
+	if got := sess.recoveryBackoffCeiling(); got != maxHeartbeatRecoveryBackoff {
+		t.Errorf("ceiling without sum commands = %v, want %v", got, maxHeartbeatRecoveryBackoff)
 	}
 }

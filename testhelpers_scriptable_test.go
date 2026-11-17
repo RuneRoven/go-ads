@@ -627,7 +627,9 @@ func (s *scriptableServer) dispatch(cmd CommandID, group uint32, payload []byte)
 			data := fn(req)
 			return buildReadResponse(ReturnCodeNoErrors, data)
 		}
-		return respondErrorBytes(ReturnCodeDeviceServiceNotSupported)
+		// A PLC answers a group it does not serve with a full reply carrying
+		// 0x701, which is what makes a client move on to its next sum command.
+		return buildReadResponse(ReturnCodeDeviceServiceNotSupported, nil)
 
 	case CommandIDRead:
 		// payload: Group(4) Offset(4) Length(4)

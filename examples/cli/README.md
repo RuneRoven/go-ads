@@ -77,7 +77,6 @@ Demonstrates the `ads.Client` escape hatch — no cache, no reconnect:
 | `ADS_ROUTE_NAME` | `go-ads-example` | Route display name on PLC |
 | `ADS_DEMO` | _(unset)_ | `session` or `client` — skip the interactive prompt |
 | `ADS_LOAD_SYMBOLS` | _(unset)_ | `on` loads the whole symbol table at start; otherwise symbols resolve on demand |
-| `ADS_BATCH_HANDLES` | _(unset)_ | `off` resolves names one request at a time (`WithoutBatchHandleAcquisition`); otherwise batched |
 | `ADS_SILENCE_TIMEOUT` | _(unset)_ | How long subscriptions may be silent before the session treats them as dead, e.g. `30s`. The duration form of `WithNotificationHeartbeat`'s `missed` count |
 | `ADS_HEARTBEAT_RECOVERY` | `immediate` | What happens when that silence runs out: `immediate` re-subscribes at once, `confirm` waits for a second silent window first, `observe` reports and leaves the rebuild to the consumer |
 | `ADS_STATE_WATCH` | `5s` | Runtime state (RUN/CONFIG) poll interval, e.g. `500ms`, or `off` to disable. Independent of the heartbeat |

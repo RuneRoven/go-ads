@@ -394,3 +394,42 @@ func (sess *Session) releaseBatchOrphans(ctx context.Context, c *Client, orphans
 		}
 	}
 }
+
+// infoByName reads each name's symbol entry (0xF009) in bounded SumReadWrite
+// batches, one name at a time where the PLC refuses those.
+func (c *Client) infoByName(ctx context.Context, names []string) ([]resolveResult, error) {
+	results := make([]resolveResult, 0, len(names))
+	for start := 0; start < len(names); {
+		end := nextNameChunk(names, start, maxResolveBatch, 1)
+		chunk := names[start:end]
+		reqs := make([]sumRWRequest, len(chunk))
+		for i, n := range chunk {
+			reqs[i] = sumRWRequest{group: uint32(GroupSymbolInfoByNameEx), readLen: resolveInfoReserve, name: n}
+		}
+		items, err := c.sumReadWrite(ctx, reqs, "batch symbol info", "reading symbol entries one at a time")
+		switch {
+		case errors.Is(err, errSumReadWriteUnsupported):
+			for _, n := range chunk {
+				sym, err := c.GetSymbolInfoByName(ctx, n)
+				results = append(results, resolveResult{sym: sym, err: err})
+			}
+		case err != nil:
+			return results, err
+		default:
+			for i, it := range items {
+				var r resolveResult
+				switch it.code {
+				case ReturnCodeNoErrors:
+					r.sym, r.err = parseSymbolInfo(it.data, chunk[i])
+				case ReturnCodeDeviceInvalidSize: // entry larger than the reserve
+					r.sym, r.err = c.GetSymbolInfoByName(ctx, chunk[i])
+				default:
+					r.err = it.code
+				}
+				results = append(results, r)
+			}
+		}
+		start = end
+	}
+	return results, nil
+}

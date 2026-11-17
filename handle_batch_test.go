@@ -82,6 +82,7 @@ type fakeHandlePLC struct {
 	tooBig      map[string]bool               // lower-cased names whose batched info answers 0x705
 	garbageTerm bool                          // TC2 2.11: garbage instead of NUL after the name
 	onBatch     func(items []handleBatchItem) // test hook, runs under f.mu
+	refuse      atomic.Bool                   // fail every symbol info lookup
 }
 
 func newFakeHandlePLC(t *testing.T, srv *scriptableServer, names ...string) *fakeHandlePLC {
@@ -92,6 +93,9 @@ func newFakeHandlePLC(t *testing.T, srv *scriptableServer, names ...string) *fak
 	}
 	srv.onSumReadWrite(func(count uint32, req []byte) (ReturnCode, []byte) {
 		f.batches.Add(1)
+		if f.refuse.Load() {
+			return ReturnCodeDeviceNotInitialized, nil
+		}
 		items := decodeHandleBatchRequest(t, count, req)
 		codes := make([]ReturnCode, len(items))
 		data := make([][]byte, len(items))
@@ -133,7 +137,7 @@ func newFakeHandlePLC(t *testing.T, srv *scriptableServer, names ...string) *fak
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		h, ok := f.lookup(req)
-		if !ok {
+		if !ok || f.refuse.Load() {
 			return nil // parses as an error on the client
 		}
 		return f.infoPayload(string(req[:len(req)-1]), h)
@@ -812,7 +816,7 @@ func TestWithoutBatchHandleAcquisition_UsesPerSymbolLookups(t *testing.T) {
 	defer srv.stop()
 	names := testNames("GVL.flags", 10)
 	plc := newFakeHandlePLC(t, srv, names...)
-	sess, _ := newWiredTestSession(t, srv, WithoutBatchHandleAcquisition())
+	sess, _ := newWiredTestSession(t, srv, withoutBatchHandleAcquisition())
 	for _, n := range names {
 		seedLoadedSymbol(sess, n)
 	}
@@ -1022,7 +1026,9 @@ func TestAddSymbolNotifications_UnknownNamesBatched(t *testing.T) {
 	defer srv.stop()
 	names := testNames("GVL.subs", 30)
 	plc := newFakeHandlePLC(t, srv, names...)
-	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	// The task table is known, so only symbol lookups are counted.
+	seedTasks(sess, c, map[int]plcTask{1: {exists: true, cycle: 10 * time.Millisecond}})
 	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
 		n := len(req) / 40
 		resp := make([]byte, 8*n)
@@ -1153,7 +1159,7 @@ func TestAddSymbolNotifications_RetriesALookupThatTimedOut(t *testing.T) {
 	defer srv.stop()
 	names := testNames("GVL.slow", 3)
 	newFakeHandlePLC(t, srv, names...)
-	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithoutBatchHandleAcquisition())
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), withoutBatchHandleAcquisition())
 	c.requestTimeout = 300 * time.Millisecond
 	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
 		n := len(req) / 40
@@ -1191,7 +1197,7 @@ func TestAddSymbolNotifications_RetriesALookupThatTimedOut(t *testing.T) {
 func TestAddSymbolNotifications_DoesNotRetryAMissingSymbol(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithoutBatchHandleAcquisition())
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), withoutBatchHandleAcquisition())
 	srv.onWriteReadCode(GroupSymbolInfoByNameEx, func([]byte) (ReturnCode, []byte) {
 		return ReturnCodeDeviceSymbolNoFound, nil
 	})

@@ -21,15 +21,15 @@ const (
 	maxPLCTasks = 16
 )
 
-// ErrTaskStatsUnsupported means the PLC answered neither with a task table nor
+// errTaskStatsUnsupported means the PLC answered neither with a task table nor
 // on the ports where a TwinCAT 2 runtime's tasks answer.
-var ErrTaskStatsUnsupported = errors.New("the PLC exposes no task statistics")
+var errTaskStatsUnsupported = errors.New("the PLC exposes no task statistics")
 
-// TaskStats is one PLC task's counters as the real-time system keeps them, read
+// taskStat is one PLC task's counters as the real-time system keeps them, read
 // from the task's own ADS port: what the task's Online tab in TwinCAT XAE shows.
 // Cycles, CPU and Total are free-running 32-bit counters that wrap; compare two
-// snapshots with LoadSince rather than reading them as absolute values.
-type TaskStats struct {
+// snapshots with loadSince rather than reading them as absolute values.
+type taskStat struct {
 	Index     int // 1-based, as TwinCAT_SystemInfoVarList._TaskInfo
 	Name      string
 	Port      uint16 // the task's own ADS port
@@ -42,7 +42,7 @@ type TaskStats struct {
 }
 
 // decodeCounters fills Cycles, CPU and Total from the 16-byte counter block.
-func (s *TaskStats) decodeCounters(b []byte) error {
+func (s *taskStat) decodeCounters(b []byte) error {
 	if len(b) < 12 {
 		return fmt.Errorf("task counters: %d bytes, want at least 12", len(b))
 	}
@@ -52,13 +52,13 @@ func (s *TaskStats) decodeCounters(b []byte) error {
 	return nil
 }
 
-// LoadSince returns the share of the cycle time the task spent computing between
+// loadSince returns the share of the cycle time the task spent computing between
 // prev and s, two snapshots of the same task taken less than a few minutes apart
 // (the CPU counter wraps after 2^32 ticks). ok is false when no cycle ran.
 // Where the cycle time is unknown (TwinCAT 2) it is measured from the read
 // times; where the PLC reports no CPU time (TwinCAT 2.10) the total time is
 // used, which includes interruptions and so overstates the load.
-func (s TaskStats) LoadSince(prev TaskStats) (load float64, ok bool) {
+func (s taskStat) loadSince(prev taskStat) (load float64, ok bool) {
 	cycles := s.Cycles - prev.Cycles // unsigned subtraction survives one wrap
 	if cycles == 0 {
 		return 0, false
@@ -78,18 +78,18 @@ func (s TaskStats) LoadSince(prev TaskStats) (load float64, ok bool) {
 	return float64(busy) / (float64(cycles) * float64(cycle)), true
 }
 
-// TaskStats reads every PLC task's counters: two small reads per task on its own
+// taskStat reads every PLC task's counters: two small reads per task on its own
 // ADS port, plus the task table on the first call per connection. On TwinCAT 2,
 // which has no task table, the tasks are found on the runtime's port + 1, + 2, ...
 // and carry no name or cycle time.
-func (sess *Session) TaskStats(ctx context.Context) ([]TaskStats, error) {
+func (sess *Session) readTaskStats(ctx context.Context) ([]taskStat, error) {
 	if err := sess.requireClient(); err != nil {
 		return nil, err
 	}
 	c := sess.client.Load()
 	sess.plcTasksMu.Lock()
 	sess.plcTasksFor(c)
-	var stats []TaskStats
+	var stats []taskStat
 	for i := 1; i <= maxPLCTasks; i++ {
 		t, err := sess.taskAt(ctx, c, i)
 		if err != nil {
@@ -100,7 +100,7 @@ func (sess *Session) TaskStats(ctx context.Context) ([]TaskStats, error) {
 			break
 		}
 		if t.port != 0 {
-			stats = append(stats, TaskStats{Index: i, Name: t.name, Port: t.port, CycleTime: t.cycle})
+			stats = append(stats, taskStat{Index: i, Name: t.name, Port: t.port, CycleTime: t.cycle})
 		}
 	}
 	sess.plcTasksMu.Unlock()
@@ -108,7 +108,7 @@ func (sess *Session) TaskStats(ctx context.Context) ([]TaskStats, error) {
 		stats = twinCAT2Tasks(ctx, c)
 	}
 	if len(stats) == 0 {
-		return nil, ErrTaskStatsUnsupported
+		return nil, errTaskStatsUnsupported
 	}
 	for i := range stats {
 		s := &stats[i]
@@ -134,16 +134,16 @@ func (sess *Session) TaskStats(ctx context.Context) ([]TaskStats, error) {
 
 // twinCAT2Tasks finds the tasks of a TwinCAT 2 runtime, which has no task table:
 // its Task 0, 1, ... answer on the runtime's port + 1, + 2, ... Cycle times are
-// unknown there; LoadSince measures them instead.
-func twinCAT2Tasks(ctx context.Context, c *Client) []TaskStats {
-	var stats []TaskStats
+// unknown there; loadSince measures them instead.
+func twinCAT2Tasks(ctx context.Context, c *Client) []taskStat {
+	var stats []taskStat
 	for i := 1; i <= maxPLCTasks; i++ {
 		port := c.target.Port + uint16(i)
 		if _, err := c.readOnPort(ctx, port, taskCountersGroup, taskCountersOffset, 16); err != nil {
 			break
 		}
 		// Named as the TwinCAT 2 System Manager lists them: Task 0 is on port + 1.
-		stats = append(stats, TaskStats{Index: i, Name: fmt.Sprintf("Task %d", i-1), Port: port})
+		stats = append(stats, taskStat{Index: i, Name: fmt.Sprintf("Task %d", i-1), Port: port})
 	}
 	return stats
 }
@@ -162,10 +162,10 @@ const taskLoadWarn = 0.8
 // checkTasks warns when the real-time CPU load nears its limit, compares fresh
 // task statistics with prev for overruns and high load, and returns them for the
 // next check. Each warning is once per connection; later episodes go to Debug.
-func (sess *Session) checkTasks(prev map[int]TaskStats) map[int]TaskStats {
+func (sess *Session) checkTasks(prev map[int]taskStat) map[int]taskStat {
 	ctx, cancel := context.WithTimeout(sess.currentLifecycleCtx(), 10*time.Second)
 	defer cancel()
-	if u, err := sess.CPUUsage(ctx); err == nil && u.nearLimit() {
+	if u, err := sess.readCPULoad(ctx); err == nil && u.nearLimit() {
 		level := slog.LevelDebug
 		if sess.warnOncePerConnection("cpuLimit") {
 			level = slog.LevelWarn
@@ -173,19 +173,19 @@ func (sess *Session) checkTasks(prev map[int]TaskStats) map[int]TaskStats {
 		sess.logger.Log(ctx, level, "PLC real-time CPU load is near its configured limit",
 			"cpu", fmt.Sprintf("%d%%", u.Percent), "limit", fmt.Sprintf("%d%%", u.Limit))
 	}
-	stats, err := sess.TaskStats(ctx)
+	stats, err := sess.readTaskStats(ctx)
 	if err != nil {
 		sess.logger.Debug("task monitor: no task statistics", "error", err)
 		return prev
 	}
-	next := make(map[int]TaskStats, len(stats))
+	next := make(map[int]taskStat, len(stats))
 	for _, s := range stats {
 		next[s.Index] = s
 		p, seen := prev[s.Index]
 		if !seen || p.Port != s.Port {
 			continue
 		}
-		load, measured := s.LoadSince(p)
+		load, measured := s.loadSince(p)
 		sess.logger.Debug("task monitor", "task", s.Name, "load", load, "exceeded", s.Exceeded)
 		if overruns := s.Exceeded - p.Exceeded; s.Exceeded > p.Exceeded {
 			level := slog.LevelDebug
@@ -220,36 +220,36 @@ const (
 	cpuNearLimit = 0.9
 )
 
-// CPUUsage is the real-time CPU load as TwinCAT reports it, the value of the
+// cpuLoad is the real-time CPU load as TwinCAT reports it, the value of the
 // TC_CpuUsage function block, and the CPU limit configured for the real-time
 // system, both in percent.
-type CPUUsage struct {
+type cpuLoad struct {
 	Percent uint32
 	Limit   uint32
 }
 
-func (u CPUUsage) nearLimit() bool {
+func (u cpuLoad) nearLimit() bool {
 	return u.Limit > 0 && float64(u.Percent) >= cpuNearLimit*float64(u.Limit)
 }
 
-// CPUUsage reads the real-time CPU load and its configured limit from the
+// cpuLoad reads the real-time CPU load and its configured limit from the
 // real-time port (200): two small reads, on TwinCAT 2 and 3.
-func (sess *Session) CPUUsage(ctx context.Context) (CPUUsage, error) {
+func (sess *Session) readCPULoad(ctx context.Context) (cpuLoad, error) {
 	if err := sess.requireClient(); err != nil {
-		return CPUUsage{}, err
+		return cpuLoad{}, err
 	}
 	c := sess.client.Load()
-	var u CPUUsage
+	var u cpuLoad
 	for _, f := range []struct {
 		offset uint32
 		dst    *uint32
 	}{{cpuUsageOffset, &u.Percent}, {cpuLimitOffset, &u.Limit}} {
 		b, err := c.readOnPort(ctx, realtimePort, realtimeGroup, f.offset, 4)
 		if err != nil {
-			return CPUUsage{}, fmt.Errorf("real-time CPU usage (offset %d): %w", f.offset, err)
+			return cpuLoad{}, fmt.Errorf("real-time CPU usage (offset %d): %w", f.offset, err)
 		}
 		if len(b) < 4 {
-			return CPUUsage{}, fmt.Errorf("real-time CPU usage (offset %d): %d bytes", f.offset, len(b))
+			return cpuLoad{}, fmt.Errorf("real-time CPU usage (offset %d): %d bytes", f.offset, len(b))
 		}
 		*f.dst = binary.LittleEndian.Uint32(b)
 	}

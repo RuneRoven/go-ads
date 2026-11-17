@@ -617,6 +617,11 @@ func TestSession_AutoReload_SingleFlight(t *testing.T) {
 	// passed or failed on scheduling luck rather than on the guard, and it did
 	// flake (~1 in 16). The delay makes the overlap a property of the test.
 	srv.delayBefore(CommandIDRead, uint32(GroupSymbolUploadInfo), 300*time.Millisecond)
+	// A symbol in use gives the reload a lookup to make; the stub refuses it, so
+	// the reload waits out its retry delay.
+	sess.cache.lock.Lock()
+	sess.cache.symbols[symbolKey("MAIN.a")] = &symbol{Name: "MAIN.a", FullName: "MAIN.a", DataType: "INT", Length: 2, Handle: 0x77}
+	sess.cache.lock.Unlock()
 
 	preEpoch := sess.epoch()
 

@@ -102,9 +102,8 @@ type SumReadResult struct {
 // SumRead performs a batch read of multiple index group/offset/length combinations
 // in a single ADS round-trip.
 //
-// Tries SumReadEx2 (0xF084; TC3 and TC2 2.11), then SumRead (0xF080), then
-// SumReadEx (0xF083), then individual reads. The detected level is cached until
-// reconnect. Deliberately not on executeSumCommand: the
+// Tries SumRead (0xF080), then SumReadEx2 (0xF084), then SumReadEx (0xF083),
+// then individual reads. The detected level is cached until reconnect. Deliberately not on executeSumCommand: the
 // two-command-ID fallback does not fit its single-spec contract.
 func (c *Client) SumRead(ctx context.Context, requests []SumReadRequest) ([]SumReadResult, error) {
 	if len(requests) == 0 {
@@ -145,46 +144,32 @@ func (c *Client) SumRead(ctx context.Context, requests []SumReadRequest) ([]SumR
 	return c.sumReadProbe(ctx, uint32(n), readLen, writeData, requests)
 }
 
-// sumReadProbe tries SumReadEx2 then SumReadEx, caching the first that works.
+// sumReadProbe tries SumRead (0xF080), then SumReadEx2 (0xF084), then SumReadEx
+// (0xF083), caching the first the PLC accepts. 0xF080 first: every lab PLC
+// answers it, faster than the Ex variants (550 values on a CX8190: 6.4 ms
+// against 10.1 ms), and online changes are caught by the online-change counter
+// rather than by the lengths 0xF084 reports.
 func (c *Client) sumReadProbe(ctx context.Context, count uint32, readLen uint32, writeData []byte, requests []SumReadRequest) ([]SumReadResult, error) {
-	// Try SumReadEx2 (0xF084) first
-	resp, err := c.WriteRead(ctx, uint32(GroupSumupReadEx2), count, readLen, writeData)
-	if err == nil {
-		c.capabilities.SumReadCmdStore(uint32(GroupSumupReadEx2))
-		c.logger.Info("SumRead using SumReadEx2 (0xF084)")
-		return c.parseSumReadResponse(resp, int(count), requests)
+	for _, g := range []Group{GroupSumupRead, GroupSumupReadEx2, GroupSumupReadEx} {
+		n := readLen
+		if g == GroupSumupRead {
+			n = sumReadPlainLen(requests)
+		}
+		resp, err := c.WriteRead(ctx, uint32(g), count, n, writeData)
+		if err == nil {
+			c.capabilities.SumReadCmdStore(uint32(g))
+			c.logger.Info("SumRead command chosen", "group", fmt.Sprintf("0x%X", uint32(g)))
+			if g == GroupSumupRead {
+				return c.parseSumReadPlainResponse(resp, requests)
+			}
+			return c.parseSumReadResponse(resp, int(count), requests)
+		}
+		if !isSumCommandUnsupportedError(err) {
+			return nil, fmt.Errorf("SumRead failed: %w", err)
+		}
+		c.logger.Info("SumRead command not supported, trying the next", "group", fmt.Sprintf("0x%X", uint32(g)), "error", err)
 	}
-	if !isSumCommandUnsupportedError(err) {
-		return nil, fmt.Errorf("SumRead failed: %w", err)
-	}
-	c.logger.Info("SumReadEx2 not supported, trying SumRead", "error", err)
-
-	// 0xF080 next: faster on the PLC than 0xF083, and on TwinCAT 2 0xF083 only
-	// echoes the requested lengths, so it reports nothing more.
-	resp, err = c.WriteRead(ctx, uint32(GroupSumupRead), count, sumReadPlainLen(requests), writeData)
-	if err == nil {
-		c.capabilities.SumReadCmdStore(uint32(GroupSumupRead))
-		c.logger.Info("SumRead using SumRead (0xF080)")
-		return c.parseSumReadPlainResponse(resp, requests)
-	}
-	if !isSumCommandUnsupportedError(err) {
-		return nil, fmt.Errorf("SumRead failed: %w", err)
-	}
-	c.logger.Info("SumRead (0xF080) not supported, trying SumReadEx", "error", err)
-
-	// Try SumReadEx (0xF083)
-	resp, err = c.WriteRead(ctx, uint32(GroupSumupReadEx), count, readLen, writeData)
-	if err == nil {
-		c.capabilities.SumReadCmdStore(uint32(GroupSumupReadEx))
-		c.logger.Info("SumRead using SumReadEx (0xF083)")
-		return c.parseSumReadResponse(resp, int(count), requests)
-	}
-	if !isSumCommandUnsupportedError(err) {
-		return nil, fmt.Errorf("SumRead failed: %w", err)
-	}
-	c.logger.Warn("SumReadEx not supported, using individual reads", "error", err)
-
-	// No sum read support
+	c.logger.Warn("no sum read command supported, using individual reads")
 	c.capabilities.SumReadCmdStore(1)
 	return c.sumReadFallback(ctx, requests)
 }

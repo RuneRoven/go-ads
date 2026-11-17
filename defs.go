@@ -761,6 +761,10 @@ const (
 	// mode produces, and it means this session's subscriptions are dead until the
 	// consumer rebuilds it.
 	ReasonHeartbeatSilent Reason = "heartbeat-silent"
+	// ReasonOnlineChange marks every sample between a reported online change and
+	// the end of the check of the symbols in use: it may be decoded with a type
+	// the change replaced.
+	ReasonOnlineChange Reason = "online-change"
 )
 
 // detectStaleCache classifies a PLC return code against the R-CACHE-009

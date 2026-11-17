@@ -980,8 +980,15 @@ func TestAddSymbolNotification_DeclaredButNotLiveSymbolIsNotADuplicate(t *testin
 // The stub answers every AddDeviceNotification that carries staleHandle with
 // 0x710 and counts it, resolves the name to freshHandle and counts that, and
 // REFUSES the symbol upload so a reload can never be what rescues the session —
-// recovery has to come from the on-demand re-resolve. uploadInfoReads therefore
-// counts reload attempts, which is how the no-storm assertions are made.
+// recovery has to come from the on-demand re-resolve. reloadsStarted makes the
+// no-storm assertions.
+// reloadsStarted counts the reloads the session has let through its cap.
+func reloadsStarted(sess *Session) int {
+	sess.reloadMu.Lock()
+	defer sess.reloadMu.Unlock()
+	return len(sess.reloadAttempts)
+}
+
 func seedStaleSymbol(t *testing.T, srv *scriptableServer, handleLookups, staleAdds, uploadInfoReads *atomic.Int32, opts ...SessionOption) (*Session, *symbol) {
 	t.Helper()
 	srv.onWriteRead(GroupSymbolHandleByName, func(_ []byte) []byte {
@@ -1104,8 +1111,8 @@ func TestAddSymbolNotification_SymbolNotFoundInvalidatesTheCachedHandle(t *testi
 	}
 	// No reload storm: N triggers collapse to one reload via the reloadInProgress
 	// CAS, and the 3-per-60s cap bounds anything landing after it.
-	if n := uploadInfoReads.Load(); n != 1 {
-		t.Errorf("symbol-upload requests = %d, want 1 (one reload, not a storm)", n)
+	if n := reloadsStarted(sess); n != 1 {
+		t.Errorf("reloads started = %d, want 1 (one reload, not a storm)", n)
 	}
 }
 
@@ -1154,8 +1161,8 @@ func TestAddSymbolNotifications_SymbolNotFoundInvalidatesTheCachedHandle(t *test
 	if n := handleLookups.Load(); n != 1 {
 		t.Errorf("GetHandleByName calls = %d, want 1", n)
 	}
-	if n := uploadInfoReads.Load(); n != 1 {
-		t.Errorf("symbol-upload requests = %d, want 1 (one reload, not a storm)", n)
+	if n := reloadsStarted(sess); n != 1 {
+		t.Errorf("reloads started = %d, want 1 (one reload, not a storm)", n)
 	}
 }
 
@@ -1198,8 +1205,8 @@ func TestAddSymbolNotification_SymbolNotFoundIgnoreKeepsTheCachedHandle(t *testi
 	if h != staleTestStaleHandle {
 		t.Errorf("cached handle = 0x%X, want it left at 0x%X: SymbolVersionIgnore must not invalidate", h, staleTestStaleHandle)
 	}
-	if n := uploadInfoReads.Load(); n != 0 {
-		t.Errorf("symbol-upload requests = %d, want 0: SymbolVersionIgnore must not reload", n)
+	if n := reloadsStarted(sess); n != 0 {
+		t.Errorf("reloads started = %d, want 0: SymbolVersionIgnore must not reload", n)
 	}
 	if n := handleLookups.Load(); n != 0 {
 		t.Errorf("GetHandleByName calls = %d, want 0: nothing should be re-resolved under Ignore", n)
@@ -1387,20 +1394,28 @@ const (
 	warnSlow    = "faster than the PLC's first task"
 	warnRepeat  = "most samples repeat the previous value"
 	warnIgnored = "ignore the CycleTime"
+	warnSubMs   = "maxDelay 0"
 )
 
 // Each cycle the PLC's tasks cannot honour is warned about once per connection.
 func TestSubscribe_WarnsAboutCyclesTheTasksCannotMeet(t *testing.T) {
 	slowFirst := map[int]plcTask{1: {name: "RouterTask", cycle: 10 * time.Millisecond}, 2: {name: "SoakTask", cycle: time.Millisecond}}
 	fastFirst := map[int]plcTask{1: {name: "SoakTask", cycle: time.Millisecond}, 2: {name: "PlcTask", cycle: 10 * time.Millisecond}}
+	subMsFirst := map[int]plcTask{1: {name: "FastTask", cycle: 500 * time.Microsecond}}
 	cases := []struct {
-		name  string
-		tasks map[int]plcTask
-		mode  TransMode
-		ctx   uint8
-		cycle time.Duration
-		want  string // "" = no warning
+		name     string
+		tasks    map[int]plcTask
+		mode     TransMode
+		ctx      uint8
+		cycle    time.Duration
+		maxDelay time.Duration
+		want     string // "" = no warning
 	}{
+		{name: "maxDelay 0 on a sub-ms first task", tasks: subMsFirst, mode: TransModeServerOnChange, want: warnSubMs},
+		{name: "maxDelay 0 at the sub-ms task's cycle", tasks: subMsFirst, mode: TransModeServerCycle, cycle: 500 * time.Microsecond, want: warnSubMs},
+		{name: "maxDelay 10ms on a sub-ms first task", tasks: subMsFirst, mode: TransModeServerOnChange, maxDelay: 10 * time.Millisecond},
+		{name: "maxDelay 0 at a 1ms cycle on a sub-ms first task", tasks: subMsFirst, mode: TransModeServerCycle, cycle: time.Millisecond},
+		{name: "maxDelay 0 on a 1ms first task", tasks: fastFirst, mode: TransModeServerOnChange},
 		{name: "cycle faster than the first task", tasks: slowFirst, mode: TransModeServerCycle, cycle: time.Millisecond, want: warnSlow},
 		{name: "onchange faster than the first task", tasks: slowFirst, mode: TransModeServerOnChange, cycle: 5 * time.Millisecond, want: warnSlow},
 		{name: "cycle equal to the first task", tasks: slowFirst, mode: TransModeServerCycle, cycle: 10 * time.Millisecond},
@@ -1427,12 +1442,12 @@ func TestSubscribe_WarnsAboutCyclesTheTasksCannotMeet(t *testing.T) {
 			ch := make(chan *Update, 4)
 			for _, name := range []string{"MAIN.x", "MAIN.y"} {
 				seedContextSymbol(sess, name, tc.ctx)
-				if _, err := sess.AddSymbolNotification(context.Background(), name, 0, tc.cycle, tc.mode, ch); err != nil {
+				if _, err := sess.AddSymbolNotification(context.Background(), name, tc.maxDelay, tc.cycle, tc.mode, ch); err != nil {
 					t.Fatalf("AddSymbolNotification: %v", err)
 				}
 			}
 			log := buf.String()
-			for _, w := range []string{warnSlow, warnRepeat, warnIgnored} {
+			for _, w := range []string{warnSlow, warnRepeat, warnIgnored, warnSubMs} {
 				want := 0
 				if w == tc.want {
 					want = 1
@@ -1804,5 +1819,54 @@ func TestAddSymbolNotifications_InContextFallbackWarnsOncePerSession(t *testing.
 	}
 	if len(warns) != 1 || warns[0].Attrs["symbols"] != "2" {
 		t.Errorf("InContext warnings %+v, want one with symbols=2", warns)
+	}
+}
+
+// The largest symbols of a batch are registered first: a TwinCAT 2 PLC that
+// gets its first large notification while hundreds of small ones already
+// stream drops every notification of the connection. Results keep the
+// caller's order.
+func TestAddSymbolNotifications_LargestFirst(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	names := []string{"MAIN.a", "MAIN.b", "MAIN.big", "MAIN.c"}
+	f := newFakeCounterPLC(t, srv, names...)
+	_ = f
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
+	for _, n := range names {
+		f.seedAt(sess, n, "DINT", 4)
+	}
+	sess.cache.lock.Lock()
+	sess.cache.symbols[symbolKey("MAIN.big")].Length = 18150
+	sess.cache.lock.Unlock()
+	cfgs := make([]NotificationConfig, len(names))
+	for i, n := range names {
+		cfgs[i] = NotificationConfig{SymbolName: n, TransmissionMode: TransModeServerCycle, CycleTime: 100 * time.Millisecond}
+	}
+
+	var lengths []uint32
+	srv.onWriteReadCode(GroupSumupAddDeviceNotification, func(req []byte) (ReturnCode, []byte) {
+		resp := make([]sumNotifResponse, len(req)/40)
+		for i := range resp {
+			lengths = append(lengths, binary.LittleEndian.Uint32(req[i*40+8:]))
+			resp[i] = sumNotifResponse{Handle: 0x7000 + uint32(i), Error: ReturnCodeNoErrors}
+		}
+		return ReturnCodeNoErrors, buildSumAddNotifPayload(resp)
+	})
+
+	res, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 8))
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	if len(lengths) != 4 || lengths[0] != 18150 {
+		t.Fatalf("sent lengths %v, want the 18150-byte symbol first", lengths)
+	}
+	sess.notifications.lock.Lock()
+	defer sess.notifications.lock.Unlock()
+	for i, r := range res {
+		e, ok := sess.notifications.activeNotifications[r.Handle]
+		if r.Skipped != nil || !ok || e.Sym.FullName != names[i] {
+			t.Errorf("result %d = %+v, want the handle of %s", i, r, names[i])
+		}
 	}
 }

@@ -323,7 +323,7 @@ func (sess *Session) handleNotification(ctx context.Context, handle uint32, time
 func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestamp uint64, content []byte, buffer bool) {
 	// The heartbeat is ours, not the caller's: consume it before the
 	// unknown-handle path can mistake it for a leaked subscription.
-	if sess.consumeHeartbeat(handle, content) {
+	if sess.consumeHeartbeat(handle, content) || sess.consumeOnlineChange(handle, timestamp, content) {
 		return
 	}
 	// notifications.lock: handle lookup + symbol pointer/channel snapshot.
@@ -441,7 +441,13 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 	value, err := live.parse(content, 0, sess.cache.datatypes)
 	if err != nil {
 		sess.cache.lock.Unlock()
-		sess.logger.Error("error during parse of notification",
+		// During an online-change check a sample can still be sized for the type the
+		// change replaced; its subscription is about to be renewed.
+		level := slog.LevelError
+		if sess.onlineChangeChecking() {
+			level = slog.LevelDebug
+		}
+		sess.logger.Log(ctx, level, "error during parse of notification",
 			"handle", handle, "symbol", fullName, "dataType", live.DataType, "error", err)
 		return
 	}
@@ -456,6 +462,8 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 	// One-shot Stale flag (R-NOT-017): consume on first delivered sample.
 	if reason, ok := sess.consumeStaleFlag(handle); ok {
 		updateStruct.Stale = &StaleInfo{Reason: reason}
+	} else if sess.onlineChangeChecking() {
+		updateStruct.Stale = &StaleInfo{Reason: ReasonOnlineChange}
 	}
 	sess.deliverNotification(ctx, notification, updateStruct, handle, fullName)
 }
@@ -973,10 +981,13 @@ const (
 	// wire field is 32-bit 100ns ticks.
 	maxADSCycleTime = 400 * time.Second
 
-	// maxHeartbeatRecoveryBackoff caps the wait between failing recovery attempts.
-	// Each attempt re-subscribes everything, up to ~1,500 requests on a PLC without
-	// sum commands, so a PLC that cannot carry the load is not hammered with it.
+	// maxHeartbeatRecoveryBackoff caps the wait between failing recovery attempts
+	// on a PLC without sum commands: each attempt re-subscribes everything, up to
+	// ~1,500 requests, so a PLC that cannot carry the load is not hammered with it.
 	maxHeartbeatRecoveryBackoff = 5 * time.Minute
+	// sumRecoveryBackoff is the cap where sum commands make an attempt a few
+	// requests, so a recovery is never more than this away.
+	sumRecoveryBackoff = 30 * time.Second
 
 	// maxFailureBackoffShift bounds the doubling at base * 64, so the shift itself
 	// can never run off into a nonsense window if failures keep counting up.
@@ -991,13 +1002,22 @@ const (
 // The cap is a duration in ticks, floored at base: at a long cycle it is fewer
 // ticks than base and would run the backoff backwards, and once the cycle exceeds
 // the budget the division truncates to zero and the window grows unbounded.
-func heartbeatAllowedTicks(base, consecutiveFailures int, cycle time.Duration) int {
+func heartbeatAllowedTicks(base, consecutiveFailures int, cycle, ceiling time.Duration) int {
 	if consecutiveFailures <= 0 || base <= 0 || cycle <= 0 {
 		return base
 	}
 	shift := min(consecutiveFailures, maxFailureBackoffShift)
-	capTicks := max(int(maxHeartbeatRecoveryBackoff/cycle), base)
+	capTicks := max(int(ceiling/cycle), base)
 	return min(base<<shift, capTicks)
+}
+
+// recoveryBackoffCeiling is the longest wait between recovery attempts:
+// sumRecoveryBackoff unless the PLC refused sum notification commands.
+func (sess *Session) recoveryBackoffCeiling() time.Duration {
+	if c := sess.client.Load(); c != nil && c.capabilities.SumAddNotifStateLoad() == 2 {
+		return maxHeartbeatRecoveryBackoff
+	}
+	return sumRecoveryBackoff
 }
 
 // normalizeHeartbeatOptions resolves the interdependent options once, after the
@@ -1140,19 +1160,26 @@ func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
 		// versionCallback goroutine per interval, forever, against the documented
 		// once-per-detection contract. AutoReload only escaped it because LoadSymbols
 		// rewrites the field on its way through.
-		sess.cache.lock.Lock()
-		known := sess.cache.symbolVersion
-		changed := known != 0 && content[0] != known
-		if changed {
-			sess.cache.symbolVersion = content[0]
-		}
-		sess.cache.lock.Unlock()
-		if changed {
+		if known, changed := sess.symbolVersionSeen(content[0]); changed {
 			sess.logger.Info("symbol version changed (seen on the heartbeat)", "old", known, "new", content[0])
 			sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
 		}
 	}
 	return true
+}
+
+// symbolVersionSeen records a symbol version read from the PLC and reports the
+// one known before and whether this is a change. Recording it before acting is
+// what keeps one change from being detected again on every later read.
+func (sess *Session) symbolVersionSeen(v uint8) (known uint8, changed bool) {
+	sess.cache.lock.Lock()
+	defer sess.cache.lock.Unlock()
+	known = sess.cache.symbolVersion
+	changed = known != 0 && v != known
+	if changed {
+		sess.cache.symbolVersion = v
+	}
+	return known, changed
 }
 
 // startHeartbeatWatch runs the watcher once per session.
@@ -1188,6 +1215,7 @@ func (sess *Session) probeWithHeartbeat() recoveryOutcome {
 		sess.logger.Debug("heartbeat-only check could not register the beat", "error", err)
 		return recoveryFailed
 	}
+	sess.rewatchOnlineChanges(ctx)
 	return recoveryDone
 }
 
@@ -1207,7 +1235,7 @@ func (sess *Session) warnIfFlapping(failures int) {
 	}
 	sess.logger.Log(context.Background(), level,
 		"the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load",
-		"recoveries", failures, "maxRetryInterval", maxHeartbeatRecoveryBackoff,
+		"recoveries", failures, "maxRetryInterval", sess.recoveryBackoffCeiling(),
 		"detail", "subscribe to fewer symbols, to structs or arrays instead of their members, use a longer CycleTime, or poll with ReadMultipleSymbols")
 }
 
@@ -1276,7 +1304,7 @@ func (sess *Session) heartbeatWatch() {
 	// Opt-in task monitor: task statistics at the last check, every taskEvery ticks.
 	taskEvery := max(1, int(sess.taskMonitorInterval/cycle))
 	taskTicks := 0
-	var taskSnap map[int]TaskStats
+	var taskSnap map[int]taskStat
 	// silentWindows counts consecutive silent windows, for
 	// HeartbeatRecoveryConfirm. Reset whenever a beat arrives or a recovery runs,
 	// so "2" always means two in a row rather than two ever.
@@ -1372,7 +1400,7 @@ func (sess *Session) heartbeatWatch() {
 			// ticker runs at the beat's period, so gating the count on beatArrived
 			// lets jitter reset it before it ever reaches allowed.
 			if beatArrived {
-				allowed := heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle)
+				allowed := heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling())
 				if gapTicks >= allowed {
 					gapTicks = 0
 					sess.logger.Error("subscriptions are missing; recovering",
@@ -1406,7 +1434,7 @@ func (sess *Session) heartbeatWatch() {
 			// The heartbeat alone is back: re-subscribe everything, once the backoff
 			// for re-subscribes that held only briefly has passed.
 			if probing {
-				gate := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle)) * cycle
+				gate := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling())) * cycle
 				if monoNow()-lastFull >= gate {
 					switch sess.recoverDeadSubscriptions() {
 					case recoveryDone:
@@ -1423,7 +1451,7 @@ func (sess *Session) heartbeatWatch() {
 			}
 			// The beat proves the table delivers, not that every subscription does:
 			// a cyclic one silent far past its cycle has died on its own.
-			floor := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle)) * cycle
+			floor := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling())) * cycle
 			if stalled, example := sess.stalledSubscriptions(floor); len(stalled) > 0 {
 				streak.unhealthyTick()
 				sess.handleStalled(stalled, example, &streak)
@@ -1468,7 +1496,7 @@ func (sess *Session) heartbeatWatch() {
 		// so detection need not slow down; only registering the beat itself backs off.
 		allowed := sess.heartbeatAllowedMisses()
 		if sess.notifications.heartbeatHandle.Load() == 0 {
-			allowed = heartbeatAllowedTicks(allowed, beatTries, cycle)
+			allowed = heartbeatAllowedTicks(allowed, beatTries, cycle, sess.recoveryBackoffCeiling())
 		}
 		if quietTicks < allowed {
 			continue
@@ -1677,6 +1705,7 @@ func (sess *Session) recoverDeadSubscriptions() recoveryOutcome {
 		return recoveryFailed
 	}
 	_ = sess.establishHeartbeat(ctx)
+	sess.rewatchOnlineChanges(ctx)
 	sess.notifications.lock.Lock()
 	sess.notifications.raiseRegistered()
 	sess.notifications.lock.Unlock()

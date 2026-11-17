@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -484,7 +485,10 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 			"using", actualMode.String(),
 			"flags", fmt.Sprintf("0x%04X", uint32(symbol.Flags)))
 	}
-	sess.checkNotificationCycles(ctx, []notifRequest{{mode: actualMode, cycle: cycleTime, ctxMask: symbol.ContextMask, name: symbolName}})
+	sess.checkNotificationCycles(ctx, []notifRequest{{mode: actualMode, cycle: cycleTime, maxDelay: maxDelay, ctxMask: symbol.ContextMask, name: symbolName}})
+	if sess.routerBudget(ctx, []SumNotificationRequest{{Length: symbol.Length, TransmissionMode: actualMode, MaxDelay: maxDelay, CycleTime: cycleField}}) == 0 {
+		return 0, fmt.Errorf("notification for %q: %w", symbolName, ErrRouterMemoryLow)
+	}
 
 	// Open the subscribe window BEFORE the RPC: the PLC-side handle exists as
 	// soon as Add returns, so a first sample can arrive before the commit
@@ -629,6 +633,56 @@ func nextSubscribeChunk(size int, took time.Duration) int {
 // Error is the PLC's verdict and NoErrors means Handle is valid. Do not close ch
 // while notifications are active.
 func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []NotificationConfig, ch chan *Update) ([]SumNotificationResult, error) {
+	order := sess.largestFirst(ctx, configs)
+	sorted := make([]NotificationConfig, len(configs))
+	for i, j := range order {
+		sorted[i] = configs[j]
+	}
+	results, err := sess.addSymbolNotificationsInOrder(ctx, sorted, ch)
+	if results == nil {
+		return nil, err
+	}
+	out := make([]SumNotificationResult, len(configs))
+	for i, j := range order {
+		if i < len(results) {
+			out[j] = results[i]
+		}
+	}
+	return out, err
+}
+
+// largestFirst returns the indexes of configs, largest symbol first, equal
+// sizes in the caller's order. A TwinCAT 2 PLC that gets its first large
+// notification while hundreds of small ones already stream drops every
+// notification of the connection (measured: an 18 KB array after 550
+// counters); registered first, the same set runs. Symbols are looked up in
+// batches here, which the chunks would do anyway.
+func (sess *Session) largestFirst(ctx context.Context, configs []NotificationConfig) []int {
+	order := make([]int, len(configs))
+	names := make([]string, len(configs))
+	for i, c := range configs {
+		order[i] = i
+		names[i] = c.SymbolName
+	}
+	if state, known := sess.knownRuntimeState(); known && state != ADSStateRun {
+		return order // the chunks refuse the batch; nothing to look up
+	}
+	sess.prefetchHandles(ctx, names)
+	size := make([]uint32, len(configs))
+	sess.cache.lock.Lock()
+	for i, n := range names {
+		if s := sess.cache.symbols[symbolKey(n)]; s != nil {
+			size[i] = s.Length
+		}
+	}
+	sess.cache.lock.Unlock()
+	sort.SliceStable(order, func(a, b int) bool { return size[order[a]] > size[order[b]] })
+	return order
+}
+
+// addSymbolNotificationsInOrder is AddSymbolNotifications for configs in the
+// order they are to be registered.
+func (sess *Session) addSymbolNotificationsInOrder(ctx context.Context, configs []NotificationConfig, ch chan *Update) ([]SumNotificationResult, error) {
 	results := make([]SumNotificationResult, 0, len(configs))
 	for start, size := 0, subscribeChunk; start < len(configs); {
 		end := min(start+size, len(configs))
@@ -785,7 +839,7 @@ func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []N
 				"flags", fmt.Sprintf("0x%04X", uint32(symbol.Flags)))
 		}
 
-		checks = append(checks, notifRequest{mode: actualMode, cycle: cfg.CycleTime, ctxMask: symbol.ContextMask, name: cfg.SymbolName})
+		checks = append(checks, notifRequest{mode: actualMode, cycle: cfg.CycleTime, maxDelay: cfg.MaxDelay, ctxMask: symbol.ContextMask, name: cfg.SymbolName})
 		requests = append(requests, SumNotificationRequest{
 			Group:            uint32(GroupSymbolValueByHandle),
 			Offset:           symbol.Handle,
@@ -803,6 +857,15 @@ func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []N
 	}
 	if len(requests) == 0 {
 		return results, nil
+	}
+	if keep := sess.routerBudget(ctx, requests); keep < len(requests) {
+		for _, info := range infos[keep:] {
+			results[info.configIndex].Skipped = fmt.Errorf("symbol %q: %w", info.config.SymbolName, ErrRouterMemoryLow)
+		}
+		infos, requests, checks = infos[:keep], requests[:keep], checks[:keep]
+		if keep == 0 {
+			return results, nil
+		}
 	}
 	sess.checkNotificationCycles(ctx, checks)
 

@@ -13,6 +13,9 @@ func (sess *Session) WriteToSymbol(ctx context.Context, symbolName string, value
 	if err := sess.requireClient(); err != nil {
 		return err
 	}
+	if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
+		return err
+	}
 	return sess.writeToSymbolRetry(ctx, symbolName, value, 1)
 }
 
@@ -72,6 +75,9 @@ func (sess *Session) writeToSymbolRetry(ctx context.Context, symbolName string, 
 // value (handle resolved on-demand and cached).
 func (sess *Session) ReadFromSymbol(ctx context.Context, symbolName string) (string, error) {
 	if err := sess.requireClient(); err != nil {
+		return "", err
+	}
+	if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
 		return "", err
 	}
 	return sess.readFromSymbolRetry(ctx, symbolName, 1)
@@ -177,6 +183,9 @@ func (sess *Session) ReadMultipleSymbols(ctx context.Context, names []string) (m
 	if err := sess.requireClient(); err != nil {
 		return nil, err
 	}
+	if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
+		return nil, err
+	}
 	return sess.readMultipleSymbolsRetry(ctx, names, 1)
 }
 
@@ -230,6 +239,17 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		return nil, newBatchError("read", len(names), 0, failed)
 	}
 
+	// The online-change counter rides along as one extra item, so a change the
+	// watch has not reported yet cannot slip into these values.
+	counter := sess.onlineChange.symHandle.Load()
+	counterSize := sess.onlineChange.size.Load()
+	if counter != 0 {
+		requests = append(requests, SumReadRequest{Group: uint32(GroupSymbolValueByHandle), Offset: counter, Length: counterSize})
+	}
+	// So does the symbol version, which moves on a full download or restart:
+	// without it a session that only polls has nothing watching for those.
+	requests = append(requests, SumReadRequest{Group: uint32(GroupSymbolVersion), Length: 1})
+
 	results, err := sess.client.Load().SumRead(ctx, requests)
 	if err != nil {
 		// If a reconnect happened during our operation, retry once with fresh handles
@@ -238,6 +258,36 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft-1)
 		}
 		return nil, fmt.Errorf("batch read failed: %w", err)
+	}
+	if len(results) == len(requests) {
+		v := results[len(results)-1]
+		results = results[:len(results)-1]
+		if v.Error == ReturnCodeNoErrors && len(v.Data) == 1 {
+			if known, changed := sess.symbolVersionSeen(v.Data[0]); changed {
+				sess.logger.Info("symbol version changed (seen on a read)", "old", known, "new", v.Data[0])
+				sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+				if sess.versionStrategy == SymbolVersionAutoReload && retriesLeft > 0 {
+					// These values may come from handles the download gave to other
+					// variables: wait for the reload and read again.
+					if err := sess.awaitReload(ctx); err != nil {
+						return nil, err
+					}
+					return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft-1)
+				}
+			}
+		}
+	}
+	if counter != 0 && len(results) == len(infos)+1 {
+		c := results[len(infos)]
+		results = results[:len(infos)]
+		if c.Error == ReturnCodeNoErrors && uint32(len(c.Data)) >= counterSize &&
+			sess.countSeen(counterValue(c.Data, counterSize), time.Now()) {
+			// Read before the check: wait for it and read again.
+			if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
+				return nil, err
+			}
+			return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft)
+		}
 	}
 
 	// R-CACHE-009: fire online-change detection for first stale per-item code.
@@ -317,6 +367,9 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 // outcome is known. Writing none returns nil, nil.
 func (sess *Session) WriteMultipleSymbols(ctx context.Context, values map[string]string) (map[string]ReturnCode, error) {
 	if err := sess.requireClient(); err != nil {
+		return nil, err
+	}
+	if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
 		return nil, err
 	}
 	return sess.writeMultipleSymbolsRetry(ctx, values, 1)

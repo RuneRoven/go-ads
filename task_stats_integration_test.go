@@ -16,19 +16,19 @@ func TestHardwareTaskStats(t *testing.T) {
 	sess := setupConnection(t)
 	defer sess.Close()
 	ctx := context.Background()
-	first, err := sess.TaskStats(ctx)
-	if errors.Is(err, ErrTaskStatsUnsupported) {
+	first, err := sess.readTaskStats(ctx)
+	if errors.Is(err, errTaskStatsUnsupported) {
 		t.Logf("TASKSTATS not supported on this PLC: %v", err)
 		return
 	}
 	if err != nil {
-		t.Fatalf("TaskStats: %v", err)
+		t.Fatalf("taskStat: %v", err)
 	}
 	const wait = 5 * time.Second
 	time.Sleep(wait)
-	second, err := sess.TaskStats(ctx)
+	second, err := sess.readTaskStats(ctx)
 	if err != nil {
-		t.Fatalf("TaskStats again: %v", err)
+		t.Fatalf("taskStat again: %v", err)
 	}
 	if len(second) != len(first) {
 		t.Fatalf("%d tasks, then %d", len(first), len(second))
@@ -40,7 +40,7 @@ func TestHardwareTaskStats(t *testing.T) {
 			continue
 		}
 		cycles := float64(s.Cycles - p.Cycles)
-		load, ok := s.LoadSince(p)
+		load, ok := s.loadSince(p)
 		t.Logf("TASKSTATS %s port=%d cycle=%s cycles=%d load=%.1f%% exceeded=%d", s.Name, s.Port, s.CycleTime, s.Cycles-p.Cycles, 100*load, s.Exceeded)
 		if s.CycleTime > 0 {
 			want := float64(wait) / float64(s.CycleTime)
@@ -62,9 +62,9 @@ func TestHardwareCPUUsage(t *testing.T) {
 	sess := setupConnection(t)
 	defer sess.Close()
 	ctx := context.Background()
-	u, err := sess.CPUUsage(ctx)
+	u, err := sess.readCPULoad(ctx)
 	if err != nil {
-		t.Fatalf("CPUUsage: %v", err)
+		t.Fatalf("cpuLoad: %v", err)
 	}
 	t.Logf("CPUUSAGE %d%% of a %d%% limit", u.Percent, u.Limit)
 	if u.Percent > 100 || u.Limit == 0 || u.Limit > 100 {
@@ -78,6 +78,6 @@ func TestHardwareCPUUsage(t *testing.T) {
 	var want int
 	fmt.Sscan(ref, &want)
 	if d := int(u.Percent) - want; d < -10 || d > 10 {
-		t.Errorf("CPUUsage %d%%, the PLC's TC_CpuUsage %d%%", u.Percent, want)
+		t.Errorf("cpuLoad %d%%, the PLC's TC_CpuUsage %d%%", u.Percent, want)
 	}
 }

@@ -399,9 +399,10 @@ func WithSymbolVersionReloadWindow(d time.Duration) SessionOption {
 }
 
 // WithOnSymbolVersionChanged registers a callback fired once per stale-cache
-// detection. The reason argument is one of the documented enumerated values
-// on Update.Reason (symbol-version-invalid, invalid-size, ...). Callback
-// runs in its own goroutine — do NOT block.
+// detection, and once per online change the PLC reports (ReasonOnlineChange).
+// The reason argument is one of the documented enumerated values on
+// Update.Reason (symbol-version-invalid, invalid-size, ...). Callback runs in
+// its own goroutine — do NOT block.
 //
 // Under SymbolVersionIgnore strategy this callback is the only signal for
 // symbol-removed events: the dead handle's user channel goes silent (no
@@ -524,9 +525,8 @@ func WithoutNotificationHeartbeat() SessionOption {
 	}
 }
 
-// WithTaskMonitor reads the PLC's real-time CPU load (Session.CPUUsage) and task
-// statistics (Session.TaskStats) every interval on the notification heartbeat
-// watcher. It logs a Warn when the CPU load reaches 90% of its configured limit,
+// WithTaskMonitor reads the PLC's real-time CPU load and the cycle and exceed
+// counters of its tasks every interval on the notification heartbeat watcher. It logs a Warn when the CPU load reaches 90% of its configured limit,
 // or a task overran its cycle or used more than 80% of it since the previous
 // reading. Off by default; it costs a few small reads per interval and needs the
 // heartbeat. Intervals under 10 s become 10 s.
@@ -536,9 +536,9 @@ func WithTaskMonitor(interval time.Duration) SessionOption {
 	}
 }
 
-// WithoutBatchHandleAcquisition resolves symbols one round-trip each instead of in
+// withoutBatchHandleAcquisition resolves symbols one round-trip each instead of in
 // SumReadWrite (0xF082) batches, for a device that accepts batches but misbehaves.
-func WithoutBatchHandleAcquisition() SessionOption {
+func withoutBatchHandleAcquisition() SessionOption {
 	return func(s *Session) {
 		s.batchHandlesDisabled = true
 	}

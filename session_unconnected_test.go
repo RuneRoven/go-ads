@@ -3,16 +3,16 @@ package ads
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
 
-// Every call that needs the PLC returns ErrDisconnected on a session that was
-// never connected, instead of dereferencing the missing client.
-func TestSession_CallsBeforeConnectReturnErrDisconnected(t *testing.T) {
-	ctx := context.Background()
+// sessionCalls is every public call that needs the PLC, each returning its error.
+// want is the sentinel every entry of a batch result must carry.
+func sessionCalls(ctx context.Context, want error) map[string]func(s *Session) error {
 	cfg := SlowDiscoveryConfig{}
-	calls := map[string]func(s *Session) error{
+	return map[string]func(s *Session) error{
 		"AddSymbolNotifications": func(s *Session) error {
 			// A batch reports per entry; every entry must carry the refusal.
 			res, err := s.AddSymbolNotifications(ctx, []NotificationConfig{{SymbolName: "MAIN.a"}, {SymbolName: "MAIN.b"}}, make(chan *Update, 1))
@@ -20,7 +20,7 @@ func TestSession_CallsBeforeConnectReturnErrDisconnected(t *testing.T) {
 				return err
 			}
 			for _, r := range res {
-				if !errors.Is(r.Skipped, ErrDisconnected) {
+				if !errors.Is(r.Skipped, want) {
 					return r.Skipped
 				}
 			}
@@ -48,7 +48,13 @@ func TestSession_CallsBeforeConnectReturnErrDisconnected(t *testing.T) {
 		"DeleteDeviceNotification":    func(s *Session) error { return s.DeleteDeviceNotification(ctx, 1) },
 		"SumDeleteDeviceNotification": func(s *Session) error { _, err := s.SumDeleteDeviceNotification(ctx, []uint32{1}); return err },
 	}
-	for name, call := range calls {
+}
+
+// Every call that needs the PLC returns ErrDisconnected on a session that was
+// never connected, instead of dereferencing the missing client.
+func TestSession_CallsBeforeConnectReturnErrDisconnected(t *testing.T) {
+	ctx := context.Background()
+	for name, call := range sessionCalls(ctx, ErrDisconnected) {
 		t.Run(name, func(t *testing.T) {
 			target, err := NewAMSAddress("127.0.0.1.1.1", 851)
 			if err != nil {
@@ -66,6 +72,36 @@ func TestSession_CallsBeforeConnectReturnErrDisconnected(t *testing.T) {
 			}()
 			if err := call(s); !errors.Is(err, ErrDisconnected) {
 				t.Errorf("err = %v, want ErrDisconnected", err)
+			}
+		})
+	}
+}
+
+// After Close every call fails at once with an error that is both
+// ErrDisconnected and ErrTransportClosed, not with a lookup failure.
+func TestSession_CallsAfterCloseReturnClosed(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	sess := newDialableTestSession(t, srv.host, srv.port, 5)
+	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	if err := sess.Reconnect(context.Background()); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	if err := sess.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+	ctx := context.Background()
+	calls := sessionCalls(ctx, ErrTransportClosed)
+	calls["Reconnect"] = func(s *Session) error { return s.Reconnect(ctx) }
+	calls["Connect"] = func(s *Session) error { return s.Connect(ctx) }
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			err := call(sess)
+			if !errors.Is(err, ErrDisconnected) || !errors.Is(err, ErrTransportClosed) {
+				t.Errorf("err = %v, want both ErrDisconnected and ErrTransportClosed", err)
+			}
+			if err != nil && strings.Contains(err.Error(), "not found") {
+				t.Errorf("err = %v, want no lookup failure in the message", err)
 			}
 		})
 	}

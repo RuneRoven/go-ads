@@ -21,7 +21,6 @@
 //	ADS_ROUTE_PASS    optional — paired with ADS_ROUTE_USER
 //	ADS_ROUTE_NAME    optional — route display name (default: go-ads-example)
 //	ADS_LOAD_SYMBOLS  "on" loads the whole symbol table at start (default: on demand)
-//	ADS_BATCH_HANDLES "off" resolves names one request at a time (default: batched)
 //
 // Session tuning (ADS_SILENCE_TIMEOUT, ADS_HEARTBEAT_RECOVERY, ADS_STATE_WATCH)
 // is described in README.md.
@@ -193,10 +192,6 @@ func runSessionDemo(ctx context.Context, logger *slog.Logger) error {
 	}
 	if o := stateWatchOption(); o != nil {
 		opts = append(opts, o)
-	}
-	if strings.EqualFold(os.Getenv("ADS_BATCH_HANDLES"), "off") {
-		opts = append(opts, ads.WithoutBatchHandleAcquisition())
-		fmt.Println("[session] batched handle acquisition off: one request per name")
 	}
 	if routeUser != "" {
 		opts = append(opts, ads.WithRoute(routeName, routeUser, routePass))

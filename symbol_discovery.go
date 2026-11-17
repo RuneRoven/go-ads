@@ -205,7 +205,8 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	// so records produced later while parsing or serialising them reach the
 	// caller's handler instead of stderr. See symbol.logger.
 	stampLoggerOnAll(symbols, sess.logger)
-	zeroOldSymbolHandles(sess.cache.symbols)
+	retired := retireHandles(sess.cache.symbols)
+	defer sess.releaseRetiredHandles(sess.client.Load(), retired)
 	sess.cache.symbols = symbols
 	sess.cache.symbolsFullyLoaded = true
 	sess.cache.onDemandSymbols = map[string]bool{}
@@ -558,7 +559,10 @@ func (c *Client) GetSymbolVersion(ctx context.Context) (uint8, error) {
 }
 
 // CheckSymbolVersion compares the current PLC symbol version against the stored version.
-// Returns true if the version has changed.
+// Returns true if the version has changed. It only reports: RefreshSymbols
+// reloads, and the session already watches the version on its own (heartbeat
+// and every ReadMultipleSymbols). The version does not move on an online
+// change; the session's online-change watch catches those.
 func (sess *Session) CheckSymbolVersion(ctx context.Context) (changed bool, err error) {
 	if err := sess.requireClient(); err != nil {
 		return false, err
@@ -593,23 +597,12 @@ func (sess *Session) RefreshSymbols(ctx context.Context) error {
 		return nil
 	}
 
-	// Collect handles under lock, then release without holding the lock
-	// to avoid deadlock (sess.Write does network I/O and waits for response).
+	// Released in the background, except those subscriptions were added with:
+	// releasing those ended the subscriptions.
 	sess.cache.lock.Lock()
-	var handleList []uint32
-	for _, symbol := range sess.cache.symbols {
-		if symbol.Handle != 0 {
-			handleList = append(handleList, symbol.Handle)
-			symbol.Handle = 0
-		}
-	}
+	retired := retireHandles(sess.cache.symbols)
 	sess.cache.lock.Unlock()
-
-	for _, h := range handleList {
-		if err := sess.client.Load().ReleaseHandle(ctx, h); err != nil {
-			sess.logger.Warn("failed to release symbol handle", "error", err, "handle", h)
-		}
-	}
+	sess.releaseRetiredHandles(sess.client.Load(), retired)
 
 	// Reload symbols
 	err = sess.loadSymbols(ctx)
@@ -679,7 +672,8 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	// so records produced later while parsing or serialising them reach the
 	// caller's handler instead of stderr. See symbol.logger.
 	stampLoggerOnAll(symbols, sess.logger)
-	zeroOldSymbolHandles(sess.cache.symbols)
+	retired := retireHandles(sess.cache.symbols)
+	defer sess.releaseRetiredHandles(sess.client.Load(), retired)
 	sess.cache.symbols = symbols
 	sess.cache.symbolListLoaded = true
 	// The list replaces a full table: its symbols have no children until datatypes load.

@@ -28,10 +28,21 @@ type plcTasks struct {
 
 // notifRequest is the part of a subscription the task checks look at.
 type notifRequest struct {
-	mode    TransMode
-	cycle   time.Duration
-	ctxMask uint8
-	name    string
+	mode     TransMode
+	cycle    time.Duration
+	maxDelay time.Duration
+	ctxMask  uint8
+	name     string
+}
+
+// subMsTask is the first-task cycle below which a maxDelay of 0 lost
+// subscriptions in tests.
+const subMsTask = time.Millisecond
+
+// dropsWithoutMaxDelay reports whether r is the shape the PLC deleted by itself
+// after about a second when its first task ran faster than subMsTask.
+func dropsWithoutMaxDelay(r notifRequest) bool {
+	return isStandardMode(r.mode) && r.maxDelay == 0 && r.cycle < subMsTask
 }
 
 func isStandardMode(m TransMode) bool {
@@ -67,8 +78,11 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 	if first.cycle == 0 {
 		return
 	}
-	var slow, repeat, ignored []notifRequest
+	var slow, repeat, ignored, unbuffered []notifRequest
 	for _, r := range reqs {
+		if first.cycle < subMsTask && dropsWithoutMaxDelay(r) {
+			unbuffered = append(unbuffered, r)
+		}
 		switch {
 		case isStandardMode(r.mode) && r.cycle > 0 && r.cycle < first.cycle:
 			slow = append(slow, r)
@@ -102,6 +116,13 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 			"symbol", r.name, "affectedSubscriptions", len(repeat),
 			"detail", "use ServerOnChange, a CycleTime of at least the writing task's cycle, or ServerCycle2 to sample at the end of that task's cycle")
 	}
+	if len(unbuffered) > 0 && sess.warnOnce("unbuffered") {
+		r := unbuffered[0]
+		sess.logger.Warn("subscriptions with maxDelay 0 on a PLC whose first task runs faster than 1 ms may stop",
+			"firstTask", first.name, "firstTaskCycle", first.cycle, "cycleTime", r.cycle,
+			"symbol", r.name, "affectedSubscriptions", len(unbuffered),
+			"detail", "in tests the PLC delivered for about a second and then deleted such subscriptions itself; a maxDelay of 10 ms or more kept every sample")
+	}
 	if len(ignored) > 0 && sess.warnOnce("ignored") {
 		r := ignored[0]
 		owner := task(int(r.ctxMask) + 1)
@@ -112,10 +133,11 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 	}
 }
 
-// needsTaskTable reports whether a request can trigger any of the cycle checks,
-// so the common case (cycle 0, default task) costs no extra requests.
+// needsTaskTable reports whether a request can trigger any of the cycle checks.
+// The table is read once per connection; a request with a maxDelay and a cycle
+// of at least the first task's never reads it.
 func needsTaskTable(r notifRequest) bool {
-	return (isStandardMode(r.mode) && r.cycle > 0) || r.ctxMask != 0
+	return (isStandardMode(r.mode) && r.cycle > 0) || r.ctxMask != 0 || dropsWithoutMaxDelay(r)
 }
 
 // warnOncePerConnection is warnOnce for callers that do not hold plcTasksMu.
