@@ -942,6 +942,10 @@ func newWiredTestSession(t *testing.T, srv *scriptableServer, opts ...SessionOpt
 	for _, opt := range opts {
 		opt(sess)
 	}
+	// The client is dialled above, so options meant for it must be copied over.
+	if sess.requestTimeout > 0 {
+		c.requestTimeout = sess.requestTimeout
+	}
 	t.Cleanup(func() {
 		sess.markClosed() // see the note above the Client cleanup
 		sess.heartbeatWG.Wait()

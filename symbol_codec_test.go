@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 	"unicode/utf16"
 )
 
@@ -50,14 +49,13 @@ func TestParse_HappyPath_INT(t *testing.T) {
 }
 
 // A change decoded straight after the previous sample must be stored and
-// returned. updateValue used to skip values arriving within MinUpdateInterval
-// of the last one, so a notification carried the value it was replacing.
+// returned. updateValue once skipped values arriving within 50 ms of the last
+// one, so a notification carried the value it was replacing.
 func TestParse_BackToBackChangesAreNotDropped(t *testing.T) {
 	sym := &symbol{
-		Name:              "x",
-		DataType:          "UDINT",
-		Length:            4,
-		MinUpdateInterval: time.Hour, // far longer than the gap between parses
+		Name:     "x",
+		DataType: "UDINT",
+		Length:   4,
 	}
 	for _, want := range []uint32{1, 100002, 7} {
 		data := binary.LittleEndian.AppendUint32(nil, want)

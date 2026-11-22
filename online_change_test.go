@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,9 @@ type fakeCounterPLC struct {
 	dels        []uint32
 	nextID      uint32
 	counterAdds atomic.Int32
+	// initialValues is how many more user adds get an initial value, as a real
+	// PLC sends right after each add; 0 (the default) sends none.
+	initialValues atomic.Int64
 }
 
 func newFakeCounterPLC(t *testing.T, srv *scriptableServer, names ...string) *fakeCounterPLC {
@@ -45,6 +49,17 @@ func newFakeCounterPLC(t *testing.T, srv *scriptableServer, names ...string) *fa
 		defer f.mu.Unlock()
 		f.adds = append(f.adds, req)
 		f.nextID++
+		heartbeat := Group(req.Group) == GroupSymbolVersion // not counted against initialValues
+		if !heartbeat && f.initialValues.Add(-1) >= 0 {
+			// After the add's response, as on a real PLC.
+			h := f.nextID
+			go func() {
+				time.Sleep(5 * time.Millisecond)
+				f.srv.pushNotification(buildNotificationPacket(h, 133_000_000_000_000_000, make([]byte, 4)))
+			}()
+		} else if !heartbeat {
+			f.initialValues.Store(0)
+		}
 		return addNotifResponse{Handle: f.nextID, Error: ReturnCodeNoErrors}
 	})
 	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
@@ -201,6 +216,25 @@ func TestOnlineChange_PLCWithoutCounterWarnsOnce(t *testing.T) {
 	}
 	if warns != 1 {
 		t.Errorf("%d warnings about the missing counter, want 1", warns)
+	}
+}
+
+// Each name looked up that the PLC does not have is an error in its event log,
+// so a TwinCAT 2 runtime is asked for its own counter first.
+func TestOnlineChangeCounterOrder(t *testing.T) {
+	tc3, tc2 := onlineChangeCounters[0], onlineChangeCounters[1]
+	for _, tc := range []struct {
+		port uint16
+		want []string
+	}{
+		{851, []string{tc3, tc2}},
+		{852, []string{tc3, tc2}},
+		{801, []string{tc2, tc3}},
+		{811, []string{tc2, tc3}},
+	} {
+		if got := onlineChangeCounterOrder(tc.port); !slices.Equal(got, tc.want) {
+			t.Errorf("port %d: order %v, want %v", tc.port, got, tc.want)
+		}
 	}
 }
 
@@ -541,7 +575,7 @@ func TestOnlineChange_HeartbeatRecoveryRegistersTheCounterAgain(t *testing.T) {
 	}
 	sess.watchOnlineChanges(context.Background())
 
-	if outcome := sess.recoverDeadSubscriptions(); outcome != recoveryDone {
+	if outcome := sess.recoverDeadSubscriptions(recoverAll); outcome != recoveryDone {
 		t.Fatalf("recovery outcome %v", outcome)
 	}
 	if n := f.counterAdds.Load(); n != 2 {

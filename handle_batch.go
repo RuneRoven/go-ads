@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // Bounds on one 0xF082 request; small enough for the weakest supported device.
@@ -322,6 +323,7 @@ func (sess *Session) prefetchLoaded(ctx context.Context, c *Client, gen uint64, 
 		sess.logger.Debug("batch handle acquisition incomplete, the rest resolve one by one",
 			"resolved", len(results), "requested", len(want), "error", err)
 	}
+	results = sess.retryHandlePoolRefusal(ctx, c, want, results)
 	var orphans []uint32
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
@@ -382,17 +384,132 @@ func (sess *Session) prefetchUnknown(ctx context.Context, c *Client, gen uint64,
 	return orphans
 }
 
+// releaseHandlesOneByOne is releaseHandles on a PLC without SumWrite.
+func (c *Client) releaseHandlesOneByOne(ctx context.Context, handles []uint32) (int, error) {
+	released := 0
+	for _, h := range handles {
+		err := c.ReleaseHandle(ctx, h)
+		if isUnservedError(err) || isTransportDead(err) {
+			return released, err
+		}
+		if err == nil {
+			released++
+		}
+	}
+	return released, nil
+}
+
+// handlePoolRetryWait is how long a refused burst waits before asking again: a
+// freshly started PLC grows its handle pool while it refuses.
+const handlePoolRetryWait = 100 * time.Millisecond
+
+// retryHandlePoolRefusal asks once more, in a batch, for the names a PLC refused
+// because its handle pool was full. A fresh PLC gives out ~2000 (TwinCAT 3) or
+// 8343 (TwinCAT 2) handles, refuses the rest of a burst while the pool grows,
+// and logs each refusal in its event log. The refusal is 0x716, or on a CX7000
+// 0x710 "symbol not found" for every name from that point on; all of these
+// names are in the symbol table. A single missing name is not retried.
+func (sess *Session) retryHandlePoolRefusal(ctx context.Context, c *Client, want []string, results []handleResult) []handleResult {
+	first := -1
+	full := false
+	for i, r := range results {
+		switch r.Error {
+		case ReturnCodeDeviceNoMoreHandles:
+			full = true
+			if first < 0 {
+				first = i
+			}
+		case ReturnCodeDeviceSymbolNoFound:
+			if first < 0 {
+				first = i
+			}
+		default:
+			if first >= 0 && !full {
+				first = -1 // a name refused before one that resolved: missing, not a full pool
+			}
+		}
+	}
+	if first < 0 || len(results) < len(want) || (!full && len(results)-first < 2) {
+		return results
+	}
+	select {
+	case <-ctx.Done():
+		return results
+	case <-time.After(handlePoolRetryWait):
+	}
+	retry, err := c.getHandlesByName(ctx, want[first:])
+	sess.logger.Debug("the PLC refused a burst of handles while its pool grew; asked again",
+		"refused", len(results)-first, "resolvedNow", countHandles(retry), "error", err)
+	for i, r := range retry {
+		results[first+i] = r
+	}
+	return results
+}
+
+func countHandles(rs []handleResult) int {
+	n := 0
+	for _, r := range rs {
+		if r.Error == ReturnCodeNoErrors && r.Handle != 0 {
+			n++
+		}
+	}
+	return n
+}
+
 // releaseBatchOrphans gives back handles a batch took but nobody kept; never on a
 // replaced connection, where the numbers may already belong to someone else.
 func (sess *Session) releaseBatchOrphans(ctx context.Context, c *Client, orphans []uint32) {
 	if len(orphans) == 0 || sess.client.Load() != c {
 		return
 	}
-	for _, h := range orphans {
-		if err := c.ReleaseHandle(ctx, h); err != nil {
-			sess.logger.Warn("failed to release orphan symbol handle from batch", "handle", h, "error", err)
+	if n, err := c.releaseHandles(ctx, orphans); err != nil || n < len(orphans) {
+		sess.logger.Warn("failed to release orphan symbol handles from batch",
+			"released", n, "orphans", len(orphans), "error", err)
+	}
+}
+
+// releaseHandles gives handles back in sum writes of up to maxHandleBatch, one
+// request per batch rather than per handle (5000 single releases took a Close
+// 30-50 s). On a PLC without sum writes it releases one by one. Either way it
+// stops at the first request the PLC does not answer, so a dead PLC costs one
+// timeout, and returns how many the PLC confirmed.
+func (c *Client) releaseHandles(ctx context.Context, handles []uint32) (int, error) {
+	if c.sumReleaseRefused.Load() {
+		return c.releaseHandlesOneByOne(ctx, handles)
+	}
+	released := 0
+	for start := 0; start < len(handles); start += maxHandleBatch {
+		chunk := handles[start:min(start+maxHandleBatch, len(handles))]
+		reqs := make([]SumWriteRequest, len(chunk))
+		for i, h := range chunk {
+			reqs[i] = SumWriteRequest{Group: uint32(GroupSymbolReleaseHandle), Data: binary.LittleEndian.AppendUint32(nil, h)}
+		}
+		res, err := c.sumWriteBatch(ctx, reqs)
+		if errors.Is(err, errSumWriteUnsupported) {
+			n, err := c.releaseHandlesOneByOne(ctx, handles[start:])
+			return released + n, err
+		}
+		if err != nil {
+			return released, err
+		}
+		var refusedHere []uint32
+		for i, r := range res {
+			switch r.Error {
+			case ReturnCodeNoErrors:
+				released++
+			case ReturnCodeDeviceInvalidGroup, ReturnCodeDeviceServiceNotSupported:
+				refusedHere = append(refusedHere, chunk[i])
+			default: // e.g. an invalid handle: the PLC's answer for that handle
+			}
+		}
+		if len(refusedHere) > 0 {
+			c.sumReleaseRefused.Store(true)
+			rest := append(refusedHere, handles[start+len(chunk):]...)
+			n, err := c.releaseHandlesOneByOne(ctx, rest)
+			return released + n, err
 		}
 	}
+	return released, nil
 }
 
 // infoByName reads each name's symbol entry (0xF009) in bounded SumReadWrite

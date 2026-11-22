@@ -217,6 +217,9 @@ type Client struct {
 	tx *transport
 
 	capabilities capabilities
+	// sumReleaseRefused is set when this PLC's SumWrite refuses handle releases
+	// inside it (0x701/0x702 per item, a TwinCAT 2 seen): release one by one.
+	sumReleaseRefused atomic.Bool
 
 	// notify is invoked from recvWorker when a DeviceNotification packet
 	// arrives. nil means raw Client (no dispatch). Session installs a

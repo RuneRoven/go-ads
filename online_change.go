@@ -22,6 +22,17 @@ var onlineChangeCounters = []string{
 	".SYSTEMINFO.ONLINECHANGECOUNT",
 }
 
+// onlineChangeCounterOrder puts the counter of the target's TwinCAT version
+// first. Every name the PLC does not have is logged as an error in its event
+// log, so asking a TwinCAT 2 runtime (ports 800-849) for the TwinCAT 3 name
+// first left one on every connection.
+func onlineChangeCounterOrder(port uint16) []string {
+	if port >= 800 && port < 850 {
+		return []string{onlineChangeCounters[1], onlineChangeCounters[0]}
+	}
+	return onlineChangeCounters
+}
+
 // defaultOnlineChangeRecheck is how often a PLC without a counter has the
 // symbols in use checked; 0 turns the check off.
 const defaultOnlineChangeRecheck = time.Minute
@@ -85,7 +96,7 @@ func (sess *Session) watchOnlineChanges(ctx context.Context) {
 	if c == nil {
 		return
 	}
-	for _, name := range onlineChangeCounters {
+	for _, name := range onlineChangeCounterOrder(c.target.Port) {
 		sym, err := c.GetSymbolInfoByName(ctx, name)
 		if errors.Is(err, ReturnCodeDeviceSymbolNoFound) {
 			continue

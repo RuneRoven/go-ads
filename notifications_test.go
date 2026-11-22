@@ -1395,6 +1395,10 @@ const (
 	warnRepeat  = "most samples repeat the previous value"
 	warnIgnored = "ignore the CycleTime"
 	warnSubMs   = "maxDelay 0"
+
+	warnFastLongDelay = "sample faster than the first task with a long MaxDelay"
+	warnUnbatchedFast = "MaxDelay 0 at fast cycles"
+	warnOnChangeLoad  = "on-change subscriptions are checked every first-task cycle"
 )
 
 // Each cycle the PLC's tasks cannot honour is warned about once per connection.
@@ -1813,13 +1817,49 @@ func TestAddSymbolNotifications_InContextFallbackWarnsOncePerSession(t *testing.
 
 	var warns []logRecord
 	for _, r := range logs.root().records {
-		if strings.Contains(r.Message, "InContext mode not available") && r.Level >= slog.LevelWarn {
+		if strings.Contains(r.Message, "in-context mode not possible") && r.Level >= slog.LevelWarn {
 			warns = append(warns, r)
 		}
 	}
 	if len(warns) != 1 || warns[0].Attrs["symbols"] != "2" {
 		t.Errorf("InContext warnings %+v, want one with symbols=2", warns)
 	}
+}
+
+// A global whose CycleTime matches no task stays in the plain mode, and the
+// warning names the task cycles that would have worked.
+func TestAddSymbolNotifications_InContextFallbackNamesTaskCycles(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+		resp := make([]sumNotifResponse, len(req)/24)
+		for i := range resp {
+			resp[i] = sumNotifResponse{Handle: 0x1001 + uint32(i), Error: ReturnCodeNoErrors}
+		}
+		return buildSumAddNotifPayload(resp)
+	})
+	logs := &testLogHandler{}
+	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithLogger(slog.New(logs)))
+	seedTasks(sess, c, map[int]plcTask{
+		1: {exists: true, name: "Fast", cycle: time.Millisecond},
+		2: {exists: true, name: "PlcTask", cycle: 10 * time.Millisecond},
+		3: {exists: false},
+	})
+	seedContextSymbol(sess, "GVL.a", 0)
+	cfgs := []NotificationConfig{{SymbolName: "GVL.a", TransmissionMode: TransModeServerOnChange2, CycleTime: 5 * time.Millisecond}}
+	if _, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 1)); err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+
+	for _, r := range logs.root().records {
+		if strings.Contains(r.Message, "in-context mode not possible") && r.Level >= slog.LevelWarn {
+			if got := r.Attrs["taskCycles"]; got != "[1ms 10ms]" {
+				t.Errorf("taskCycles = %q, want [1ms 10ms]", got)
+			}
+			return
+		}
+	}
+	t.Error("no warning that the in-context mode fell back")
 }
 
 // The largest symbols of a batch are registered first: a TwinCAT 2 PLC that
@@ -1868,5 +1908,54 @@ func TestAddSymbolNotifications_LargestFirst(t *testing.T) {
 		if r.Skipped != nil || !ok || e.Sym.FullName != names[i] {
 			t.Errorf("result %d = %+v, want the handle of %s", i, r, names[i])
 		}
+	}
+}
+
+// Combinations that overloaded TwinCAT 3 PLCs in tests are warned about once per
+// connection at subscribe, with the projected rate; ordinary settings are not.
+func TestCheckNotificationCycles_WarnsAboutOverloadingCombinations(t *testing.T) {
+	ms := time.Millisecond
+	fast := map[int]plcTask{1: {exists: true, name: "SoakTask", cycle: ms}}
+	many := func(n int, r notifRequest) []notifRequest {
+		out := make([]notifRequest, n)
+		for i := range out {
+			out[i] = r
+			out[i].name = fmt.Sprintf("MAIN.v%d", i)
+		}
+		return out
+	}
+	cases := []struct {
+		name string
+		reqs []notifRequest
+		want string // "" = none of the three
+	}{
+		{name: "CycleTime 0 with a long MaxDelay", reqs: many(60, notifRequest{mode: TransModeServerCycle, maxDelay: 100 * ms}), want: warnFastLongDelay},
+		{name: "few CycleTime 0 with a long MaxDelay", reqs: many(20, notifRequest{mode: TransModeServerCycle, maxDelay: 100 * ms})},
+		{name: "MaxDelay 0 at 10 ms", reqs: many(150, notifRequest{mode: TransModeServerCycle, cycle: 10 * ms}), want: warnUnbatchedFast},
+		{name: "MaxDelay 0 at 100 ms", reqs: many(150, notifRequest{mode: TransModeServerCycle, cycle: 100 * ms})},
+		{name: "many on-change on a 1 ms first task", reqs: many(250, notifRequest{mode: TransModeServerOnChange, cycle: 100 * ms, maxDelay: 100 * ms}), want: warnOnChangeLoad},
+		{name: "default benthos settings", reqs: many(150, notifRequest{mode: TransModeServerCycle, cycle: 100 * ms, maxDelay: 100 * ms})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+			var buf bytes.Buffer
+			sess.logger = slog.New(slog.NewTextHandler(&buf, nil))
+			seedTasks(sess, c, fast)
+			sess.checkNotificationCycles(context.Background(), tc.reqs)
+			sess.checkNotificationCycles(context.Background(), tc.reqs) // once per connection
+			log := buf.String()
+			for _, w := range []string{warnFastLongDelay, warnUnbatchedFast, warnOnChangeLoad} {
+				want := 0
+				if w == tc.want {
+					want = 1
+				}
+				if got := strings.Count(log, w); got != want {
+					t.Errorf("%q logged %d times, want %d; log: %s", w, got, want, log)
+				}
+			}
+		})
 	}
 }

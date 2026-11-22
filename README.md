@@ -556,6 +556,18 @@ The library actively prevents PLC notification-handle accumulation
 No user action needed; the strategies fire automatically. Documented
 in detail in [IMPLEMENTATION.md → Notification handle hygiene](IMPLEMENTATION.md#notification-handle-hygiene).
 
+Symbol handles, which reads, writes and subscriptions use, go back to the PLC in sum writes of
+up to 256 when a session closes or the symbol table is replaced. A TwinCAT 2.10 system refuses
+handle releases inside a sum command, so there they go one by one. Beckhoff requires TwinCAT 2.11
+build 1550 for releasing handles in a sum command.
+
+A PLC hands out handles from a pool that grows on demand. After a restart, the pool holds about
+2000 handles on TwinCAT 3 and 8343 on TwinCAT 2. A batch that runs past it is partly refused while
+the pool grows: 0x716, or 0x710 "symbol not found" on a CX7000. The library asks for the refused
+names again in one batch. The PLC logs each refusal in its event log ("AdsParseSymbol no more
+handles!"), once per growth step until the next restart. Beckhoff recommends at most 550
+notifications per device, far below the pool.
+
 ## Limitations
 
 ### One Session per source IP per target PLC
@@ -614,7 +626,11 @@ On TwinCAT 3, ServerCycle and ServerOnChange are checked in the PLC's first task
 - Its cycle is the fastest delivery. For 1 ms, the 1 ms task must be the first task: give it the highest priority, then rebuild and download the PLC project. The order is fixed at build time; check `_TaskInfo[1].TaskName`.
 - If that task is disabled, no notification arrives at all, although subscribing succeeds.
 
-ServerCycle2 and ServerOnChange2 are checked in the task that owns the variable and ignore the CycleTime: a 1 ms task delivers every 1 ms even when 100 ms was requested. Beckhoff advises against them "in the default case". A symbol without a task context falls back to the standard modes. Details in [PROTOCOL.md, Transmission Modes](PROTOCOL.md#transmission-modes).
+ServerCycle2 and ServerOnChange2 are checked in the task that owns the variable and ignore the CycleTime: a 1 ms task delivers every 1 ms even when 100 ms was requested. Beckhoff advises against them "in the default case". Details in [PROTOCOL.md, Transmission Modes](PROTOCOL.md#transmission-modes).
+
+Global variables report no owning task. For them, the CycleTime of an in-context mode picks the task whose cycle is exactly that CycleTime. The library logs the chosen task at Info, once per task and connection. When no task has that cycle, or the CycleTime is 0, the subscription uses the standard mode with the requested CycleTime. The library logs a warning whose `taskCycles` lists the cycle times that would select a task. TwinCAT 2 reports no task contexts, so it always uses the standard modes.
+
+This matters when the first task is fast. The standard modes are checked in the first task. On a CX8190 with a 1 ms first task, 1000 on-change subscriptions at 100 ms stopped within seconds. The same 1000 with ServerOnChange2 and a CycleTime of 10 ms ran in the 10 ms task. They delivered 100,000 samples/s for 5 minutes. With in-context modes, each variable can deliver once per cycle of that task, so a value that changes every cycle sends ten times what a 100 ms CycleTime would.
 
 #### PLC capacity
 
@@ -646,6 +662,16 @@ Measured on four PLCs (TwinCAT 2.10, TwinCAT 2.11, CX8190 and CX7000 with TwinCA
 | 751 (with structs) | ServerCycle, 100 ms | Clean on three; the CX7000 is past its capacity. |
 | 751 (with structs) | ServerOnChange, 100 ms | TwinCAT 2.10, 2.11 and the CX7000 reached a state where they accepted every subscription and sent nothing. Neither waiting nor re-subscribing ended it. |
 
+One `ReadMultipleSymbols` of many symbols, back to back over Wi-Fi (polls on cable are faster). No errors; PLC CPU rose by at most a few points:
+
+| Symbols | CX8190 | CX7000 | TwinCAT 2.11 | TwinCAT 2.10 |
+|---|---|---|---|---|
+| 1000 | 16 ms | 34 ms | 12 ms | 17 ms |
+| 2500 | 29 ms | 84 ms | 16 ms | 36 ms |
+| 5000 | 47 ms | 166 ms | 24 ms | 74 ms |
+
+The same sum read without decoding the values took 0-20 % less, so the time is the PLC's and the link's. A read per symbol (`ReadFromSymbol` in a loop) costs one round trip each, 6-10 ms over Wi-Fi: 100 symbols take about a second.
+
 For many symbols:
 
 - Poll, at 100 ms or slower, or every 500 ms or slower on a small CPU such as the CX7000.
@@ -662,7 +688,8 @@ For many symbols:
 | A cyclic subscription (ServerCycle, ServerCycle2) stops while the heartbeat continues | its silence for more than ten cycles and the recovery window | re-subscribe only that subscription |
 | Connection drop or network outage | transport error or heartbeat silence | reconnect, then re-subscribe |
 | A re-subscribe is refused, or the PLC loses the subscriptions again soon after | recovery counts as successful only after two healthy windows | the silence is then checked with the heartbeat alone, one Add per check; everything is re-subscribed once beats flow again. Re-subscribes that hold only briefly back off from 10 s, doubling to 30 s, or to 5 min on a PLC without sum commands (TwinCAT 2.10), where each attempt is one request per subscription; after three in a row, one Error says the PLC cannot carry the load |
-| An on-change subscription (ServerOnChange, ServerOnChange2) stops while the heartbeat continues | **not detected**: its silence can be legitimate | none |
+| After an overload, the PLC drops everything again | heartbeat silence after a recovery | re-subscribe in steps of 10, doubling to 100. A step holds only if the beat, the router and the older subscriptions' rate stay healthy; otherwise it is taken back. After a collapse, half of what collapsed is restored, and later retries stay at or below 80 % of the lowest level that collapsed, never climbing back for this connection. One Error gives the numbers |
+| An on-change subscription (ServerOnChange, ServerOnChange2) stops while the heartbeat continues | **not detected**: its silence can be legitimate. An overloaded PLC can keep serving a few subscriptions at its limit and starve the rest after their first value (a CX8190 served 35-100 of 1000 on a 1 ms first task) | none |
 
 The per-subscription checks and the warnings below run on the heartbeat watcher; a session started with `WithoutNotificationHeartbeat()` has none of them.
 
@@ -674,14 +701,21 @@ Each is logged once per connection, unless the table says once per session.
 |---|---|---|
 | `notifications cannot arrive faster than the PLC's first task` | the CycleTime is shorter than the first task's cycle | make the fast task the first task, or accept the slower rate |
 | `ServerCycle samples faster than the task that writes the variable` | most samples repeat the previous value, with fresh timestamps | use ServerOnChange, a CycleTime of at least the writing task's cycle, or ServerCycle2 |
+| `subscriptions that sample faster than the first task with a long MaxDelay can fill the PLC's router` (TwinCAT 3, once per connection) | CycleTime 0 or below the first task's cycle, MaxDelay of 100 ms or more, projected 50,000 samples/s or more | a CycleTime of at least the first task's, a MaxDelay of 20 ms or less, or fewer subscriptions |
+| `MaxDelay 0 at fast cycles sends one message per sample; smaller PLCs drop such subscriptions` (TwinCAT 3, once per connection) | MaxDelay 0 at cycles of 10 ms or less, projected 10,000 samples/s or more | set a MaxDelay; 20 ms gave a CX7000 eight times the subscriptions |
+| `on-change subscriptions are checked every first-task cycle; this many can overload the PLC` (TwinCAT 3, once per connection) | on-change subscriptions times first-task cycles per second reach 200,000 | a slower first task, fewer subscriptions, or polling |
 | `subscriptions with maxDelay 0 on a PLC whose first task runs faster than 1 ms may stop` (TwinCAT 3) | in tests the PLC deleted such subscriptions itself after about a second | set a maxDelay of 10 ms or more |
 | `in-context notifications ignore the CycleTime` | ServerCycle2/ServerOnChange2 deliver at the owning task's cycle | use ServerCycle/ServerOnChange for a slower rate |
+| `in-context mode not possible for this symbol` / `for some symbols` | a global with no task whose cycle equals its CycleTime, or TwinCAT 2: the standard mode is used with the requested CycleTime | set the CycleTime to one of the `taskCycles` to use that task |
 | `notifications arrive far slower than their cycle; the PLC is not keeping up` | cyclic subscriptions delivered more than three times slower than expected over 30 s | fewer subscriptions, longer cycle times, structs instead of members |
 | `the PLC's AMS router mailbox is full` | the PLC refused a request because its router queue is full | reduce the notification load; a small PLC may need a runtime restart |
 | `cyclic subscriptions stopped delivering while the heartbeat continues` | the PLC dropped single cyclic subscriptions; they are re-subscribed | same as for slow delivery |
 | `the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load` (Error) | three recoveries in a row lost the subscriptions again; retries back off up to 5 minutes | fewer notifications, structs instead of members, a longer CycleTime, or polling |
+| `not subscribing: the PLC answered neither of two router reads` (Error) | before each chunk of a subscribe the router is read; when two reads in a row get no answer within the request timeout (`WithRequestTimeout`, default 5 s), the PLC is overloaded or unreachable, and the rest are skipped with `ErrRouterUnresponsive`. One lost answer is retried | subscribe again once the PLC answers; fewer notifications if it recurs |
 | `the PLC router will have less than a quarter of its memory free after this subscribe` (once per session) | the router is filling up | fewer notifications, structs instead of members, or polling |
 | `not subscribing all of these: the PLC router would be left with less than its reserve` (Error, every time) | some subscriptions were not sent; they carry `ErrRouterMemoryLow` | as above; on TwinCAT 2 do not raise the load further |
+| `the PLC router is nearly full while subscriptions run` (Error, once per connection) | read every 10 s on the heartbeat: notifications the PLC cannot send pile up in its router | fewer subscriptions, a MaxDelay, no CycleTime 0, or poll; on TwinCAT 2 a full router stopped the runtime |
+| `the PLC router has less than a quarter of its memory free while subscriptions run`, `the PLC router's free memory is falling fast while subscriptions run` (Warn, once per connection) | the router is filling up; falling fast means more than a quarter within a minute | as above |
 | `this PLC has no online-change counter` (once per session) | online changes that change a type are only found by the check every minute | add TcSystem.lib to the TwinCAT 2 project, or load changes with a full download |
 | `symbols changed on the PLC without an online-change signal` | the check every minute found changed symbols and re-subscribed them; values before may have been wrong | as above |
 | `InContext mode not available for some symbols` (once per session, with the count) | ServerCycle2/ServerOnChange2 asked for symbols without a task context; they use the standard mode | use ServerCycle/ServerOnChange for those symbols |

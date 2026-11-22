@@ -477,17 +477,19 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 		return 0, fmt.Errorf("notification for %q: %w", symbolName, err)
 	}
 
-	actualMode, cycleField := notificationCycleField(transMode, symbol.ContextMask, cycleTime)
+	actualMode, cycleField, ctxNo := sess.inContextField(ctx, transMode, symbol.ContextMask, cycleTime)
 	if actualMode != transMode {
-		sess.logger.Log(ctx, sess.repeats.level("inContextFallback"), "InContext mode not available for symbol (ContextMask=0), falling back",
+		sess.logger.Log(ctx, sess.repeats.level("inContextFallback"), inContextFallbackMsg,
 			"symbol", symbolName,
 			"requested", transMode.String(),
 			"using", actualMode.String(),
-			"flags", fmt.Sprintf("0x%04X", uint32(symbol.Flags)))
+			"cycleTime", cycleTime,
+			"taskCycles", sess.taskCycles(ctx))
 	}
-	sess.checkNotificationCycles(ctx, []notifRequest{{mode: actualMode, cycle: cycleTime, maxDelay: maxDelay, ctxMask: symbol.ContextMask, name: symbolName}})
-	if sess.routerBudget(ctx, []SumNotificationRequest{{Length: symbol.Length, TransmissionMode: actualMode, MaxDelay: maxDelay, CycleTime: cycleField}}) == 0 {
-		return 0, fmt.Errorf("notification for %q: %w", symbolName, ErrRouterMemoryLow)
+	sess.noteInContextTask(ctx, symbolName, symbol.ContextMask, actualMode, ctxNo)
+	sess.checkNotificationCycles(ctx, []notifRequest{{mode: actualMode, cycle: cycleTime, maxDelay: maxDelay, ctxMask: ctxNo, name: symbolName}})
+	if keep, why := sess.routerBudget(ctx, []SumNotificationRequest{{Length: symbol.Length, TransmissionMode: actualMode, MaxDelay: maxDelay, CycleTime: cycleField}}); keep == 0 {
+		return 0, fmt.Errorf("notification for %q: %w", symbolName, why)
 	}
 
 	// Open the subscribe window BEFORE the RPC: the PLC-side handle exists as
@@ -555,7 +557,7 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 	}
 	// Before notifications.lock: it may wait for a task-table read in flight, and
 	// every incoming sample needs that lock.
-	expected := sess.expectedInterval(notifRequest{mode: actualMode, cycle: cycleTime, ctxMask: fresh.ContextMask})
+	expected := sess.expectedInterval(notifRequest{mode: actualMode, cycle: cycleTime, ctxMask: ctxNo})
 	// Re-check under notifications.lock to defend the channel/duplicate invariants
 	// against concurrent callers that passed the pre-check while we were
 	// doing the PLC roundtrip. On mismatch, release the just-acquired PLC handle.
@@ -826,20 +828,21 @@ func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []N
 		}
 		infos = append(infos, symbolInfo{configIndex: i, config: cfg, symbol: symbol})
 
-		actualMode, cycleField := notificationCycleField(cfg.TransmissionMode, symbol.ContextMask, cfg.CycleTime)
+		actualMode, cycleField, ctxNo := sess.inContextField(ctx, cfg.TransmissionMode, symbol.ContextMask, cfg.CycleTime)
 		if actualMode != cfg.TransmissionMode {
 			if fallbacks == 0 {
 				firstFallback = cfg.SymbolName
 			}
 			fallbacks++
-			sess.logger.Debug("InContext mode not available for symbol (ContextMask=0), falling back",
+			sess.logger.Debug(inContextFallbackMsg,
 				"symbol", cfg.SymbolName,
 				"requested", cfg.TransmissionMode.String(),
 				"using", actualMode.String(),
-				"flags", fmt.Sprintf("0x%04X", uint32(symbol.Flags)))
+				"cycleTime", cfg.CycleTime)
 		}
+		sess.noteInContextTask(ctx, cfg.SymbolName, symbol.ContextMask, actualMode, ctxNo)
 
-		checks = append(checks, notifRequest{mode: actualMode, cycle: cfg.CycleTime, maxDelay: cfg.MaxDelay, ctxMask: symbol.ContextMask, name: cfg.SymbolName})
+		checks = append(checks, notifRequest{mode: actualMode, cycle: cfg.CycleTime, maxDelay: cfg.MaxDelay, ctxMask: ctxNo, name: cfg.SymbolName})
 		requests = append(requests, SumNotificationRequest{
 			Group:            uint32(GroupSymbolValueByHandle),
 			Offset:           symbol.Handle,
@@ -852,15 +855,15 @@ func (sess *Session) addSymbolNotificationChunk(ctx context.Context, configs []N
 
 	if fallbacks > 0 {
 		sess.logger.Log(ctx, sess.repeats.level("inContextFallback"),
-			"InContext mode not available for some symbols (ContextMask=0), falling back to the plain mode; each symbol is logged at Debug",
-			"symbols", fallbacks, "first", firstFallback)
+			"in-context mode not possible for some symbols, falling back to the plain mode: they have no task context and no task runs at their CycleTime; taskCycles lists the CycleTimes that select a task, each symbol is logged at Debug",
+			"symbols", fallbacks, "first", firstFallback, "taskCycles", sess.taskCycles(ctx))
 	}
 	if len(requests) == 0 {
 		return results, nil
 	}
-	if keep := sess.routerBudget(ctx, requests); keep < len(requests) {
+	if keep, why := sess.routerBudget(ctx, requests); keep < len(requests) {
 		for _, info := range infos[keep:] {
-			results[info.configIndex].Skipped = fmt.Errorf("symbol %q: %w", info.config.SymbolName, ErrRouterMemoryLow)
+			results[info.configIndex].Skipped = fmt.Errorf("symbol %q: %w", info.config.SymbolName, why)
 		}
 		infos, requests, checks = infos[:keep], requests[:keep], checks[:keep]
 		if keep == 0 {
@@ -1082,8 +1085,8 @@ func (sess *Session) commitNotification(cfg NotificationConfig, handle uint32, c
 	// every incoming sample needs that lock.
 	var expected time.Duration
 	if fresh != nil {
-		mode, _ := notificationCycleField(cfg.TransmissionMode, fresh.ContextMask, cfg.CycleTime)
-		expected = sess.expectedInterval(notifRequest{mode: mode, cycle: cfg.CycleTime, ctxMask: fresh.ContextMask})
+		mode, _, ctxNo := sess.inContextField(sess.currentLifecycleCtx(), cfg.TransmissionMode, fresh.ContextMask, cfg.CycleTime)
+		expected = sess.expectedInterval(notifRequest{mode: mode, cycle: cfg.CycleTime, ctxMask: ctxNo})
 	}
 
 	sess.notifications.lock.Lock()

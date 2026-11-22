@@ -249,29 +249,37 @@ func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
 		configs[i] = NotificationConfig{SymbolName: names[i], TransmissionMode: TransModeServerOnChange}
 	}
 
+	// Adds run fallbackWindow at a time, so the PLC hands out handles in the
+	// order requests arrive, not the batch order. The guarantee is per item:
+	// item i is bound before the Add for item i+fallbackWindow goes out.
 	var mu sync.Mutex
-	var issued []uint32 // handles already returned by a previous Add
+	handleOf := make(map[int]uint32) // batch index -> handle the PLC gave it
 	var unboundAtNextAdd []uint32
 	var nextHandle atomic.Uint32
 	nextHandle.Store(0x200)
 
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		// Every handle handed out more than a window ago must be bound by now.
+	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+		h := nextHandle.Add(1)
+		idx := int(req.Offset) - 0xD000
+		if idx < 0 || idx >= symbolCount {
+			return addNotifResponse{Handle: h} // the session's own subscriptions
+		}
 		mu.Lock()
-		prior := append([]uint32(nil), issued[:max(0, len(issued)-(fallbackWindow-1))]...)
+		var due []uint32
+		for j := 0; j <= idx-fallbackWindow; j++ {
+			if hj, ok := handleOf[j]; ok {
+				due = append(due, hj)
+			}
+		}
+		handleOf[idx] = h
 		mu.Unlock()
 		sess.notifications.lock.Lock()
-		for _, h := range prior {
-			if _, ok := sess.notifications.activeNotifications[h]; !ok {
-				unboundAtNextAdd = append(unboundAtNextAdd, h)
+		for _, hj := range due {
+			if _, ok := sess.notifications.activeNotifications[hj]; !ok {
+				unboundAtNextAdd = append(unboundAtNextAdd, hj)
 			}
 		}
 		sess.notifications.lock.Unlock()
-
-		h := nextHandle.Add(1)
-		mu.Lock()
-		issued = append(issued, h)
-		mu.Unlock()
 		return addNotifResponse{Handle: h}
 	})
 

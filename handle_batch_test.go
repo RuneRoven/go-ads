@@ -83,11 +83,17 @@ type fakeHandlePLC struct {
 	garbageTerm bool                          // TC2 2.11: garbage instead of NUL after the name
 	onBatch     func(items []handleBatchItem) // test hook, runs under f.mu
 	refuse      atomic.Bool                   // fail every symbol info lookup
+	// poolLeft, when >= 0, is how many handles the PLC's pool still gives out;
+	// past it each name is refused with poolCode until the next batch, by which
+	// time the pool has grown, as on a freshly started PLC.
+	poolLeft atomic.Int32
+	poolCode ReturnCode
 }
 
 func newFakeHandlePLC(t *testing.T, srv *scriptableServer, names ...string) *fakeHandlePLC {
 	t.Helper()
 	f := &fakeHandlePLC{t: t, handles: map[string]uint32{}, tooBig: map[string]bool{}}
+	f.poolLeft.Store(-1)
 	for i, n := range names {
 		f.handles[strings.ToLower(n)] = 0x1000 + uint32(i)
 	}
@@ -116,6 +122,12 @@ func newFakeHandlePLC(t *testing.T, srv *scriptableServer, names ...string) *fak
 				if it.readLen != 4 {
 					t.Errorf("0xF082 handle item %d: RL=%d, want 4", i, it.readLen)
 				}
+				if left := f.poolLeft.Load(); left == 0 {
+					codes[i] = f.poolCode
+					continue
+				} else if left > 0 {
+					f.poolLeft.Add(-1)
+				}
 				data[i] = buildHandlePayload(h)
 			case it.group == uint32(GroupSymbolInfoByNameEx):
 				name := string(it.payload[:len(it.payload)-1])
@@ -129,6 +141,9 @@ func newFakeHandlePLC(t *testing.T, srv *scriptableServer, names ...string) *fak
 				t.Errorf("0xF082 item %d: unexpected IG=0x%X", i, it.group)
 				codes[i] = ReturnCodeDeviceServiceNotSupported
 			}
+		}
+		if f.poolLeft.Load() == 0 {
+			f.poolLeft.Store(-1) // the pool grows while the PLC refuses
 		}
 		return ReturnCodeNoErrors, buildSumRWResponse(codes, data)
 	})
@@ -581,6 +596,45 @@ func TestReadMultipleSymbols_BatchItemFailureFallsBackPerSymbol(t *testing.T) {
 		if h := cachedHandle(sess, n); h != plc.handleFor(n) {
 			t.Errorf("cached handle for %s = 0x%X, want 0x%X from the batch", n, h, plc.handleFor(n))
 		}
+	}
+}
+
+// A freshly started PLC hands out handles from a small pool and refuses a burst
+// past it while the pool grows: 0x716 on most PLCs, 0x710 "symbol not found" on
+// a CX7000, for every name from that point on. The refused names are asked
+// for again in a batch after a short wait, not one by one.
+func TestReadMultipleSymbols_RetriesAHandlePoolRefusal(t *testing.T) {
+	for _, code := range []ReturnCode{ReturnCodeDeviceNoMoreHandles, ReturnCodeDeviceSymbolNoFound} {
+		t.Run(code.Error(), func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			names := testNames("MAIN.v", 10)
+			plc := newFakeHandlePLC(t, srv, names...)
+			plc.poolLeft.Store(4)
+			plc.poolCode = code
+			sess, _ := newWiredTestSession(t, srv, WithSymbolVersionStrategy(SymbolVersionIgnore))
+			for _, n := range names {
+				seedLoadedSymbol(sess, n)
+			}
+			srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
+				n := len(req) / 12
+				lengths := make([]uint32, n)
+				for i := range lengths {
+					lengths[i] = 1
+				}
+				return craftSumReadResponse(make([]ReturnCode, n), lengths, make([]byte, n))
+			})
+
+			_, _ = sess.ReadMultipleSymbols(context.Background(), names)
+			if b, s := plc.batches.Load(), plc.singles.Load(); b != 2 || s != 0 {
+				t.Errorf("%d 0xF082 and %d 0xF003 round-trips, want 2 batches (the retry) and no single lookups", b, s)
+			}
+			for _, n := range names {
+				if h := cachedHandle(sess, n); h != plc.handleFor(n) {
+					t.Errorf("cached handle for %s = 0x%X, want 0x%X", n, h, plc.handleFor(n))
+				}
+			}
+		})
 	}
 }
 

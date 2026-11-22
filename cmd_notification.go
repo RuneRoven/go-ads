@@ -176,8 +176,10 @@ func (sess *Session) DeleteDeviceNotification(ctx context.Context, handle uint32
 		sess.removeNotificationConfig(symbolName)
 	}
 	delete(sess.notifications.activeNotifications, handle)
-	// The caller asked for this one to go, so a healthy session holds one fewer.
-	sess.notifications.registered.Store(int64(len(sess.notifications.activeNotifications)))
+	// The caller asked for this one to go, so a healthy session holds what is still
+	// wanted: not what is live, or subscriptions a recovery has yet to bring back
+	// would never be retried.
+	sess.notifications.registered.Store(int64(len(sess.notifications.pending)))
 	// Gated on the handle having actually been ours, not merely on the map being
 	// empty. A raw-handle caller — or one of AddSymbolNotification's own refusal
 	// paths releasing a handle it never committed — would otherwise clear the
@@ -1012,8 +1014,13 @@ func heartbeatAllowedTicks(base, consecutiveFailures int, cycle, ceiling time.Du
 }
 
 // recoveryBackoffCeiling is the longest wait between recovery attempts:
-// sumRecoveryBackoff unless the PLC refused sum notification commands.
-func (sess *Session) recoveryBackoffCeiling() time.Duration {
+// sumRecoveryBackoff, unless the PLC refused sum notification commands or the
+// recoveries keep failing (flapping), where retrying sooner only re-adds a load
+// the PLC has shown it cannot carry.
+func (sess *Session) recoveryBackoffCeiling(failures int) time.Duration {
+	if failures >= flappingAfter {
+		return maxHeartbeatRecoveryBackoff
+	}
 	if c := sess.client.Load(); c != nil && c.capabilities.SumAddNotifStateLoad() == 2 {
 		return maxHeartbeatRecoveryBackoff
 	}
@@ -1235,7 +1242,7 @@ func (sess *Session) warnIfFlapping(failures int) {
 	}
 	sess.logger.Log(context.Background(), level,
 		"the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load",
-		"recoveries", failures, "maxRetryInterval", sess.recoveryBackoffCeiling(),
+		"recoveries", failures, "maxRetryInterval", sess.recoveryBackoffCeiling(failures),
 		"detail", "subscribe to fewer symbols, to structs or arrays instead of their members, use a longer CycleTime, or poll with ReadMultipleSymbols")
 }
 
@@ -1243,6 +1250,9 @@ func (sess *Session) warnIfFlapping(failures int) {
 // until delivery has stayed healthy for stableTicks ticks in a row.
 type recoveryStreak struct {
 	failures, healthy, stableTicks int
+	// stable is set once delivery has held for stableTicks since the last
+	// (re)subscribe: only then is a loss treated as one-off and recovered at once.
+	stable bool
 }
 
 // attempt records a recovery or re-establish attempt, successful or not: a
@@ -1250,18 +1260,52 @@ type recoveryStreak struct {
 func (r *recoveryStreak) attempt() {
 	r.failures++
 	r.healthy = 0
+	r.stable = false
 }
 
 func (r *recoveryStreak) healthyTick() {
 	r.healthy++
 	if r.healthy >= r.stableTicks {
 		r.failures = 0
+		r.stable = true
 	}
 }
 
 func (r *recoveryStreak) unhealthyTick() { r.healthy = 0 }
 
-func (r *recoveryStreak) reset() { r.failures, r.healthy = 0, 0 }
+func (r *recoveryStreak) reset() { r.failures, r.healthy, r.stable = 0, 0, false }
+
+// needsSlowStart reports whether the next recovery should ramp the subscriptions
+// back in chunks: they have not held since the last (re)subscribe, so the PLC
+// may not carry them all, and re-adding everything at once filled a CX7000's
+// router in tests.
+func (r *recoveryStreak) needsSlowStart() bool { return !r.stable }
+
+// recoveryMode chooses how recoverDeadSubscriptions brings subscriptions back.
+type recoveryMode int
+
+const (
+	// recoverAll releases every handle and re-adds everything at once.
+	recoverAll recoveryMode = iota + 1
+	// recoverRampAll releases every handle and ramps them back in chunks.
+	recoverRampAll
+	// recoverRampMissing keeps the live subscriptions and ramps in the missing.
+	recoverRampMissing
+)
+
+// recoveryModeFor picks the mode for a recovery: at once after a stable stretch
+// or when the runtime left RUN (the loss is explained, not an overload),
+// otherwise a ramp, keeping live subscriptions when some still deliver.
+func recoveryModeFor(r *recoveryStreak, someLive, runtimeRestarted bool) recoveryMode {
+	switch {
+	case !r.needsSlowStart() || runtimeRestarted:
+		return recoverAll
+	case someLive:
+		return recoverRampMissing
+	default:
+		return recoverRampAll
+	}
+}
 
 // heartbeatWatch re-subscribes when the beats stop. Retrying matters as much as
 // detecting: in CONFIG the re-subscribe cannot succeed, and the watcher keeps
@@ -1301,6 +1345,10 @@ func (sess *Session) heartbeatWatch() {
 	rateEvery := max(1, int(deliveryCheckWindow/cycle))
 	rateTicks := 0
 	var rateSnap map[*symbolRate]uint64
+	// Router watch while subscriptions run, every routerEvery ticks.
+	routerEvery := max(1, int(routerWatchEvery/cycle))
+	routerTicks := 0
+	var routerReadings routerWatch
 	// Opt-in task monitor: task statistics at the last check, every taskEvery ticks.
 	taskEvery := max(1, int(sess.taskMonitorInterval/cycle))
 	taskTicks := 0
@@ -1380,6 +1428,10 @@ func (sess *Session) heartbeatWatch() {
 			rateTicks = 0
 			rateSnap = sess.checkDeliveryRates(rateSnap, time.Duration(rateEvery)*cycle)
 		}
+		if routerTicks++; routerTicks >= routerEvery {
+			routerTicks = 0
+			sess.watchRouter(sess.currentLifecycleCtx(), &routerReadings)
+		}
 		// Subscriptions can die while the beat keeps arriving, and silence is the
 		// only other trigger for recovery. Read the beat once and share it with the
 		// silence check: the gap branch must not fire on a dead beat.
@@ -1400,14 +1452,14 @@ func (sess *Session) heartbeatWatch() {
 			// ticker runs at the beat's period, so gating the count on beatArrived
 			// lets jitter reset it before it ever reaches allowed.
 			if beatArrived {
-				allowed := heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling())
+				allowed := heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling(streak.failures))
 				if gapTicks >= allowed {
 					gapTicks = 0
 					sess.logger.Error("subscriptions are missing; recovering",
 						"want", registered, "have", active,
 						"detail", "the beat is arriving, so silence would never have revealed this")
 					// Runtime not serving yet (deferred): wait, exactly as the silence path does.
-					if sess.recoverDeadSubscriptions() != recoveryDeferred {
+					if sess.recoverDeadSubscriptions(recoveryModeFor(&streak, active > 0, sess.runtimeLeftRun.Load())) != recoveryDeferred {
 						streak.attempt()
 					}
 					// This tick saw a beat, so record it exactly as the silence check
@@ -1434,11 +1486,15 @@ func (sess *Session) heartbeatWatch() {
 			// The heartbeat alone is back: re-subscribe everything, once the backoff
 			// for re-subscribes that held only briefly has passed.
 			if probing {
-				gate := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling())) * cycle
+				gate := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling(streak.failures))) * cycle
 				if monoNow()-lastFull >= gate {
-					switch sess.recoverDeadSubscriptions() {
+					switch sess.recoverDeadSubscriptions(recoveryModeFor(&streak, false, sess.runtimeLeftRun.Load())) {
 					case recoveryDone:
 						probing = false
+						streak.attempt()
+						sess.warnIfFlapping(streak.failures)
+						lastFull = monoNow()
+					case recoveryOverloaded:
 						streak.attempt()
 						sess.warnIfFlapping(streak.failures)
 						lastFull = monoNow()
@@ -1451,7 +1507,7 @@ func (sess *Session) heartbeatWatch() {
 			}
 			// The beat proves the table delivers, not that every subscription does:
 			// a cyclic one silent far past its cycle has died on its own.
-			floor := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling())) * cycle
+			floor := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling(streak.failures))) * cycle
 			if stalled, example := sess.stalledSubscriptions(floor); len(stalled) > 0 {
 				streak.unhealthyTick()
 				sess.handleStalled(stalled, example, &streak)
@@ -1496,7 +1552,7 @@ func (sess *Session) heartbeatWatch() {
 		// so detection need not slow down; only registering the beat itself backs off.
 		allowed := sess.heartbeatAllowedMisses()
 		if sess.notifications.heartbeatHandle.Load() == 0 {
-			allowed = heartbeatAllowedTicks(allowed, beatTries, cycle, sess.recoveryBackoffCeiling())
+			allowed = heartbeatAllowedTicks(allowed, beatTries, cycle, sess.recoveryBackoffCeiling(0))
 		}
 		if quietTicks < allowed {
 			continue
@@ -1586,11 +1642,16 @@ func (sess *Session) heartbeatWatch() {
 			escalate()
 			continue
 		}
-		switch sess.recoverDeadSubscriptions() {
+		switch sess.recoverDeadSubscriptions(recoveryModeFor(&streak, false, sess.runtimeLeftRun.Load())) {
 		case recoveryDone:
 			streak.attempt()
 			lastFull = monoNow()
 			sess.warnIfFlapping(streak.failures)
+		case recoveryOverloaded:
+			streak.attempt()
+			lastFull = monoNow()
+			sess.warnIfFlapping(streak.failures)
+			probing = true
 		case recoveryDeferred:
 			// Nothing was attempted, so this says nothing about how hard recovery is.
 			// Counting it doubled the wait every window while a runtime sat in CONFIG,
@@ -1617,9 +1678,12 @@ const (
 	recoveryFailed recoveryOutcome = iota
 	recoveryDone
 	recoveryDeferred
+	// recoveryOverloaded: a ramp could not keep even its smallest step; the PLC
+	// does not carry the load, so the watcher backs off as from a flap.
+	recoveryOverloaded
 )
 
-func (sess *Session) recoverDeadSubscriptions() recoveryOutcome {
+func (sess *Session) recoverDeadSubscriptions(mode recoveryMode) recoveryOutcome {
 	// Atomic with markClosed, not a bare check, which heartbeatWatch's own is: Close
 	// releases the PLC resources BEFORE cancelling the context, so a recovery
 	// entering that window still has a live transport and registers handles after
@@ -1655,8 +1719,10 @@ func (sess *Session) recoverDeadSubscriptions() recoveryOutcome {
 	//
 	// bestEffortDeleteNotifications runs with userTeardown=false, so
 	// notificationChannel survives for the resubscribe that follows.
-	stale := sess.takeNotificationHandles(true)
-	sess.releaseNotificationHandles(ctx, stale, "dead subscriptions before re-subscribing")
+	if mode != recoverRampMissing {
+		stale := sess.takeNotificationHandles(true)
+		sess.releaseNotificationHandles(ctx, stale, "dead subscriptions before re-subscribing")
+	}
 
 	// Snapshot the caller's intent before trying. resubscribeNotifications treats
 	// a failed attempt as one of a bounded number of retries and drops the config
@@ -1681,6 +1747,34 @@ func (sess *Session) recoverDeadSubscriptions() recoveryOutcome {
 		sess.notifications.lock.Unlock()
 	}
 
+	if mode != recoverAll {
+		live, wanted, stopped := sess.rampSubscriptionsLocked(ctx)
+		restoreIntent()
+		if live == 0 && wanted > 0 {
+			sess.logger.Error("the PLC carried none of the subscriptions, not even the smallest step of the ramp; keeping them on file and retrying later",
+				"configs", wanted,
+				"detail", "the PLC stops delivering as soon as subscriptions are added. Subscribe fewer symbols, use a longer CycleTime, set a MaxDelay, or poll")
+			return recoveryOverloaded
+		}
+		if stopped {
+			level := slog.LevelDebug
+			if sess.warnOncePerConnection("rampStopped") {
+				level = slog.LevelError
+			}
+			sess.logger.Log(ctx, level, "the PLC carries only part of the subscriptions; the rest stay wanted and are retried later",
+				"live", live, "wanted", wanted,
+				"detail", "after the last chunk added, the PLC stopped delivering or its router fell below the reserve. Subscribe fewer symbols, use a longer CycleTime, set a MaxDelay, or poll")
+		}
+		sess.rewatchOnlineChanges(ctx)
+		sess.notifications.lock.Lock()
+		sess.notifications.raiseRegistered()
+		sess.notifications.lock.Unlock()
+		sess.logger.Info("subscriptions re-established in steps after the heartbeat stopped", "live", live, "wanted", wanted)
+		return recoveryDone
+	}
+	// A recovery at once means the set had held or the runtime restarted: what
+	// earlier ramps learned about collapses no longer applies.
+	sess.lastRampLive, sess.rampCollapseAt = 0, 0
 	if err := sess.resubscribeNotificationsLocked(); err != nil {
 		restoreIntent()
 		if errors.Is(err, ErrRuntimeNotRunning) {
@@ -1709,6 +1803,7 @@ func (sess *Session) recoverDeadSubscriptions() recoveryOutcome {
 	sess.notifications.lock.Lock()
 	sess.notifications.raiseRegistered()
 	sess.notifications.lock.Unlock()
+	sess.runtimeLeftRun.Store(false)
 	sess.logger.Info("subscriptions re-established after the heartbeat stopped")
 	return recoveryDone
 }

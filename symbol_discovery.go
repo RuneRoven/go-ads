@@ -459,18 +459,17 @@ func parseSymbolInfo(resp []byte, symbolName string) (*symbol, error) {
 	dataType := normalizeStringDataType(cString(dt))
 	flags := SymbolFlag(entry.Flags)
 	return &symbol{
-		FullName:          cString(name), // PLC-returned casing (authoritative)
-		Name:              cString(name),
-		DataType:          dataType,
-		Comment:           cString(comment),
-		Group:             entry.IGroup,
-		Offset:            entry.IOffs,
-		Length:            entry.Size,
-		BaseType:          ADSDataType(entry.DataType),
-		Flags:             flags,
-		ContextMask:       flags.ContextMask(),
-		LastUpdateTime:    time.Now(),
-		MinUpdateInterval: 50 * time.Millisecond,
+		FullName:       cString(name), // PLC-returned casing (authoritative)
+		Name:           cString(name),
+		DataType:       dataType,
+		Comment:        cString(comment),
+		Group:          entry.IGroup,
+		Offset:         entry.IOffs,
+		Length:         entry.Size,
+		BaseType:       ADSDataType(entry.DataType),
+		Flags:          flags,
+		ContextMask:    flags.ContextMask(),
+		LastUpdateTime: time.Now(),
 	}, nil
 }
 

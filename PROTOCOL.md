@@ -475,6 +475,27 @@ No per-item read lengths in response. Client must use originally requested lengt
 [N × Error(4)]
 ```
 
+**Releasing handles in a batch:** each item is `IndexGroup 0xF006, IndexOffset 0, WriteLength 4`
+with the handle as data. Beckhoff requires TwinCAT 2.11 build 1550 for this. A TwinCAT 2.10 system
+with a 2.11 PLC runtime answers the sum command but every such item with `0x702`, and the handle
+stays valid. The same items inside a 0xF082 answer `0x701` on TwinCAT 2. The PLC runtime's device
+info (port 801) shows only the runtime's version; the system version is the device info of the
+system service (port 10000).
+
+### Symbol handle pool
+
+A PLC hands out symbol handles (0xF003, also inside 0xF082) from a pool that grows on demand. After
+a restart it holds about 2000 handles on TwinCAT 3 and 8343 on TwinCAT 2, measured on four PLCs. A
+single 0xF003 past the pool grows it and succeeds. Items of one 0xF082 that run past it are refused,
+`0x716` on most PLCs and `0x710` "symbol not found" on a CX7000, for every name from that point on.
+The next request succeeds. Each refusal is logged in the PLC's event log as
+`CAdsWatchServerR0::AdsParseSymbol no more handles!` / `no more unused handles!`, followed by
+`AdsIncreaseDynSymPool`. The pool keeps its size until the next restart; 20000-27000 handles were
+served after it had grown.
+
+Every failed name lookup is logged there too (`AdsParseSymbol('<name>') symbol not found` /
+`invalid array index`), so a client that probes names that may not exist fills the PLC's log.
+
 ### 0xF082 — SumReadWrite
 
 **ReadWrite parameters:**
@@ -647,7 +668,35 @@ Measured: the load at offset 6 equalled the PLC's own `TC_CpuUsage` within 2 per
 
 A symbol handle belongs to the symbol name, not to the connection. On all four lab PLCs, 300 connections from 300 different AMS source ports that each requested the same 550 names, and closed without releasing them, received the same 550 handle numbers every time; the runtime only counts references, which an earlier probe pushed to 2 million without harm. Reconnects, process restarts and crashed clients therefore do not fill the handle table as long as they ask for the same variables. The table grows with distinct names: each lab PLC handed out 24,000-33,000 distinct handles in one session without refusing.
 
-A CX7000 once logged `AdsParseSymbol no more unused handles!` during a day of overload tests (1 ms first task, AMS router mailbox full). The test above rules out leaked handles as the cause; what triggered it is not known, and it did not recur on the same PLC after a restart.
+`AdsParseSymbol no more unused handles!` in the PLC's event log is the pool growing (see
+[Symbol handle pool](#symbol-handle-pool)): a batch of handle requests ran past the current pool
+after a restart, not leaked handles.
+
+### Router status (port 1)
+
+Read `IndexGroup 1, IndexOffset 1`, 32 bytes on AMS port 1:
+`maxMem, maxMemAvail, regPorts, regDrivers, regTransports, debugWindow, mailboxSize, mailboxUsedEntries`
+(u32 each). Beckhoff's `ST_TcRouterStatusInfo` documents only the first four plus a debug flag. On
+the four lab PLCs the mailbox fields read 0, idle and during overloads that dropped every
+notification. `maxMemAvail` returns to its idle value about 2 s after a subscribe, while the PLC
+still has the notifications registered. Router memory therefore reflects messages in flight, not
+registered notifications. `IndexGroup 2, IndexOffset 1` lists the registered AMS ports, 48 bytes
+each: u32, u16 port, u16, u32 type, u32 flags, name[32]. It is static.
+
+No ADS-readable value on the PLC reports registered notifications, a client's notification queue,
+or dropped samples. An overloaded runtime keeps the registrations (deleting them succeeds) and
+stops sending. The router logs `MailboxFull` when its mailbox fills.
+
+### Event logger (port 132)
+
+TwinCAT 3's EventLogger publisher is AMS port 132. Logged events are a ReadWrite of
+`IndexGroup 0xC8, IndexOffset 2` with the 16-byte header `u32 1, u16 200, u16 0, u32 4, u32 N` and a
+read length of `N*1024+0x20`; the answer header carries command 201, the count at +0x10 and the data
+offset at +0x14. Active alarms are a Read of `IndexGroup 0xC8, IndexOffset 1`. A subscription to new
+events is an AddDeviceNotification on `IndexGroup 0x309, IndexOffset 0`, 8 KB. On a CX8190 that
+subscription delivered only a constant 16-byte frame every 500 ms, and the logged-events read
+returned 0 events, while TwinCAT XAE showed the PLC's `AdsParseSymbol` messages; XAE receives those
+another way.
 
 ---
 

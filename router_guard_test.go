@@ -141,6 +141,65 @@ func TestRouterGuard_UnreadableRouterDoesNotBlock(t *testing.T) {
 }
 
 // A subscribe that leaves less than a quarter of the router free warns, and
+
+// A router that does not answer two reads in a row, each given the session's
+// request timeout, is an overloaded PLC: nothing more is subscribed, and each
+// subscription says why. One that answers with an error (no router status)
+// does not block.
+func TestRouterGuard_UnansweredRouterStopsTheSubscribe(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onRead(Group(1), func(_, _, _ uint32) (ReturnCode, []byte) {
+		time.Sleep(400 * time.Millisecond) // past the session's 150 ms request timeout
+		return ReturnCodeNoErrors, make([]byte, 32)
+	})
+	sess, f, cfgs := guardSession(t, srv, WithRequestTimeout(150*time.Millisecond))
+
+	res, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 8))
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	for i, r := range res {
+		if !errors.Is(r.Skipped, ErrRouterUnresponsive) {
+			t.Errorf("result %d: Skipped=%v, want ErrRouterUnresponsive", i, r.Skipped)
+		}
+	}
+	if n := userAdds(f); n != 0 {
+		t.Errorf("%d subscriptions sent to a PLC that does not answer, want none", n)
+	}
+}
+
+// One router read lost on a bad network is retried, not taken for an
+// overloaded PLC.
+func TestRouterGuard_OneLostRouterReadIsRetried(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var reads atomic.Int32
+	srv.onRead(Group(1), func(_, _, _ uint32) (ReturnCode, []byte) {
+		if reads.Add(1) == 1 {
+			// The first answer comes too late; this fake serves one request at a
+			// time, so it must not hold the retry up past its own timeout.
+			time.Sleep(220 * time.Millisecond)
+		}
+		b := binary.LittleEndian.AppendUint32(nil, 2_000_000)
+		return ReturnCodeNoErrors, append(binary.LittleEndian.AppendUint32(b, 1_900_000), make([]byte, 24)...)
+	})
+	sess, f, cfgs := guardSession(t, srv, WithRequestTimeout(150*time.Millisecond))
+
+	res, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 8))
+	if err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	for i, r := range res {
+		if r.Skipped != nil {
+			t.Errorf("result %d: Skipped=%v, want subscribed", i, r.Skipped)
+		}
+	}
+	if n := userAdds(f); n != 5 {
+		t.Errorf("%d subscriptions sent, want 5", n)
+	}
+}
+
 // still goes out.
 func TestRouterGuard_WarnsBelowAQuarter(t *testing.T) {
 	srv := startScriptableServer(t)
@@ -192,6 +251,48 @@ func TestRouterCost(t *testing.T) {
 			got := sess.routerCost(SumNotificationRequest{Length: tc.size, TransmissionMode: tc.mode, CycleTime: tc.cycle, MaxDelay: tc.maxDelay})
 			if got != tc.want {
 				t.Errorf("routerCost(size %d, %s, cycle %s, maxDelay %s) = %d, want %d", tc.size, tc.mode, tc.cycle, tc.maxDelay, got, tc.want)
+			}
+		})
+	}
+}
+
+// While subscriptions run, a router falling below its reserve is an Error, below
+// a quarter a Warn, and a fast fall a Warn, each once per connection.
+func TestRouterWatch(t *testing.T) {
+	const maxMem = 2_000_000
+	cases := []struct {
+		name  string
+		avail []uint32 // one reading per check
+		want  string   // message fragment of the record expected, "" = none
+		level slog.Level
+	}{
+		{name: "plenty free", avail: []uint32{1_900_000, 1_890_000, 1_895_000}},
+		{name: "below the reserve", avail: []uint32{1_900_000, 150_000}, want: "nearly full", level: slog.LevelError},
+		{name: "below a quarter", avail: []uint32{1_900_000, 450_000}, want: "less than a quarter", level: slog.LevelWarn},
+		{name: "falling fast", avail: []uint32{1_900_000, 1_700_000, 1_300_000}, want: "falling", level: slog.LevelWarn},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			r := newFakeRouter(srv, maxMem, tc.avail[0])
+			logs := &testLogHandler{}
+			sess, _, _ := guardSession(t, srv, WithLogger(slog.New(logs)))
+			var w routerWatch
+			for _, a := range tc.avail {
+				r.avail.Store(a)
+				sess.watchRouter(context.Background(), &w)
+			}
+			rec := logs.findByMessage("router")
+			if tc.want == "" {
+				if rec != nil {
+					t.Errorf("logged %q at %s, want nothing", rec.Message, rec.Level)
+				}
+				return
+			}
+			rec = logs.findByMessage(tc.want)
+			if rec == nil || rec.Level != tc.level {
+				t.Errorf("record for %q = %+v, want level %s", tc.want, rec, tc.level)
 			}
 		})
 	}

@@ -26,6 +26,10 @@ func fakeTaskTable(srv *scriptableServer) *atomic.Int32 {
 	srv.onWriteRead(GroupSymbolInfoByNameEx, func(req []byte) []byte {
 		lookups.Add(1)
 		name := strings.ToLower(string(req[:len(req)-1]))
+		taskTableLookups.Store(append(taskTableLookupsLoad(), name))
+		if name == "twincat_systeminfovarlist._taskinfo" {
+			return buildSymbolInfoPayload(name, "ARRAY [1..1] OF PlcTaskSystemInfo", "", group, 0, 0x40, ADSTBigType, 0)
+		}
 		field, ok := strings.CutPrefix(name, "twincat_systeminfovarlist._taskinfo[1].")
 		if !ok {
 			return nil
@@ -37,6 +41,35 @@ func fakeTaskTable(srv *scriptableServer) *atomic.Int32 {
 		return ReturnCodeNoErrors, memory[offset : offset+length]
 	})
 	return &lookups
+}
+
+// taskTableLookups records every name fakeTaskTable was asked for.
+var taskTableLookups atomic.Value
+
+func taskTableLookupsLoad() []string {
+	v, _ := taskTableLookups.Load().([]string)
+	return v
+}
+
+// The walk over the task table stops at the array's upper bound: asking for
+// _TaskInfo[n+1] makes the PLC log "invalid array index" in its event log on
+// every connection, visible to whoever looks at TwinCAT XAE.
+func TestTaskList_NeverAsksPastTheTable(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	taskTableLookups.Store([]string(nil))
+	fakeTaskTable(srv)
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+
+	tasks := sess.taskList(context.Background())
+	if len(tasks) != 1 || tasks[0].name != "PlcTask" {
+		t.Fatalf("taskList = %+v, want the one PlcTask", tasks)
+	}
+	for _, name := range taskTableLookupsLoad() {
+		if strings.Contains(name, "_taskinfo[2]") {
+			t.Errorf("looked up %q, past the end of a one-task table", name)
+		}
+	}
 }
 
 // A lookup that times out says nothing about the task table, so it must not be
@@ -190,5 +223,51 @@ func TestCheckNotificationCycles_StopsReadingAfterAFailure(t *testing.T) {
 	sess.checkNotificationCycles(context.Background(), reqs)
 	if n := countWriteReads(srv, GroupSymbolInfoByNameEx); n > 1 {
 		t.Errorf("task table looked up %d times after the first failure in one check, want 1", n)
+	}
+}
+
+// In-context modes on a symbol without a task context (globals report 0) use
+// the CycleTime to pick the task to check in: the one with that cycle, else the
+// next slower one. A symbol's own context still wins; without a task table, a
+// CycleTime of 0, or no task slow enough, the plain mode is used as before.
+func TestInContextField(t *testing.T) {
+	ms := time.Millisecond
+	tc118 := map[int]plcTask{
+		1: {exists: true, name: "SoakTask", cycle: ms},
+		2: {exists: true, name: "RouterTask", cycle: 10 * ms},
+		3: {exists: true, name: "PlcTask", cycle: 10 * ms},
+		4: {exists: false},
+	}
+	cases := []struct {
+		name     string
+		tasks    map[int]plcTask
+		mode     TransMode
+		ctxMask  uint8
+		cycle    time.Duration
+		wantMode TransMode
+		wantCtx  uint8
+		wantCyc  time.Duration // the field sent: a context number for in-context modes
+	}{
+		{name: "global, cycle of a task", tasks: tc118, mode: TransModeServerOnChange2, cycle: 10 * ms, wantMode: TransModeServerOnChange2, wantCtx: 1, wantCyc: 100},
+		{name: "global, between task cycles stays plain", tasks: tc118, mode: TransModeServerCycle2, cycle: 5 * ms, wantMode: TransModeServerCycle, wantCyc: 5 * ms},
+		{name: "global, the first task's cycle", tasks: tc118, mode: TransModeServerOnChange2, cycle: ms, wantMode: TransModeServerOnChange2, wantCtx: 0, wantCyc: 0},
+		{name: "global, slower than every task", tasks: tc118, mode: TransModeServerOnChange2, cycle: 100 * ms, wantMode: TransModeServerOnChange, wantCyc: 100 * ms},
+		{name: "global, CycleTime 0", tasks: tc118, mode: TransModeServerOnChange2, cycle: 0, wantMode: TransModeServerOnChange},
+		{name: "program variable keeps its own context", tasks: tc118, mode: TransModeServerOnChange2, ctxMask: 2, cycle: ms, wantMode: TransModeServerOnChange2, wantCtx: 2, wantCyc: 200},
+		{name: "no task table (TwinCAT 2)", tasks: map[int]plcTask{1: {exists: false}}, mode: TransModeServerOnChange2, cycle: 10 * ms, wantMode: TransModeServerOnChange, wantCyc: 10 * ms},
+		{name: "standard mode untouched", tasks: tc118, mode: TransModeServerCycle, cycle: 100 * ms, wantMode: TransModeServerCycle, wantCyc: 100 * ms},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+			seedTasks(sess, c, tc.tasks)
+			mode, field, ctxNo := sess.inContextField(context.Background(), tc.mode, tc.ctxMask, tc.cycle)
+			if mode != tc.wantMode || field != tc.wantCyc || ctxNo != tc.wantCtx {
+				t.Errorf("got mode=%s field=%d ctx=%d, want mode=%s field=%d ctx=%d",
+					mode, field, ctxNo, tc.wantMode, tc.wantCyc, tc.wantCtx)
+			}
+		})
 	}
 }

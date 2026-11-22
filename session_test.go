@@ -1339,3 +1339,30 @@ func TestCacheSwap_EveryPathClearsOldRecords(t *testing.T) {
 		})
 	}
 }
+
+// Every ReadFromSymbol asks the PLC: a value read 50 ms earlier was served from
+// cache, so a caller polling faster saw the same value again with nothing to
+// say it was old, while ReadMultipleSymbols always read the PLC.
+func TestReadFromSymbol_AlwaysReadsThePLC(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var reads atomic.Int32
+	srv.onRead(GroupSymbolValueByHandle, func(_, _, _ uint32) (ReturnCode, []byte) {
+		n := reads.Add(1)
+		return ReturnCodeNoErrors, intSample(uint16(n))
+	})
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithSymbolVersionStrategy(SymbolVersionIgnore))
+	preSeedTypedSymbol(sess, "MAIN.n", 0x77)
+
+	first, err := sess.ReadFromSymbol(context.Background(), "MAIN.n")
+	if err != nil {
+		t.Fatalf("first read: %v", err)
+	}
+	second, err := sess.ReadFromSymbol(context.Background(), "MAIN.n")
+	if err != nil {
+		t.Fatalf("second read: %v", err)
+	}
+	if reads.Load() != 2 || first == second {
+		t.Errorf("two reads 0 ms apart gave %q and %q from %d PLC reads, want two PLC reads", first, second, reads.Load())
+	}
+}

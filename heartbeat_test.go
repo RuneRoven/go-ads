@@ -684,7 +684,7 @@ func TestHeartbeat_RecoveryDoesNothingAfterClose(t *testing.T) {
 
 	// Exactly what the watcher does when Close lands after its isClosed() check.
 	done := make(chan struct{})
-	go func() { defer close(done); sess.recoverDeadSubscriptions() }()
+	go func() { defer close(done); sess.recoverDeadSubscriptions(recoverAll) }()
 
 	select {
 	case <-done:
@@ -2142,11 +2142,15 @@ func TestRecoveryBackoffCeiling(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
-	if got := sess.recoveryBackoffCeiling(); got != sumRecoveryBackoff {
+	if got := sess.recoveryBackoffCeiling(0); got != sumRecoveryBackoff {
 		t.Errorf("ceiling before any subscribe = %v, want %v", got, sumRecoveryBackoff)
 	}
+	// Flapping: the PLC has shown it cannot carry the set, so retry rarely.
+	if got := sess.recoveryBackoffCeiling(flappingAfter); got != maxHeartbeatRecoveryBackoff {
+		t.Errorf("ceiling while flapping = %v, want %v", got, maxHeartbeatRecoveryBackoff)
+	}
 	c.capabilities.sumAddNotifState.Store(2)
-	if got := sess.recoveryBackoffCeiling(); got != maxHeartbeatRecoveryBackoff {
+	if got := sess.recoveryBackoffCeiling(0); got != maxHeartbeatRecoveryBackoff {
 		t.Errorf("ceiling without sum commands = %v, want %v", got, maxHeartbeatRecoveryBackoff)
 	}
 }

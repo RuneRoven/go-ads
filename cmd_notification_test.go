@@ -882,40 +882,23 @@ func TestOrphanDelete_SuppressedDuringReconnect(t *testing.T) {
 
 // TestOrphanDelete_AbortsWhenHandleReappearsInActiveNotifications guards
 // against the critical race: between scheduling and firing the Delete RPC,
-// a concurrent AddSymbolNotification receives the same handle ID back from
-// the PLC (PLC reuses freed slot IDs). The orphan-Delete must re-check
-// activeNotifications under lock and abort if the handle is now present.
+// a concurrent AddSymbolNotification commits the same handle. The re-check
+// just before the RPC must abort then. It is tested directly: racing the
+// orphan goroutine against a test that stages the handle failed 2-5 % of runs
+// when the re-check ran before the staging.
 func TestOrphanDelete_AbortsWhenHandleReappearsInActiveNotifications(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
+	sess, _ := newWiredTestSession(t, srv)
 
-	var deleted atomic.Int32
-	// Block the Delete RPC for 200ms so we can inject the handle back into
-	// activeNotifications before the goroutine's re-check fires.
-	srv.delayBefore(CommandIDDeleteDeviceNotification, 0, 200*time.Millisecond)
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		deleted.Add(1)
-		return ReturnCodeNoErrors
-	})
-
-	sess, c := newWiredTestSession(t, srv)
-	c.SetNotificationHandler(sess.handleNotification)
-	sess.notifications.lastSubscribeNs.Store(time.Now().Add(-1 * time.Second).UnixNano())
-
-	pkt := buildNotificationPacket(0xACEACE, 0, []byte{0x00})
-	_ = sess.drivePacket(sess.lifecycle.ctx, pkt)
-
-	// Immediately stage the same handle into activeNotifications, simulating
-	// a concurrent re-subscribe getting the same ID back from the PLC. The
-	// goroutine's re-check (under notifications.lock, just before the RPC
-	// is dispatched) must see this and abort.
+	if reason, abort := sess.orphanDeleteAbortReason(0xACEACE); abort {
+		t.Fatalf("a handle nobody owns aborted the delete: %s", reason)
+	}
 	sess.notifications.lock.Lock()
 	sess.notifications.activeNotifications[0xACEACE] = activeNotification{Sym: &symbol{FullName: "MAIN.x"}}
 	sess.notifications.lock.Unlock()
-
-	time.Sleep(500 * time.Millisecond)
-	if got := deleted.Load(); got != 0 {
-		t.Errorf("Delete RPC calls = %d, want 0 (re-check must abort when handle reappeared in activeNotifications)", got)
+	if _, abort := sess.orphanDeleteAbortReason(0xACEACE); !abort {
+		t.Error("a handle back in activeNotifications did not abort the delete")
 	}
 }
 

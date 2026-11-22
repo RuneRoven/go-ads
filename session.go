@@ -265,6 +265,19 @@ type Session struct {
 	// Heartbeat: an internal cyclic notification whose silence proves the caller's
 	// subscriptions have died. See notificationManager.heartbeatHandle.
 	heartbeatInterval time.Duration
+	// slowStartSettle overrides the wait after each step of a recovery ramp (tests).
+	slowStartSettle time.Duration
+	// lastRampLive is how many subscriptions the last recovery ramp kept; when all
+	// of them die again the next ramp stops at half. Guarded by resubscribeMu.
+	lastRampLive int
+	// rampCollapseAt is the lowest live count at which everything died after a
+	// ramp; retries stay below it. Guarded by resubscribeMu.
+	rampCollapseAt int
+	// runtimeLeftRun is set when the runtime leaves or enters RUN and cleared by
+	// the next recovery at once: a loss across a restart is not an overload.
+	runtimeLeftRun atomic.Bool
+	// rampObserver, when set, is told each ramp step's size (tests).
+	rampObserver func(step int)
 	// taskMonitorInterval enables the task statistics check; 0 = off.
 	taskMonitorInterval time.Duration
 	heartbeatMissed     int
@@ -318,9 +331,9 @@ type Session struct {
 	reloadInProgress  atomic.Bool
 	// reloadOnRun holds a reload that found the PLC outside RUN; the next RUN
 	// starts it.
-	reloadOnRun  atomic.Bool
-	staleHandles map[uint32]Reason
-	staleHandlesMu    sync.Mutex
+	reloadOnRun    atomic.Bool
+	staleHandles   map[uint32]Reason
+	staleHandlesMu sync.Mutex
 
 	// Route registration config (populated by WithRoute / WithForceRouteRegistration).
 	route *routeManager
@@ -1631,30 +1644,20 @@ func (sess *Session) releasePLCResources(wasDisconnected bool) {
 	}
 	sess.cache.lock.Unlock()
 
-	// One Write per handle; stop on a drop or on the first request left unanswered,
-	// so a dead PLC costs Close one timeout rather than one per handle.
-	for i, h := range symHandles {
-		if sess.isDisconnected() {
-			sess.logger.Info("releasePLCResources: disconnected during handle release, stopping cleanup",
-				"released", i,
-				"remaining", len(symHandles)-i)
-			break
-		}
-		err := sess.client.Load().ReleaseHandle(sess.currentLifecycleCtx(), h)
-		if isUnservedError(err) || isTransportDead(err) {
-			// TCP can stay up while ADS answers nothing; each further release would
-			// wait out its own timeout, so Close would block once per handle.
-			sess.logger.Warn("releasePLCResources: PLC not answering, stopping handle cleanup",
-				"error", err, "released", i, "remaining", len(symHandles)-i)
-			break
-		}
-		if err != nil {
-			sess.logger.Warn("failed to release symbol handle", "error", err, "handle", h)
-		} else {
-			// Per handle. The notification-delete path was demoted in 6fc9b14; this is
-			// the read-handle path, which was missed then.
-			sess.logger.Debug("handle deleted", "handle", h)
-		}
+	if len(symHandles) == 0 || sess.isDisconnected() {
+		return
+	}
+	// In sum writes; a PLC that stops answering costs Close one timeout.
+	released, err := sess.client.Load().releaseHandles(sess.currentLifecycleCtx(), symHandles)
+	switch {
+	case err != nil:
+		sess.logger.Warn("releasePLCResources: handle cleanup stopped",
+			"error", err, "released", released, "remaining", len(symHandles)-released)
+	case released < len(symHandles):
+		sess.logger.Warn("releasePLCResources: the PLC refused some handle releases",
+			"released", released, "refused", len(symHandles)-released)
+	default:
+		sess.logger.Debug("releasePLCResources: symbol handles released", "released", released)
 	}
 }
 
@@ -3019,8 +3022,7 @@ func configureKeepAlive(c net.Conn) {
 
 // zeroOldSymbolHandles invalidates each symbol in the map: Handle=0 forces
 // re-resolution, defending against the PLC reusing a handle for a different
-// symbol, and clearing the cached value stops a Read inside MinUpdateInterval
-// returning pre-disconnect data. Nil-safe.
+// symbol, and clearing the cached value drops pre-disconnect data. Nil-safe.
 func zeroOldSymbolHandles(m map[string]*symbol) {
 	for _, s := range m {
 		if s != nil {
@@ -3071,26 +3073,21 @@ func (sess *Session) releaseRetiredHandles(c *Client, retired []retiredHandle) {
 			subscribed[e.Sym] = true
 		}
 		sess.notifications.lock.Unlock()
-		ctx := sess.currentLifecycleCtx()
-		released, kept := 0, 0
+		kept := 0
+		handles := make([]uint32, 0, len(retired))
 		for _, r := range retired {
 			if subscribed[r.sym] {
 				kept++
 				continue
 			}
-			if sess.client.Load() != c || sess.isDisconnected() {
-				break
-			}
-			err := c.ReleaseHandle(ctx, r.handle)
-			if isUnservedError(err) || isTransportDead(err) {
-				break
-			}
-			if err == nil {
-				released++
-			}
+			handles = append(handles, r.handle)
 		}
+		if len(handles) == 0 || sess.client.Load() != c || sess.isDisconnected() {
+			return
+		}
+		released, err := c.releaseHandles(sess.currentLifecycleCtx(), handles)
 		sess.logger.Debug("released replaced symbol handles",
-			"released", released, "keptForSubscriptions", kept, "of", len(retired))
+			"released", released, "keptForSubscriptions", kept, "of", len(retired), "error", err)
 	})
 }
 
@@ -3247,6 +3244,8 @@ func (sess *Session) recordRuntimeState(state ADSState) {
 	}
 	sess.logger.Info("PLC runtime state changed", "from", previous, "to", state)
 	if previous == ADSStateRun || state == ADSStateRun {
+		// A loss across this is explained, so the next recovery is never a ramp.
+		sess.runtimeLeftRun.Store(true)
 		// A system restart invalidates every handle and TC3 hands the numbers out
 		// again, so an old one can read another variable; re-resolve by name.
 		sess.cache.lock.Lock()

@@ -91,14 +91,9 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 		return "", fmt.Errorf("read %q: %w", symbolName, err)
 	}
 
-	// Check cache under lock
+	// Always read the PLC: nothing invalidates a cached value when the PLC or
+	// another write changes it, and ReadMultipleSymbols never cached.
 	sess.cache.lock.Lock()
-	now := time.Now()
-	if now.Sub(symbol.LastUpdateTime) < symbol.MinUpdateInterval && symbol.Value != "" {
-		cached := symbol.Value
-		sess.cache.lock.Unlock()
-		return cached, nil
-	}
 	handle := symbol.Handle
 	length := symbol.Length
 	datatypes := sess.cache.datatypes

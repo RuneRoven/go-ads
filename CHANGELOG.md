@@ -6,6 +6,79 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/) a
 [go-semantic-release](https://github.com/go-semantic-release/semantic-release) for
 automated versioning and changelog generation.
 
+## v2.4.0 (unreleased): on-demand datatypes, batched access, and notifications that survive overload
+
+A **minor** release. New API: `WithTaskMonitor`, `ReasonOnlineChange` and `ErrRouterMemoryLow`.
+Everything else is behaviour. Each item was tested on four lab PLCs: two TwinCAT 3 (CX8190,
+CX7000) and two TwinCAT 2.
+
+### Behaviour that changes for existing callers
+
+- `ReadFromSymbol` always reads from the PLC. It used to return the value decoded in the
+  last 50 ms from cache, so a caller polling faster got the old value again with nothing to
+  say it was old. `ReadMultipleSymbols` never cached.
+- `ServerCycle2` and `ServerOnChange2` on a global variable now run in the task whose cycle
+  equals the CycleTime. Before, they fell back to the standard modes, which run in the first
+  task. With no task at that cycle, or a CycleTime of 0, they still fall back, with a warning
+  that lists the task cycles that would work. On a CX8190 with a 1 ms first task, 1000
+  on-change subscriptions in its 10 ms task delivered 100,000 samples/s, where the standard
+  mode dropped them all within seconds.
+- A subscribe stops before it would leave the PLC router below its reserve (subscriptions
+  skipped with `ErrRouterMemoryLow`). It also stops when the PLC answers neither of two
+  router reads (`ErrRouterUnresponsive`). On TwinCAT 2 a full router stopped the whole
+  runtime, and only a power cycle recovered it.
+- Large subscribes go out in chunks of up to 100, largest symbols first, each chunk committed
+  before the next.
+- Calls after `Close` fail with an error that matches both `ErrDisconnected` and
+  `ErrTransportClosed`.
+
+### Symbols and datatypes
+
+- Datatypes are fetched on demand, so whole structs decode without `LoadSymbols`.
+- Symbols and handles resolve in batches (SumReadWrite 0xF082), 100-140x faster on large lists.
+  A refusal falls back for that request only.
+- Multi-dimensional arrays decode, named the way the PLC names them.
+- Struct and array writes are refused when they leave members out or name a member that
+  does not exist. Writes use the base type the PLC reported.
+
+### Notifications
+
+- A heartbeat subscription detects subscriptions that die silently. Recovery re-subscribes
+  in steps (10, doubling to 100). Each step must keep the beat, the router and the older
+  subscriptions' rate healthy, or it is taken back. After a collapse it restores half and
+  never climbs back for that connection. One Error gives the numbers.
+- Cyclic subscriptions that stop while the heartbeat continues are restored individually.
+- At subscribe, the library warns about settings that overloaded PLCs in tests: a cycle faster
+  than the first task, MaxDelay 0 at fast cycles, a long MaxDelay with fast sampling, and many
+  on-change subscriptions on a fast first task. While subscriptions run, it warns when the
+  router fills or delivery falls far behind.
+- Samples are delivered in order per handle. A re-subscribe keeps its first samples.
+
+### Online changes
+
+- The online-change counter is watched (TwinCAT 3, and TwinCAT 2 with TcSystem.lib) and
+  carried in every batched read. A change re-checks the symbols in use and re-subscribes only
+  the ones that changed. `ReasonOnlineChange` reports it.
+
+### Handles
+
+- Handles go back to the PLC in sum writes: closing a session that had polled 5000 symbols
+  took 30-50 s and now takes under a second. A TwinCAT 2.10 system refuses handle releases in
+  a sum command (Beckhoff requires TwinCAT 2.11 build 1550). There they are released one by
+  one.
+- A freshly started PLC hands out handles from a small pool and refuses a large batch past it
+  while the pool grows: about 2000 handles on TwinCAT 3, 8343 on TwinCAT 2. The refused names
+  are asked for again in one batch.
+- Replaced handles are given back, never one a subscription still uses.
+
+### Diagnostics
+
+- `WithTaskMonitor` reads the PLC's real-time CPU load, task load and overruns, and warns
+  near the limits. It works on TwinCAT 2 and 3.
+- The library no longer leaves errors in the PLC's event log on every connection. It used to
+  look up a task-table entry past the end, and on TwinCAT 2 the TwinCAT 3 name of the
+  online-change counter.
+
 ## v2.3.2: correct base types for struct members, and an outage that logs as one
 
 A **patch** release. No API changes; two behaviours differ.

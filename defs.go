@@ -3,7 +3,6 @@ package ads
 import (
 	"errors"
 	"fmt"
-	"time"
 )
 
 // AMSAddress identifies an ADS endpoint by 6-byte NetID and 16-bit port.
@@ -67,21 +66,6 @@ func downgradeTransMode(mode TransMode) TransMode {
 		return TransModeServerCycle
 	default:
 		return mode
-	}
-}
-
-// notificationCycleField returns the mode to send and the cycle-time field value.
-// For InContext modes the PLC reads that field as the task context number.
-func notificationCycleField(mode TransMode, contextMask uint8, cycleTime time.Duration) (TransMode, time.Duration) {
-	switch mode {
-	case TransModeServerCycle2, TransModeServerOnChange2:
-		if contextMask == 0 {
-			return downgradeTransMode(mode), cycleTime
-		}
-		// One 100 ns tick per context number, so the field carries the number itself.
-		return mode, time.Duration(contextMask) * 100 * time.Nanosecond
-	default:
-		return mode, cycleTime
 	}
 }
 

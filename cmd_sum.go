@@ -356,10 +356,21 @@ func (c *Client) SumWrite(ctx context.Context, requests []SumWriteRequest) ([]Su
 	if len(requests) == 0 {
 		return nil, nil
 	}
-
-	// Skip SumWrite if we already know it's not supported.
-	if c.capabilities.SumWriteStateLoad() == 2 {
+	results, err := c.sumWriteBatch(ctx, requests)
+	if errors.Is(err, errSumWriteUnsupported) {
 		return c.sumWriteFallback(ctx, requests)
+	}
+	return results, err
+}
+
+// errSumWriteUnsupported means the PLC has no SumWrite (0xF081).
+var errSumWriteUnsupported = errors.New("SumWrite not supported by the PLC")
+
+// sumWriteBatch is SumWrite without the per-item fallback, for callers that
+// fall back their own way.
+func (c *Client) sumWriteBatch(ctx context.Context, requests []SumWriteRequest) ([]SumWriteResult, error) {
+	if c.capabilities.SumWriteStateLoad() == 2 {
+		return nil, errSumWriteUnsupported
 	}
 
 	n := len(requests)
@@ -390,7 +401,7 @@ func (c *Client) SumWrite(ctx context.Context, requests []SumWriteRequest) ([]Su
 		if isSumCommandUnsupportedError(err) {
 			c.capabilities.SumWriteStateCAS(0, 2) // atomic: only first prober sets
 			c.logger.Warn("SumWrite not supported by PLC, using individual writes", "error", err)
-			return c.sumWriteFallback(ctx, requests)
+			return nil, errSumWriteUnsupported
 		}
 		// Don't fall back for transient errors — writes are not idempotent
 		// and the PLC may have partially applied the batch
