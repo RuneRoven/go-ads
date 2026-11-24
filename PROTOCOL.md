@@ -243,8 +243,10 @@ Only a 4-byte return code. No data payload.
 
 Two errors mean the handle is already gone, and they differ in scope:
 
-- `0x0714` (notification handle invalid): this handle does not exist, for example after a runtime restart.
-- `0x0715` (notification client not registered): the device holds no notifications for this client at all, so every other handle of the same client is gone too. Measured on TwinCAT 2.10: the device stopped sending notifications to a client with 551 registrations, and all 551 deletes of each of 5 such episodes answered `0x0715`.
+- `0x0714` (notification handle invalid): this handle does not exist, while the client is still known. Seen after a runtime restart, and on two TwinCAT 3 PLCs after they dropped every subscription under a load they could not carry.
+- `0x0715` (notification client not registered): the device holds no notifications for this client at all, so every other handle of the same client is gone too. Measured on TwinCAT 2.10: the device stopped sending notifications to a client with 551 registrations, and all 551 deletes of each of 5 such episodes answered `0x0715`. The cause is in [Send stall on TwinCAT CE 2.10](#send-stall-on-twincat-ce-210).
+
+Neither code says why the handles went. In both cases the router's free memory returned to its level before the subscriptions, so the device released them itself.
 
 ### DeviceNotification (Command 8)
 
@@ -620,6 +622,19 @@ Beckhoff gives three figures:
 - "Per ADS-Port a limited number of 550 notifications are available." 
 - "A system limit for server side notification registrations is 1024." (AdsTransMode)
 
+### Send stall on TwinCAT CE 2.10
+
+A TwinCAT CE 2.10 device (system 2.10 build 1320, router 2.10) unregisters a notification client when it cannot send to it for a moment. Measured with 200 cyclic notifications at 100 ms, about 48 KB/s in 191-byte frames, and a stall injected by not reading the socket:
+
+- During a 1.3 s zero window the device sent nothing: no zero-window probe, no reset.
+- When the window opened it sent about 34 KB, roughly 180 frames, and then no notification frame again. The data generated during the stall beyond that was not sent.
+- Every delete of the client's handles then answered `0x0715`, and the router's free memory rose above its level before the subscriptions.
+- The connection stayed up. Reads answered in about 10 ms, and a new AddDeviceNotification on the same connection delivered at once.
+
+The tolerated stall shrinks with the data rate: 100 notifications at 100 ms survived 2 s and not 5 s; 550 did not survive 1 s. A MaxDelay of 1 s or 5 s did not change the rate on the wire or the result. Over Wi-Fi, ordinary drops were enough with 200 or more notifications at 100 ms; on cable, 550 ran 15 minutes without a stop. A TwinCAT 2.11 device and two TwinCAT 3 devices held a 10 s stall and sent the backlog afterwards. This device has no event logger port (110 answers `0x0006`), so nothing on it reports the event.
+
+### Registrations per client
+
 The library heartbeat uses one registration of its own. In the lab, 1000 registrations per client worked on all four PLCs at 100 ms; past roughly 1600-1800 a TwinCAT 2 runtime stopped with a page fault instead of returning an error. The PLC cost is per notification rather than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550 separate struct notifications carrying the same 22 KB did not.
 
 ---
@@ -667,6 +682,13 @@ Measured: the load at offset 6 equalled the PLC's own `TC_CpuUsage` within 2 per
 ### Symbol handles
 
 A symbol handle belongs to the symbol name, not to the connection. On all four lab PLCs, 300 connections from 300 different AMS source ports that each requested the same 550 names, and closed without releasing them, received the same 550 handle numbers every time; the runtime only counts references, which an earlier probe pushed to 2 million without harm. Reconnects, process restarts and crashed clients therefore do not fill the handle table as long as they ask for the same variables. The table grows with distinct names: each lab PLC handed out 24,000-33,000 distinct handles in one session without refusing.
+
+Handles outlive the TCP connection: a handle taken on a connection that dropped still reads its variable from a new connection, also after 16-20 hours with no contact. Nothing releases it until the runtime restarts or the device is power-cycled, which clear every handle. A client that looks its names up again after a reconnect therefore leaves one reference per name behind on each reconnect. go-ads does that and does not release the old numbers, for two reasons:
+
+- After a runtime restart that the client did not notice, TwinCAT 3 and TwinCAT 2.11 hand out the same numbers again, to other variables. On two TwinCAT 3 PLCs, 50 of 50 old numbers that overlapped read another variable's value with no error. TwinCAT 3 keeps its symbol version across such a restart, so the version cannot tell.
+- Handles are global, not per client: a second client with another NetID could read and release the first client's handle, after which it was gone for both.
+
+The leftover references are counters on handle numbers that already exist: they take no further handle slots, no router memory, and 2 million on one name changed nothing measurable.
 
 `AdsParseSymbol no more unused handles!` in the PLC's event log is the pool growing (see
 [Symbol handle pool](#symbol-handle-pool)): a batch of handle requests ran past the current pool

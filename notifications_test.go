@@ -561,6 +561,73 @@ func TestNotificationChannel_SetOnFirstSuccess(t *testing.T) {
 	})
 }
 
+// A re-subscribe skipped because the PLC as a whole did not answer (router read
+// unanswered during a network blackhole) is not a refusal of that symbol: the
+// config stays on file however often it happens. Counting it toward the cap
+// dropped all 550 subscriptions of a session for good after one 60 s outage.
+func TestResubscribeRetry_UnansweredRouterNeverDropsTheConfig(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onRead(Group(1), func(_, _, _ uint32) (ReturnCode, []byte) {
+		time.Sleep(300 * time.Millisecond) // past the request timeout below
+		return ReturnCodeNoErrors, make([]byte, 32)
+	})
+	sess, _ := newWiredTestSession(t, srv, WithRequestTimeout(100*time.Millisecond))
+	preSeedSymbol(sess, "MAIN.x")
+	sess.notifications.lock.Lock()
+	sess.notifications.pending = []pendingNotification{
+		{Config: NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerOnChange}},
+	}
+	sess.notifications.configsByKey[symbolKey("MAIN.x")] = struct{}{}
+	sess.notifications.notificationChannel = make(chan *Update, 1)
+	sess.notifications.lock.Unlock()
+
+	for range resubscribeMaxAttempts + 2 {
+		_ = sess.resubscribeNotifications()
+	}
+	sess.notifications.lock.Lock()
+	kept := sess.notifications.hasConfig("MAIN.x")
+	sess.notifications.lock.Unlock()
+	if !kept {
+		t.Errorf("after %d attempts against a PLC that does not answer, the config was dropped; want it kept",
+			resubscribeMaxAttempts+2)
+	}
+}
+
+// A connection that flaps right after an outage fails the symbol lookups with
+// a closed transport; three quick flaps used up every attempt and dropped all
+// 550 configs. Only a refusal of the symbol itself may count.
+func TestSkippedForThePLC(t *testing.T) {
+	lookup := func(err error) error {
+		inner := fmt.Errorf("GetSymbolInfoByName(MAIN.x) failed: %w", err)
+		outer := fmt.Errorf("symbol %q not found and on-demand lookup failed: %w", "MAIN.x", inner)
+		return fmt.Errorf("resolve symbol %q: %w", "MAIN.x", outer)
+	}
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "router unanswered", err: fmt.Errorf("x: %w", ErrRouterUnresponsive), want: true},
+		{name: "router memory low", err: fmt.Errorf("x: %w", ErrRouterMemoryLow), want: true},
+		{name: "batch transport failure", err: fmt.Errorf("%w: eof", ErrNotificationTransportFailure), want: true},
+		{name: "lookup on a closed transport", err: lookup(ErrTransportClosed), want: true},
+		{name: "lookup while disconnected", err: lookup(ErrDisconnected), want: true},
+		{name: "established connection dropped", err: lookup(ErrEstablishedDropped), want: true},
+		{name: "route not served", err: lookup(ErrRouteNotServed), want: true},
+		{name: "symbol not found on the PLC", err: lookup(errors.New("ads error 0x710")), want: false},
+		{name: "duplicate", err: fmt.Errorf("symbol %q: %w", "MAIN.x", ErrNotificationDuplicate), want: false},
+		{name: "no error", err: nil, want: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := skippedForThePLC(tt.err); got != tt.want {
+				t.Errorf("skippedForThePLC(%v) = %v, want %v", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
 // TestResubscribeRetry_UpToMax exercises the resubscribeMaxAttempts cap path.
 // On each call to resubscribeNotifications, configs that come back as Skipped
 // have their counter incremented and are re-queued until counter >= max,
@@ -1604,7 +1671,7 @@ func TestReleaseNotificationHandles_KeepsWhatTheTransportNeverDelivered(t *testi
 	}
 	sess.notifications.lock.Unlock()
 
-	if deleted := sess.releaseNotificationHandles(context.Background(), sess.takeNotificationHandles(true), "test"); deleted != 0 {
+	if deleted := sess.releaseNotificationHandles(context.Background(), sess.takeNotificationHandles(true), "test").gone(); deleted != 0 {
 		t.Fatalf("deleted %d over a dead transport", deleted)
 	}
 	got := sess.takeNotificationHandles(false)

@@ -33,6 +33,9 @@ func randomAMSPort() uint16 {
 // each Session to a distinct local IP so the PLC sees separate hosts, one TCP slot
 // each (Beckhoff #49/#72).
 func (sess *Session) dialTCP() (net.Conn, error) {
+	if sess.dial != nil {
+		return sess.dial()
+	}
 	dialer := net.Dialer{Timeout: sess.requestTimeout}
 	if sess.localBindIP != nil {
 		dialer.LocalAddr = &net.TCPAddr{IP: sess.localBindIP}
@@ -220,6 +223,8 @@ type Session struct {
 	source      AMSAddress
 	callbackIP  string // IP PLC uses to reach us (for Docker/VPN; set via WithHostIP)
 	localBindIP net.IP // Force outbound TCP source IP (multi-session per host; set via WithLocalBindIP). nil = OS default routing.
+	// dial replaces the TCP dial when set: tests serve the fake PLC over net.Pipe.
+	dial func() (net.Conn, error)
 
 	// symbol cache + data-type table + discovery-mode flags.
 	cache *symbolCache
@@ -265,19 +270,9 @@ type Session struct {
 	// Heartbeat: an internal cyclic notification whose silence proves the caller's
 	// subscriptions have died. See notificationManager.heartbeatHandle.
 	heartbeatInterval time.Duration
-	// slowStartSettle overrides the wait after each step of a recovery ramp (tests).
-	slowStartSettle time.Duration
-	// lastRampLive is how many subscriptions the last recovery ramp kept; when all
-	// of them die again the next ramp stops at half. Guarded by resubscribeMu.
-	lastRampLive int
-	// rampCollapseAt is the lowest live count at which everything died after a
-	// ramp; retries stay below it. Guarded by resubscribeMu.
-	rampCollapseAt int
 	// runtimeLeftRun is set when the runtime leaves or enters RUN and cleared by
 	// the next recovery at once: a loss across a restart is not an overload.
 	runtimeLeftRun atomic.Bool
-	// rampObserver, when set, is told each ramp step's size (tests).
-	rampObserver func(step int)
 	// taskMonitorInterval enables the task statistics check; 0 = off.
 	taskMonitorInterval time.Duration
 	heartbeatMissed     int
@@ -2836,6 +2831,20 @@ func (sess *Session) resubscribeNotifications() error {
 	return sess.resubscribeNotificationsLocked()
 }
 
+// skippedForThePLC reports a subscribe skip caused by the PLC or the link as a
+// whole (router unanswered or full, transport failed), not by the symbol.
+func skippedForThePLC(err error) bool {
+	for _, cause := range []error{
+		ErrRouterUnresponsive, ErrRouterMemoryLow, ErrNotificationTransportFailure,
+		ErrTransportClosed, ErrDisconnected, ErrEstablishedDropped, ErrRouteNotServed,
+	} {
+		if errors.Is(err, cause) {
+			return true
+		}
+	}
+	return false
+}
+
 // resubscribeNotificationsLocked is resubscribeNotifications with resubscribeMu
 // already held. Callers whose whole sequence must be atomic — snapshot the intent,
 // try, restore on failure — hold the mutex across all of it and call this, rather
@@ -2919,7 +2928,12 @@ func (sess *Session) resubscribeNotificationsLocked() error {
 		// ever retried it. The attempt cap still ends a permanent refusal.
 		if (r.Skipped != nil || r.Error != ReturnCodeNoErrors) && i < len(validPending) {
 			entry := validPending[i]
-			entry.resubscribeAttempts++
+			// A skip about the PLC or the link as a whole says nothing about this
+			// symbol: it is retried without using up an attempt, or one outage
+			// drops every subscription for good.
+			if !skippedForThePLC(r.Skipped) {
+				entry.resubscribeAttempts++
+			}
 			if entry.resubscribeAttempts >= resubscribeMaxAttempts {
 				droppedConfigs = append(droppedConfigs, entry.Config.SymbolName)
 				continue

@@ -28,6 +28,8 @@ type fakeCounterPLC struct {
 	// initialValues is how many more user adds get an initial value, as a real
 	// PLC sends right after each add; 0 (the default) sends none.
 	initialValues atomic.Int64
+	// delCode is what every delete answers; 0 (the default) is success.
+	delCode atomic.Uint32
 }
 
 func newFakeCounterPLC(t *testing.T, srv *scriptableServer, names ...string) *fakeCounterPLC {
@@ -66,7 +68,7 @@ func newFakeCounterPLC(t *testing.T, srv *scriptableServer, names ...string) *fa
 		f.mu.Lock()
 		f.dels = append(f.dels, h)
 		f.mu.Unlock()
-		return ReturnCodeNoErrors
+		return ReturnCode(f.delCode.Load())
 	})
 	// Single adds, so each subscription is one recorded request.
 	srv.onWriteReadCode(GroupSumupAddDeviceNotification, func([]byte) (ReturnCode, []byte) {

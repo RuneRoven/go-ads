@@ -43,16 +43,26 @@ CX7000) and two TwinCAT 2.
 
 ### Notifications
 
-- A heartbeat subscription detects subscriptions that die silently. Recovery re-subscribes
-  in steps (10, doubling to 100). Each step must keep the beat, the router and the older
-  subscriptions' rate healthy, or it is taken back. After a collapse it restores half and
-  never climbs back for that connection. One Error gives the numbers.
+- A heartbeat subscription detects subscriptions that die silently. Recovery always restores
+  every wanted subscription, in the chunks of a first subscribe; it never holds part of the
+  set back. If the PLC drops the set again, each collapse is logged at Error and the retries
+  back off.
 - Cyclic subscriptions that stop while the heartbeat continues are restored individually.
 - At subscribe, the library warns about settings that overloaded PLCs in tests: a cycle faster
   than the first task, MaxDelay 0 at fast cycles, a long MaxDelay with fast sampling, and many
   on-change subscriptions on a fast first task. While subscriptions run, it warns when the
   router fills or delivery falls far behind.
 - Samples are delivered in order per handle. A re-subscribe keeps its first samples.
+- A re-subscribe that fails because the link is down, the connection drops, or the router
+  does not answer no longer counts toward the three attempts per subscription. Before, a
+  60 s outage followed by a flapping reconnect dropped all 550 subscriptions for good.
+- When the PLC answers the delete of a dead subscription with `0x715` (client not
+  registered), recovery logs that the PLC dropped this client. A TwinCAT CE 2.10 PLC does that
+  after a short link stall. The release log counts deleted, already gone (`0x714`) and client
+  unknown (`0x715`) separately.
+- A recovery that the runtime refuses on its way to CONFIG is deferred, not counted as a
+  failure. Counted, it put the session into backoff, and after RUN the subscriptions took up to
+  2 minutes to come back.
 
 ### Online changes
 

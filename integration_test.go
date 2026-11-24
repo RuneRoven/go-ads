@@ -819,6 +819,22 @@ var writeTestCases = []writeTestCase{
 // it uses approximate comparison to handle float32/float64 round-trip differences.
 // The envVar hint (e.g. "ADS_WRITE_REAL") is used when available; otherwise it
 // falls back to trying numeric parsing.
+// isLiveValue reports whether name's value changes between reads (a PLC
+// counter), so a batch and a later single read cannot be compared: every read
+// goes to the PLC. It reads the symbol in a batch again and compares.
+func isLiveValue(t *testing.T, conn *Session, name, earlier string) bool {
+	t.Helper()
+	again, err := conn.ReadMultipleSymbols(context.Background(), []string{name})
+	if err != nil {
+		return false
+	}
+	if again[name] != earlier {
+		t.Logf("%s changes between reads (%q, then %q): not compared", name, earlier, again[name])
+		return true
+	}
+	return false
+}
+
 func valuesApproxEqual(expected, actual, envVar string) bool {
 	if expected == actual {
 		return true
@@ -1041,7 +1057,7 @@ func TestIntegrationReadMultipleSymbols(t *testing.T) {
 			t.Errorf("ReadFromSymbol(%q) failed: %v", name, err)
 			continue
 		}
-		if !valuesApproxEqual(batchVal, singleVal, "") {
+		if !valuesApproxEqual(batchVal, singleVal, "") && !isLiveValue(t, conn, name, batchVal) {
 			t.Errorf("batch/single mismatch for %s: batch=%q single=%q", name, batchVal, singleVal)
 		}
 	}
@@ -1440,9 +1456,20 @@ func TestIntegrationReconnectReadDuringDisconnect(t *testing.T) {
 	}
 	t.Logf("read during reconnect succeeded: %s = %s", symbolName, val2)
 
-	// 4. Wait for reconnect to fully complete before Close() runs,
-	// so handle cleanup can succeed cleanly.
-	waitForReconnect(t, conn, 15*time.Second)
+	// 4. Before Close() runs, the session must be connected and serve reads:
+	// either the transport's retry already reconnected (the read above went
+	// to the PLC), or the session's reconnect completes.
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		_, rerr := conn.ReadFromSymbol(context.Background(), symbolName)
+		if rerr == nil && !conn.IsDisconnected() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("session did not serve reads within 15 s after the drop: %v (state=%v)", rerr, conn.lifecycle.state.load())
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func TestIntegrationBatchNotification(t *testing.T) {
@@ -1697,7 +1724,7 @@ func TestIntegrationSumReadFallbackForced(t *testing.T) {
 			t.Errorf("ReadFromSymbol(%s) failed: %v", name, err)
 			continue
 		}
-		if !valuesApproxEqual(batchVal, singleVal, "") {
+		if !valuesApproxEqual(batchVal, singleVal, "") && !isLiveValue(t, conn, name, batchVal) {
 			t.Errorf("%s: fallback=%q vs single=%q", name, batchVal, singleVal)
 		}
 		t.Logf("%s = %s (fallback matches single)", name, batchVal)

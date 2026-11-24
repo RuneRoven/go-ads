@@ -422,17 +422,14 @@ func (sess *Session) takeNotificationHandles(quiesceDispatch bool) []uint32 {
 	return handles
 }
 
-// releaseNotificationHandles best-effort deletes handles PLC-side and says how
-// many the PLC confirmed. why names the caller in the log, since "requested=N
+// releaseNotificationHandles best-effort deletes handles PLC-side and reports how
+// each delete went. why names the caller in the log, since "requested=N
 // deleted=M" is otherwise untraceable in a shutdown trace.
-//
-// Note when reading that log: bestEffortDelete counts 0x714/0x715 as
-// success-equivalent, so deleted=N does not prove N registrations existed.
-func (sess *Session) releaseNotificationHandles(ctx context.Context, handles []uint32, why string) int {
+func (sess *Session) releaseNotificationHandles(ctx context.Context, handles []uint32, why string) deleteTally {
 	if len(handles) == 0 {
-		return 0
+		return deleteTally{}
 	}
-	deleted, unreached := sess.bestEffortDeleteReporting(ctx, handles)
+	tally, unreached := sess.bestEffortDeleteReporting(ctx, handles)
 	if len(unreached) > 0 {
 		// The PLC still serves these; forgetting them doubles its load after the link returns.
 		sess.notifications.lock.Lock()
@@ -440,8 +437,10 @@ func (sess *Session) releaseNotificationHandles(ctx context.Context, handles []u
 		sess.notifications.lock.Unlock()
 	}
 	sess.logger.Info("released PLC notification handles", "why", why,
-		"requested", len(handles), "deleted", deleted, "keptForLater", len(unreached))
-	return deleted
+		"requested", len(handles), "deleted", tally.deleted,
+		"alreadyGone", tally.handleGone, "clientUnknown", tally.clientGone,
+		"keptForLater", len(unreached))
+	return tally
 }
 
 // AddSymbolNotification subscribes a single symbol. All notifications on one

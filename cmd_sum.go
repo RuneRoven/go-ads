@@ -660,46 +660,65 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 // went. 0x714 and 0x715 count as gone. On *Session because it routes through the
 // wrapper that keeps activeNotifications consistent with the PLC.
 func (sess *Session) bestEffortDeleteNotifications(ctx context.Context, handles []uint32) int {
-	deleted, _ := sess.bestEffortDeleteReporting(ctx, handles)
-	return deleted
+	tally, _ := sess.bestEffortDeleteReporting(ctx, handles)
+	return tally.gone()
+}
+
+// deleteTally counts how a batch of deletes went. The PLC's answer matters
+// beyond cleanup: 0x715 means it dropped this client and every handle with it.
+type deleteTally struct {
+	deleted    int // the PLC deleted the handle
+	handleGone int // 0x714: no such handle, the client is still known
+	clientGone int // 0x715: the PLC no longer knows this client at all
+}
+
+// gone is how many handles no longer exist on the PLC, whoever removed them.
+func (d deleteTally) gone() int { return d.deleted + d.handleGone + d.clientGone }
+
+func (d *deleteTally) add(code ReturnCode) {
+	switch code {
+	case ReturnCodeNoErrors:
+		d.deleted++
+	case ReturnCodeDeviceNotifyHandleInvalid:
+		d.handleGone++
+	case ReturnCodeDeviceClientUnknown:
+		d.clientGone++
+	default:
+	}
 }
 
 // bestEffortDeleteReporting is bestEffortDeleteNotifications that also returns the
 // handles no delete reached, because the transport or the context failed first.
-func (sess *Session) bestEffortDeleteReporting(ctx context.Context, handles []uint32) (int, []uint32) {
+func (sess *Session) bestEffortDeleteReporting(ctx context.Context, handles []uint32) (deleteTally, []uint32) {
+	var tally deleteTally
 	if len(handles) == 0 {
-		return 0, nil
+		return tally, nil
 	}
 	// userTeardown=false: this is recovery cleanup, not a user releasing their
 	// last subscription, so it must not clear notificationChannel — the
 	// resubscribe that follows needs it. See sumDeleteDeviceNotification.
-	errors, err := sess.sumDeleteDeviceNotification(ctx, handles, false)
-	// Count successes from any returned codes — sumDeleteNotificationFallback
-	// returns partial codes alongside a non-nil error when it short-circuits
-	// on transport failure, so handles cleaned up before the failure are not
-	// "lost" from the operator's perspective.
-	deleted := 0
-	for _, code := range errors {
-		if isBestEffortDeleteSuccess(code) {
-			deleted++
-		}
+	codes, err := sess.sumDeleteDeviceNotification(ctx, handles, false)
+	// The fallback returns partial codes with an error on a transport failure;
+	// handles deleted before it still count.
+	for _, code := range codes {
+		tally.add(code)
 	}
 	if err != nil {
 		sess.logger.Warn("bestEffortDelete: SumDeleteDeviceNotification failed",
 			"error", err,
-			"partial_deleted", deleted,
+			"partial_gone", tally.gone(),
 			"handles", len(handles))
-		if isDeviceAnswer(err) || len(errors) >= len(handles) {
-			return deleted, nil // the PLC answered: asking again gets the same answer
+		if isDeviceAnswer(err) || len(codes) >= len(handles) {
+			return tally, nil // the PLC answered: asking again gets the same answer
 		}
-		return deleted, slices.Clone(handles[len(errors):])
+		return tally, slices.Clone(handles[len(codes):])
 	}
-	if deleted < len(handles) {
+	if tally.gone() < len(handles) {
 		sess.logger.Warn("bestEffortDelete: some handles not cleaned up",
-			"deleted", deleted,
+			"gone", tally.gone(),
 			"requested", len(handles))
 	}
-	return deleted, nil
+	return tally, nil
 }
 
 // sumDeleteNotificationFallback deletes individually when sum commands are

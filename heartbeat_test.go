@@ -1261,6 +1261,16 @@ func TestHeartbeat_DeferralsKeepAConstantRate(t *testing.T) {
 		t.Errorf("only %d deferrals in 1.5s (base window 200ms, so ~7 expected): the interval is growing, which means a "+
 			"deferral is being counted as a failure — it attempts nothing, so it says nothing about how hard recovery is", got)
 	}
+	// A known CONFIG is no collapse: one Info for the pause, no Error per window.
+	// On hardware every 10 s window logged an Error through a 2 minute CONFIG.
+	for _, r := range logs.recordsByLevel(slog.LevelError) {
+		if strings.Contains(r.Message, "heartbeat") || strings.Contains(r.Message, "dropped the subscriptions") {
+			t.Errorf("Error logged while the runtime was known to be in CONFIG: %q", r.Message)
+		}
+	}
+	if n := logs.countByMessage("no notifications while the PLC runtime is out of RUN; the subscriptions are restored when it returns"); n != 1 {
+		t.Errorf("%d pause messages during one CONFIG phase, want 1", n)
+	}
 }
 
 // TestHeartbeat_ReconnectDoesNotInheritStaleQuietTicks: the detector state is
@@ -2152,5 +2162,43 @@ func TestRecoveryBackoffCeiling(t *testing.T) {
 	c.capabilities.sumAddNotifState.Store(2)
 	if got := sess.recoveryBackoffCeiling(0); got != maxHeartbeatRecoveryBackoff {
 		t.Errorf("ceiling without sum commands = %v, want %v", got, maxHeartbeatRecoveryBackoff)
+	}
+}
+
+// A PLC that drops the restored set again is logged at Error on every loss, not
+// only the first: each loss costs the caller data.
+func TestHeartbeat_EveryRepeatCollapseIsAnError(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var nextHandle atomic.Uint32
+	nextHandle.Store(0x7000)
+	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
+		return addNotifResponse{Handle: nextHandle.Add(1)}
+	})
+	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
+
+	logs := &testLogHandler{}
+	sess, c := newWiredTestSession(t, srv,
+		WithNotificationHeartbeat(100*time.Millisecond, 2),
+		WithLogger(slog.New(logs)))
+	c.SetNotificationHandler(sess.handleNotification)
+	preSeedTypedSymbol(sess, "MAIN.collapsing", 0x5200)
+	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.collapsing", 0, 0,
+		TransModeServerOnChange, make(chan *Update, 8)); err != nil {
+		t.Fatalf("AddSymbolNotification: %v", err)
+	}
+
+	// No beat ever arrives: every restore is lost again at once.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && logs.countByMessage("the PLC dropped the subscriptions again soon after they were restored") < 2 {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if n := logs.countByMessage("the PLC dropped the subscriptions again soon after they were restored"); n < 2 {
+		t.Errorf("%d repeat-collapse messages in 5 s, want at least 2", n)
+	}
+	for _, r := range logs.all() {
+		if r.Message == "the PLC dropped the subscriptions again soon after they were restored" && r.Level != slog.LevelError {
+			t.Errorf("repeat collapse logged at %v, want Error", r.Level)
+		}
 	}
 }

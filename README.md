@@ -66,7 +66,7 @@ func main() {
 	value, _ := sess.ReadFromSymbol(ctx, "MAIN.myVar")
 	fmt.Println("Value:", value)
 
-	// Optional: load full symbol table for listing / struct access.
+	// Optional: load the full symbol table, to list the symbols.
 	sess.LoadSymbols(ctx)
 	symbols, _ := sess.ListSymbols()
 	fmt.Printf("Total symbols: %d\n", len(symbols))
@@ -329,7 +329,7 @@ sess, _ := ads.NewSession(ctx, ads.AMSEndpoint{IP: ip, Port: 48898, AMS: target}
 | `WithBackoff(cfg)` | 1s×3, 5s×3, 15s×4, 30s cap | Stepped reconnect backoff with configurable tiers |
 | `WithAutoReconnect(bool)` | `true` | Auto-reconnect on TCP errors. When `false`, sets disconnected flag only — caller must call `Reconnect()` |
 | `WithOnDisconnect(fn)` | None | Callback on disconnect detection |
-| `WithOnReconnect(fn)` | None | Callback after successful reconnect |
+| `WithOnReconnect(fn)` | None | Callback after a successful reconnect, and after an automatic symbol reload (both re-resolve the symbols and re-subscribe) |
 | `WithStrictReconnect(n)` | Graceful skip (missing symbols warned + removed) | Fail if on-demand symbols missing after reconnect. `n` = max retry attempts before closing |
 | `WithForceRouteRegistration()` | Probe first | Always register route with credentials (skip probe). Requires `WithRoute` |
 | `WithHostIP(ip)` | Derived from AMS NetID | IP the PLC uses to reach this client (Docker/VPN/NAT). Requires `WithRoute` |
@@ -516,6 +516,17 @@ windows counts as failed too. See
 [Notification limits and failure modes](#notification-limits-and-failure-modes)
 for what else is detected and what is not.
 
+A TwinCAT CE 2.10 PLC drops every subscription of a client when it cannot send to
+it for a moment, for example during a short Wi-Fi drop: with 200 subscriptions at
+100 ms a 2 s stall is enough. The connection stays up and reads keep working, but
+no notification arrives again until the subscriptions are added anew. The PLC
+answers the deletes of the old handles with `0x715` (client not registered), and
+the session then re-adds every subscription, and logs that the PLC dropped the
+client. The gap is the heartbeat's detection time plus about a
+second. A TwinCAT 2.11 PLC and TwinCAT 3 PLCs held a 10 s stall and sent the
+backlog afterwards. Use a wired link to such a PLC, or poll, if the gap matters.
+See [PROTOCOL.md](PROTOCOL.md#send-stall-on-twincat-ce-210).
+
 Notification delivery is **non-blocking**: if the receiver's channel is full, the notification is dropped and a warning is logged. This prevents goroutine accumulation and ensures the receive pipeline is never stalled by a slow consumer.
 
 **Sizing your channel buffer:**
@@ -658,7 +669,7 @@ Measured on four PLCs (TwinCAT 2.10, TwinCAT 2.11, CX8190 and CX7000 with TwinCA
 | Symbols | Read | Result |
 |---|---|---|
 | 550 and 751 (with structs) | `ReadMultipleSymbols` in a loop | Clean on all four, apart from one 2.5 s gap on the CX7000. One read of 550 took 4 to 8 ms, 16 ms on the CX7000 (cable). 1000 symbols every 100 ms ran 3.5 hours clean on all four. |
-| 550 | ServerCycle, 100 ms | Clean on three. TwinCAT 2.10 stopped sending everything a few times per hour; the heartbeat noticed after 10 s and the re-subscribe brought it back. At 1 s it did not stop. |
+| 550 | ServerCycle, 100 ms | Clean on three. TwinCAT 2.10 stopped sending everything a few times per hour over Wi-Fi: it drops the client when a link stall holds up its sending (see [Subscriptions that die silently](#subscriptions-that-die-silently)). The heartbeat noticed after 10 s and the re-subscribe brought it back. On cable it ran 15 minutes without a stop. |
 | 751 (with structs) | ServerCycle, 100 ms | Clean on three; the CX7000 is past its capacity. |
 | 751 (with structs) | ServerOnChange, 100 ms | TwinCAT 2.10, 2.11 and the CX7000 reached a state where they accepted every subscription and sent nothing. Neither waiting nor re-subscribing ended it. |
 
@@ -688,7 +699,7 @@ For many symbols:
 | A cyclic subscription (ServerCycle, ServerCycle2) stops while the heartbeat continues | its silence for more than ten cycles and the recovery window | re-subscribe only that subscription |
 | Connection drop or network outage | transport error or heartbeat silence | reconnect, then re-subscribe |
 | A re-subscribe is refused, or the PLC loses the subscriptions again soon after | recovery counts as successful only after two healthy windows | the silence is then checked with the heartbeat alone, one Add per check; everything is re-subscribed once beats flow again. Re-subscribes that hold only briefly back off from 10 s, doubling to 30 s, or to 5 min on a PLC without sum commands (TwinCAT 2.10), where each attempt is one request per subscription; after three in a row, one Error says the PLC cannot carry the load |
-| After an overload, the PLC drops everything again | heartbeat silence after a recovery | re-subscribe in steps of 10, doubling to 100. A step holds only if the beat, the router and the older subscriptions' rate stay healthy; otherwise it is taken back. After a collapse, half of what collapsed is restored, and later retries stay at or below 80 % of the lowest level that collapsed, never climbing back for this connection. One Error gives the numbers |
+| After an overload, the PLC drops everything again | heartbeat silence after a recovery | every wanted subscription is restored each time, in chunks of 100 as at the first subscribe; none is held back. Each collapse is logged at Error with the retry count, and retries back off as in the row above. A chunk that would leave the router below its reserve is skipped with `ErrRouterMemoryLow` and logged. |
 | An on-change subscription (ServerOnChange, ServerOnChange2) stops while the heartbeat continues | **not detected**: its silence can be legitimate. An overloaded PLC can keep serving a few subscriptions at its limit and starve the rest after their first value (a CX8190 served 35-100 of 1000 on a 1 ms first task) | none |
 
 The per-subscription checks and the warnings below run on the heartbeat watcher; a session started with `WithoutNotificationHeartbeat()` has none of them.

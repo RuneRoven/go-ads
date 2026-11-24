@@ -334,8 +334,8 @@ func WithOnDisconnect(fn func()) SessionOption {
 	}
 }
 
-// WithOnReconnect registers a callback invoked after a successful reconnect.
-// The callback runs in a separate goroutine and must not block.
+// WithOnReconnect registers a callback invoked after a successful reconnect and
+// after an automatic symbol reload. It runs in its own goroutine.
 func WithOnReconnect(fn func()) SessionOption {
 	return func(s *Session) {
 		s.onReconnect = fn

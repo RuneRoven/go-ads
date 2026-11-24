@@ -173,10 +173,47 @@ func startScriptableServer(t *testing.T) *scriptableServer {
 		_ = ln.Close()
 		t.Fatalf("unexpected addr type: %T", ln.Addr())
 	}
-	s := &scriptableServer{
-		host:              addr.IP.String(),
-		port:              addr.Port,
-		ln:                ln,
+	s := newScriptableServer()
+	s.host, s.port, s.ln = addr.IP.String(), addr.Port, ln
+	s.wg.Add(1)
+	go s.acceptLoop()
+	// Belt and braces: most callers `defer srv.stop()`, but a t.Fatalf before that
+	// line, or a test that forgets it, would otherwise leave the goroutines running
+	// for the rest of the process. stop() is idempotent, so both can fire.
+	t.Cleanup(s.stop)
+	return s
+}
+
+// startPipeServer is a fake PLC with no listener: each pipe() is one connection.
+// No socket means a synctest bubble can run it on fake time.
+func startPipeServer(t *testing.T) *scriptableServer {
+	t.Helper()
+	s := newScriptableServer()
+	s.host, s.port = "pipe", 48898
+	t.Cleanup(s.stop)
+	return s
+}
+
+// pipe returns the client end of a new in-memory connection the server serves.
+func (s *scriptableServer) pipe() (net.Conn, error) {
+	client, server := net.Pipe()
+	s.acceptCount.Add(1)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = client.Close()
+		_ = server.Close()
+		return nil, net.ErrClosed
+	}
+	s.conns[server] = struct{}{}
+	s.mu.Unlock()
+	s.wg.Add(1)
+	go s.handle(server)
+	return client, nil
+}
+
+func newScriptableServer() *scriptableServer {
+	return &scriptableServer{
 		writeReadHandlers: map[uint32]writeReadHandler{},
 		writeReadCodes:    map[uint32]writeReadCodeHandler{},
 		writeHandlers:     map[uint32]writeHandler{},
@@ -186,13 +223,6 @@ func startScriptableServer(t *testing.T) *scriptableServer {
 		dropAlways:        map[CommandID]bool{},
 		quit:              make(chan struct{}),
 	}
-	s.wg.Add(1)
-	go s.acceptLoop()
-	// Belt and braces: most callers `defer srv.stop()`, but a t.Fatalf before that
-	// line, or a test that forgets it, would otherwise leave the goroutines running
-	// for the rest of the process. stop() is idempotent, so both can fire.
-	t.Cleanup(s.stop)
-	return s
 }
 
 // stop closes the listener and every accepted connection, then waits for the
@@ -206,7 +236,9 @@ func (s *scriptableServer) stop() {
 			s.peerConn = nil
 		}
 		s.peerMu.Unlock()
-		_ = s.ln.Close()
+		if s.ln != nil {
+			_ = s.ln.Close()
+		}
 		s.mu.Lock()
 		s.closed = true
 		for c := range s.conns {

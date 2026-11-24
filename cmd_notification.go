@@ -1275,35 +1275,28 @@ func (r *recoveryStreak) unhealthyTick() { r.healthy = 0 }
 
 func (r *recoveryStreak) reset() { r.failures, r.healthy, r.stable = 0, 0, false }
 
-// needsSlowStart reports whether the next recovery should ramp the subscriptions
-// back in chunks: they have not held since the last (re)subscribe, so the PLC
-// may not carry them all, and re-adding everything at once filled a CX7000's
-// router in tests.
-func (r *recoveryStreak) needsSlowStart() bool { return !r.stable }
-
 // recoveryMode chooses how recoverDeadSubscriptions brings subscriptions back.
+// Either way every wanted subscription is re-added: holding some back would
+// leave the caller missing data with nothing to say so.
 type recoveryMode int
 
 const (
-	// recoverAll releases every handle and re-adds everything at once.
+	// recoverAll releases every handle and re-adds every subscription.
 	recoverAll recoveryMode = iota + 1
-	// recoverRampAll releases every handle and ramps them back in chunks.
-	recoverRampAll
-	// recoverRampMissing keeps the live subscriptions and ramps in the missing.
-	recoverRampMissing
+	// recoverMissing keeps the live subscriptions and re-adds every missing one.
+	recoverMissing
 )
 
-// recoveryModeFor picks the mode for a recovery: at once after a stable stretch
-// or when the runtime left RUN (the loss is explained, not an overload),
-// otherwise a ramp, keeping live subscriptions when some still deliver.
+// recoveryModeFor re-adds only the missing ones when some still deliver and the
+// set has not held yet; otherwise it re-adds everything.
 func recoveryModeFor(r *recoveryStreak, someLive, runtimeRestarted bool) recoveryMode {
 	switch {
-	case !r.needsSlowStart() || runtimeRestarted:
+	case r.stable || runtimeRestarted:
 		return recoverAll
 	case someLive:
-		return recoverRampMissing
+		return recoverMissing
 	default:
-		return recoverRampAll
+		return recoverAll
 	}
 }
 
@@ -1359,6 +1352,9 @@ func (sess *Session) heartbeatWatch() {
 	silentWindows := 0
 	// probing: only the heartbeat is registered until beats flow again.
 	probing := false
+	// pausedLogged: the silence of a runtime known to be out of RUN was reported;
+	// reset by a beat, so the next pause is reported again.
+	pausedLogged := false
 	var lastFull time.Duration // monoNow() of the last full re-subscribe
 	beatTries := 0             // failed attempts to register the heartbeat itself
 
@@ -1483,6 +1479,7 @@ func (sess *Session) heartbeatWatch() {
 			// longer counts toward Confirm's two-in-a-row.
 			silentWindows = 0
 			beatTries = 0
+			pausedLogged = false
 			// The heartbeat alone is back: re-subscribe everything, once the backoff
 			// for re-subscribes that held only briefly has passed.
 			if probing {
@@ -1491,10 +1488,6 @@ func (sess *Session) heartbeatWatch() {
 					switch sess.recoverDeadSubscriptions(recoveryModeFor(&streak, false, sess.runtimeLeftRun.Load())) {
 					case recoveryDone:
 						probing = false
-						streak.attempt()
-						sess.warnIfFlapping(streak.failures)
-						lastFull = monoNow()
-					case recoveryOverloaded:
 						streak.attempt()
 						sess.warnIfFlapping(streak.failures)
 						lastFull = monoNow()
@@ -1591,10 +1584,19 @@ func (sess *Session) heartbeatWatch() {
 			"detail", "a runtime restart or CONFIG toggle stops delivery without dropping the connection, " +
 				"changing the symbol version or reporting an error",
 		}
-		if streak.failures == 0 {
+		// Every collapse at Error, since each loses the caller's data. A runtime known
+		// to be out of RUN is no collapse: said once at Info.
+		if state, known := sess.knownRuntimeState(); known && runtimeDefinitelyNotServing(state) {
+			if !pausedLogged {
+				pausedLogged = true
+				sess.logger.Info("no notifications while the PLC runtime is out of RUN; the subscriptions are restored when it returns",
+					"state", uint16(state))
+			}
+		} else if streak.failures == 0 {
 			sess.logger.Error(msg, args...)
 		} else {
-			sess.logger.Debug(msg, append(args, "retry", streak.failures)...)
+			sess.logger.Error("the PLC dropped the subscriptions again soon after they were restored",
+				append(args, "retry", streak.failures, "nextRetryWithin", sess.recoveryBackoffCeiling(streak.failures))...)
 		}
 
 		switch mode := sess.heartbeatRecoveryMode(); mode {
@@ -1647,11 +1649,6 @@ func (sess *Session) heartbeatWatch() {
 			streak.attempt()
 			lastFull = monoNow()
 			sess.warnIfFlapping(streak.failures)
-		case recoveryOverloaded:
-			streak.attempt()
-			lastFull = monoNow()
-			sess.warnIfFlapping(streak.failures)
-			probing = true
 		case recoveryDeferred:
 			// Nothing was attempted, so this says nothing about how hard recovery is.
 			// Counting it doubled the wait every window while a runtime sat in CONFIG,
@@ -1678,9 +1675,6 @@ const (
 	recoveryFailed recoveryOutcome = iota
 	recoveryDone
 	recoveryDeferred
-	// recoveryOverloaded: a ramp could not keep even its smallest step; the PLC
-	// does not carry the load, so the watcher backs off as from a flap.
-	recoveryOverloaded
 )
 
 func (sess *Session) recoverDeadSubscriptions(mode recoveryMode) recoveryOutcome {
@@ -1719,9 +1713,15 @@ func (sess *Session) recoverDeadSubscriptions(mode recoveryMode) recoveryOutcome
 	//
 	// bestEffortDeleteNotifications runs with userTeardown=false, so
 	// notificationChannel survives for the resubscribe that follows.
-	if mode != recoverRampMissing {
+	if mode == recoverAll {
 		stale := sess.takeNotificationHandles(true)
-		sess.releaseNotificationHandles(ctx, stale, "dead subscriptions before re-subscribing")
+		tally := sess.releaseNotificationHandles(ctx, stale, "dead subscriptions before re-subscribing")
+		// 0x715: the PLC dropped this client, as TwinCAT CE 2.10 does after a link
+		// stall; the heartbeat alone cannot tell this from a runtime restart.
+		if tally.clientGone > 0 {
+			sess.logger.Info("the PLC no longer knows this client (0x715): it dropped every subscription of this connection",
+				"clientUnknown", tally.clientGone, "requested", len(stale))
+		}
 	}
 
 	// Snapshot the caller's intent before trying. resubscribeNotifications treats
@@ -1747,39 +1747,18 @@ func (sess *Session) recoverDeadSubscriptions(mode recoveryMode) recoveryOutcome
 		sess.notifications.lock.Unlock()
 	}
 
-	if mode != recoverAll {
-		live, wanted, stopped := sess.rampSubscriptionsLocked(ctx)
+	var err error
+	if mode == recoverMissing {
+		err = sess.restoreMissingLocked(ctx)
 		restoreIntent()
-		if live == 0 && wanted > 0 {
-			sess.logger.Error("the PLC carried none of the subscriptions, not even the smallest step of the ramp; keeping them on file and retrying later",
-				"configs", wanted,
-				"detail", "the PLC stops delivering as soon as subscriptions are added. Subscribe fewer symbols, use a longer CycleTime, set a MaxDelay, or poll")
-			return recoveryOverloaded
+	} else {
+		err = sess.resubscribeNotificationsLocked()
+		if err != nil {
+			restoreIntent()
 		}
-		if stopped {
-			level := slog.LevelDebug
-			if sess.warnOncePerConnection("rampStopped") {
-				level = slog.LevelError
-			}
-			sess.logger.Log(ctx, level, "the PLC carries only part of the subscriptions; the rest stay wanted and are retried later",
-				"live", live, "wanted", wanted,
-				"detail", "after the last chunk added, the PLC stopped delivering or its router fell below the reserve. Subscribe fewer symbols, use a longer CycleTime, set a MaxDelay, or poll")
-		}
-		sess.rewatchOnlineChanges(ctx)
-		sess.notifications.lock.Lock()
-		sess.notifications.raiseRegistered()
-		sess.notifications.lock.Unlock()
-		sess.logger.Info("subscriptions re-established in steps after the heartbeat stopped", "live", live, "wanted", wanted)
-		return recoveryDone
 	}
-	// A recovery at once means the set had held or the runtime restarted: what
-	// earlier ramps learned about collapses no longer applies.
-	sess.lastRampLive, sess.rampCollapseAt = 0, 0
-	if err := sess.resubscribeNotificationsLocked(); err != nil {
-		restoreIntent()
-		if errors.Is(err, ErrRuntimeNotRunning) {
-			// The gate refused mid-flight: the runtime stopped serving between the
-			// check above and the attempt. Deferred, not failed.
+	if err != nil {
+		if sess.runtimeStoppedServing(ctx, err) {
 			sess.logger.Info("re-subscribe deferred: the PLC runtime stopped serving", "error", err)
 			return recoveryDeferred
 		}
@@ -1794,9 +1773,18 @@ func (sess *Session) recoverDeadSubscriptions(mode recoveryMode) recoveryOutcome
 	sess.notifications.lock.Unlock()
 	if bound == 0 && len(intent) > 0 {
 		restoreIntent()
+		if sess.runtimeStoppedServing(ctx, nil) {
+			sess.logger.Info("re-subscribe deferred: the PLC runtime stopped serving")
+			return recoveryDeferred
+		}
 		sess.logger.Error("re-subscribe bound nothing (PLC not serving yet); keeping the subscriptions on file and retrying in the next window",
 			"configs", len(intent))
 		return recoveryFailed
+	}
+	if bound < len(intent) {
+		sess.logger.Error("re-subscribe restored only part of the subscriptions; the rest stay wanted and are retried",
+			"live", bound, "wanted", len(intent),
+			"detail", "the PLC refused them or its router is below the reserve; the subscribe log names each one and why")
 	}
 	_ = sess.establishHeartbeat(ctx)
 	sess.rewatchOnlineChanges(ctx)
@@ -1804,6 +1792,20 @@ func (sess *Session) recoverDeadSubscriptions(mode recoveryMode) recoveryOutcome
 	sess.notifications.raiseRegistered()
 	sess.notifications.lock.Unlock()
 	sess.runtimeLeftRun.Store(false)
-	sess.logger.Info("subscriptions re-established after the heartbeat stopped")
+	sess.logger.Info("subscriptions re-established after the heartbeat stopped", "live", bound, "wanted", len(intent))
 	return recoveryDone
+}
+
+// runtimeStoppedServing reports whether the runtime leaving RUN explains a failed
+// re-subscribe; the 5 s state poll can lag behind the heartbeat.
+func (sess *Session) runtimeStoppedServing(ctx context.Context, err error) bool {
+	if errors.Is(err, ErrRuntimeNotRunning) {
+		return true
+	}
+	portGone := errors.Is(err, ReturnCodeGlobalTargetPortNotFound)
+	state, serr := sess.readRuntimeState(ctx, true)
+	if serr != nil {
+		return portGone
+	}
+	return portGone || state != ADSStateRun
 }
