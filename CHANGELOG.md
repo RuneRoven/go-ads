@@ -14,6 +14,15 @@ CX7000) and two TwinCAT 2.
 
 ### Behaviour that changes for existing callers
 
+- The library logs nothing unless given a logger. A `Session` without `WithLogger`, a `Client`
+  without `WithClientLogger`, and the standalone functions used to write to `slog.Default()`.
+  For the old output, pass `WithLogger(slog.Default())`, or call
+  `SetDefaultLogger(slog.Default())` once; `SetDefaultLogger` now also applies to sessions
+  and clients created without a logger.
+- `WriteToSymbol` and `WriteMultipleSymbols` send a write once. They used to repeat it once
+  after a reconnect, and a write whose answer was lost on the dropped connection could then
+  reach the PLC twice. A failed write now returns its error; repeating it is the caller's
+  decision. Reads still retry once across a reconnect.
 - `ReadFromSymbol` always reads from the PLC. It used to return the value decoded in the
   last 50 ms from cache, so a caller polling faster got the old value again with nothing to
   say it was old. `ReadMultipleSymbols` never cached.
@@ -28,9 +37,55 @@ CX7000) and two TwinCAT 2.
   router reads (`ErrRouterUnresponsive`). On TwinCAT 2 a full router stopped the whole
   runtime, and only a power cycle recovered it.
 - Large subscribes go out in chunks of up to 100, largest symbols first, each chunk committed
-  before the next.
+  before the next. A chunk the PLC stops answering partway is sent again at half size in the
+  same call, so a slow TwinCAT 2 does not leave the caller with skipped entries.
 - Calls after `Close` fail with an error that matches both `ErrDisconnected` and
   `ErrTransportClosed`.
+- A dropped connection, a failed socket write and a request timeout log at Warn, not Error:
+  the reconnect handles them. During a route handshake they stay at Debug. A full inbound
+  queue warns once a minute instead of once per dropped frame.
+- Errors from the AMS layer (dial, closed transport, timeout, cancel, router rejection,
+  route registration, identify) are `*ads.Error` values with a code. Their text changes;
+  `errors.Is` against the context errors, `ErrTransportClosed` and the `ReturnCode`
+  constants still matches, and `errors.As` still reaches `AMSError`.
+- Session errors carry codes too: a closed session (`ads.session.closed`), a call before
+  `Connect` (`ads.session.not_connected`), a reconnect that gave up
+  (`ads.session.reconnect_exhausted`), an unknown symbol (`ads.symbol.not_found`), a value
+  that cannot be encoded or decoded, an invalid argument, and a PLC that refused a read or
+  write. `AddSymbolNotification` now returns errors that match
+  `ErrNotificationDuplicate`, `ErrNotificationChannelMismatch` and
+  `ErrNotificationSymbolVanished`, as the batch call did; before, only their text said so.
+- Every Warn and Error log record carries `code` and `category` (see `ERRORS.md`), and
+  `ads_code` when the PLC or router answered with a return code. Some levels change:
+  - A failed reconnect attempt logs Warn, then Error once a minute while the outage lasts,
+    and Error when the session gives up. It used to log Error on every attempt. A log-based
+    health check that treated any Error as down now sees a short outage as Warn only.
+  - "session disconnected" and the flapping cooldown log Warn instead of Error.
+  - Released handles after a cleanup and sum-command fallbacks log Info instead of Warn.
+  - A datatype cycle and a broken array size log Error instead of Warn.
+  - Dropped samples for a full update channel or early buffer, and stale-cache detections,
+    warn at most once per 30 s with a count, instead of once per sample.
+  - Messages no longer carry counts; "restored only N/M" became `restored` and `wanted`
+    attributes.
+- Log records that carried the PLC's return code under the attribute `code` now carry it
+  under `ads_code`. The attribute `code` holds the library's own error code (see
+  `ERRORS.md`).
+- A subscription stays requested until `DeleteDeviceNotification` or `Close`, also when the
+  first add fails. The library retries it; before, a subscription the PLC refused at the first
+  add was forgotten. `AddSymbolNotifications` returns an error only when it accepted nothing
+  (closed, disconnected, other channel); a refusal or a transport failure shows per item, and
+  the item stays requested.
+- The update channel is bound by the first accepted add, also when the PLC refuses it, and is
+  freed when no subscription is left.
+- The handle `AddSymbolNotification` returned deletes its subscription after any number of
+  recoveries; the PLC's current number for it changes, the caller's does not.
+- A caller whose context ends while its add is in flight gets `ctx.Err()`; the subscription
+  stays requested.
+- `AddSymbolNotification` takes the batch path. On a PLC without sum commands, `ServerCycle2`
+  and `ServerOnChange2` fall back to the standard modes, as batches always did.
+- With the runtime out of RUN, an add is accepted and returns `ErrRuntimeNotRunning` (naming
+  the ADS state) for the item; it is added when RUN returns. `DeleteDeviceNotification` of a
+  number that is not one of the session's while disconnected returns `ErrDisconnected`.
 
 ### Symbols and datatypes
 
@@ -48,11 +103,25 @@ CX7000) and two TwinCAT 2.
   set back. If the PLC drops the set again, each collapse is logged at Error and the retries
   back off.
 - Cyclic subscriptions that stop while the heartbeat continues are restored individually.
+  When the heartbeat stops as well, the whole client is gone and the loss is handled as a
+  silence: the heartbeat is registered again too. Before, it could be left dead and then
+  tear down subscriptions that were delivering.
+- The heartbeat is registered once per pass, after the caller's adds and before their
+  callers get an answer, and is released with
+  the subscriptions on a silence or when the runtime leaves RUN. A PLC that drops the
+  client now raises one `EventClientDropped` whose `Count` includes the heartbeat, instead
+  of a second event for it. No link verdict is made while a subscribe request is in
+  flight; that request's own timeout covers a dead link.
 - At subscribe, the library warns about settings that overloaded PLCs in tests: a cycle faster
   than the first task, MaxDelay 0 at fast cycles, a long MaxDelay with fast sampling, and many
   on-change subscriptions on a fast first task. While subscriptions run, it warns when the
   router fills or delivery falls far behind.
 - Samples are delivered in order per handle. A re-subscribe keeps its first samples.
+- `Close` releases a subscribe that was still waiting for the PLC's answer. Before, its
+  registration could stay on the PLC and stream to the next session from the same NetID.
+- A subscribe chunk the PLC refuses item by item logs one line for the chunk, with the
+  count, the first symbol and its code; each symbol is logged at Debug. Before, every
+  refused symbol logged its own Error.
 - A re-subscribe that fails because the link is down, the connection drops, or the router
   does not answer no longer counts toward the three attempts per subscription. Before, a
   60 s outage followed by a flapping reconnect dropped all 550 subscriptions for good.
@@ -60,15 +129,26 @@ CX7000) and two TwinCAT 2.
   registered), recovery logs that the PLC dropped this client. A TwinCAT CE 2.10 PLC does that
   after a short link stall. The release log counts deleted, already gone (`0x714`) and client
   unknown (`0x715`) separately.
-- A recovery that the runtime refuses on its way to CONFIG is deferred, not counted as a
-  failure. Counted, it put the session into backoff, and after RUN the subscriptions took up to
+- While the runtime is out of RUN, recovery waits and logs one Info; nothing is attempted and
+  nothing counts as a failure. Once the runtime is in RUN again (not in the STOP it passes on
+  the way) every subscription is added again. Before, each
+  deferral counted, the session backed off, and after RUN the subscriptions took up to
   2 minutes to come back.
+- Restores, recoveries and online changes run as one pass on one goroutine, so they no longer
+  race each other or a caller's add. A pass that ends with subscriptions missing logs Error
+  once. Callbacks get `EventSubscriptionsLost` and `EventSubscriptionsRestored`.
 
 ### Online changes
 
 - The online-change counter is watched (TwinCAT 3, and TwinCAT 2 with TcSystem.lib) and
   carried in every batched read. A change re-checks the symbols in use and re-subscribes only
   the ones that changed. `ReasonOnlineChange` reports it.
+- A subscribed symbol that an online change removes stays requested and is added again by the
+  change that brings it back. An online change starts the re-add at once, also while recovery
+  is backing off. Each check run reports `EventOnlineChangeApplied` with the changed and
+  removed counts; each full reload reports `EventSymbolsReloaded`, with `Err` when it failed.
+- Symbol handles replaced by a reload or an online change are released only after a
+  subscribe in flight has finished, since it may still subscribe with one of them.
 
 ### Handles
 
@@ -83,6 +163,12 @@ CX7000) and two TwinCAT 2.
 
 ### Diagnostics
 
+- Errors are `*ads.Error` values with a stable code and a category (transient, config, plc,
+  bug) that says who acts. Match them with `errors.Is(err, ads.CodeSymbolNotFound)`;
+  `ERRORS.md` lists every code. The older `Err*` values still match.
+- `WithOnEvent` registers a callback for session events (`EventKind`): reconnects,
+  lost and restored subscriptions, runtime state, reloads. `StaleInfo` gains a `Code` next to
+  its `Reason`.
 - `WithTaskMonitor` reads the PLC's real-time CPU load, task load and overruns, and warns
   near the limits. It works on TwinCAT 2 and 3.
 - The library no longer leaves errors in the PLC's event log on every connection. It used to

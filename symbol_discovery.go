@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -58,7 +59,7 @@ func (sess *Session) ListSymbols() (map[string]SymbolView, error) {
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
 	if !sess.cache.symbolsFullyLoaded {
-		return nil, fmt.Errorf("full symbol discovery has not been run; call LoadSymbols() or LoadSymbolsSlow() first")
+		return nil, newError(CodeSymbolNotLoaded, "", errors.New("call LoadSymbols() or LoadSymbolsSlow() first"))
 	}
 	out := make(map[string]SymbolView, len(sess.cache.symbols))
 	for _, v := range sess.cache.symbols {
@@ -136,7 +137,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	// Step 1: Read symbol version
 	version, err := sess.client.Load().GetSymbolVersion(ctx)
 	if err != nil {
-		sess.logger.Warn("failed to read symbol version during slow discovery", "error", err)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "failed to read symbol version during slow discovery")
 	} else {
 		sess.cache.lock.Lock()
 		sess.cache.symbolVersion = version
@@ -310,6 +311,15 @@ func (sess *Session) logSymbolGot(sym *symbol) {
 // getSymbol returns the internal *symbol for the named symbol. Used by
 // in-package code paths that need direct access to mutable symbol state
 // (notifications, reads, writes). External callers should use GetSymbol.
+// symbolLookupError codes a lookup the PLC refused because it does not know
+// the name; any other failure keeps its own code.
+func symbolLookupError(name string, err error) error {
+	if !errors.Is(err, ReturnCodeDeviceSymbolNoFound) {
+		return fmt.Errorf("symbol %q: %w", name, err)
+	}
+	return newError(CodeSymbolNotFound, "", fmt.Errorf("symbol %q: %w", name, err))
+}
+
 func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol, error) {
 	sess.cache.lock.Lock()
 	localSymbol, ok := sess.cache.symbols[symbolKey(symbolName)]
@@ -341,7 +351,7 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 			case swapped:
 				sess.cache.lock.Unlock()
 				sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release orphan symbol handle after cache swap")
-				return nil, fmt.Errorf("symbol cache reloaded during handle acquisition for %q; retry", symbolName)
+				return nil, newError(CodeSymbolCacheStranded, "", fmt.Errorf("cache reloaded while getting the handle of %q; retry", symbolName))
 			case localSymbol.Handle != 0:
 				// Another goroutine set the handle while we were waiting — release ours.
 				sess.cache.lock.Unlock()
@@ -362,7 +372,7 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	gen := sess.epoch()
 	sym, err := sess.client.Load().GetSymbolInfoByName(ctx, symbolName)
 	if err != nil {
-		return nil, fmt.Errorf("symbol %q not found and on-demand lookup failed: %w", symbolName, err)
+		return nil, symbolLookupError(symbolName, err)
 	}
 	// Members are linked before the symbol is shared; an incomplete lookup is
 	// not cached, so the next call asks again.
@@ -372,7 +382,7 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 
 	handle, err := sess.client.Load().GetHandleByName(ctx, symbolName)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get handle for %q: %w", symbolName, err)
+		return nil, symbolLookupError(symbolName, err)
 	}
 	sym.Handle = handle
 
@@ -381,7 +391,7 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	if sess.epoch() != gen {
 		sess.cache.lock.Unlock()
 		sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release symbol handle after a reload during resolution")
-		return nil, fmt.Errorf("symbol cache reloaded while resolving %q; retry", symbolName)
+		return nil, newError(CodeSymbolCacheStranded, "", fmt.Errorf("cache reloaded while resolving %q; retry", symbolName))
 	}
 	// Check if another goroutine resolved this symbol while we were waiting
 	if existing, ok := sess.cache.symbols[symbolKey(symbolName)]; ok {
@@ -410,7 +420,7 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 // releaseSymbolHandle gives back a handle no cache entry keeps; failure is only logged.
 func (sess *Session) releaseSymbolHandle(ctx context.Context, name string, handle uint32, warning string) {
 	if err := sess.client.Load().ReleaseHandle(ctx, handle); err != nil {
-		sess.logger.Warn(warning, "symbol", name, "handle", handle, "error", err)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolHandleReleaseFailed, err, warning, "symbol", name, "handle", handle)
 	}
 }
 
@@ -629,7 +639,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	// Read symbol version
 	version, err := sess.client.Load().GetSymbolVersion(ctx)
 	if err != nil {
-		sess.logger.Warn("failed to read symbol version during LoadSymbolList", "error", err)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "failed to read symbol version during LoadSymbolList")
 	} else {
 		sess.cache.lock.Lock()
 		sess.cache.symbolVersion = version

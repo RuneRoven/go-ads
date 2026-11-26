@@ -474,55 +474,9 @@ func TestNextFlapCount_MetronomeEscalates(t *testing.T) {
 	}
 }
 
-// TestReconnect_LogsAtError: while a session is down nothing is read, and in
-// notification mode every sample in the gap is lost. umh-core's benthos health
-// check holds a data-flow component out of active on any error line and has no
-// allowlist, so the level is what makes an outage visible downstream.
-func TestReconnect_LogsAtError(t *testing.T) {
-	srv := startScriptableServer(t)
-	logs := &testLogHandler{}
-	sess := newDialableTestSession(t, srv.host, srv.port, 1)
-	sess.logger = slog.New(logs)
-	t.Cleanup(func() { sess.markClosed() })
-
-	// Nothing to dial: the loop fails at the first step and exhausts its one
-	// attempt, which is the shape of a PLC that has gone away.
-	srv.stop()
-
-	if err := sess.Reconnect(context.Background()); err == nil {
-		t.Fatal("Reconnect against a stopped server returned nil")
-	}
-
-	errs := logs.recordsByLevel(slog.LevelError)
-	if len(errs) == 0 {
-		t.Fatal("a failed reconnect logged no error: umh-core sees a healthy component while no data is read")
-	}
-	want := []string{
-		"session disconnected",             // the transition into not serving
-		"reconnect dial/start failed",      // the attempt
-		"max reconnect attempts exhausted", // giving up
-	}
-	for _, msg := range want {
-		var found bool
-		for _, rec := range errs {
-			if strings.Contains(rec.Message, msg) {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Errorf("no Error record contains %q; levels on the reconnect path decayed", msg)
-		}
-	}
-}
-
-// Every failed attempt logs at Error, not just the first. Reporting only the
-// first left a long outage looking healthy: once the consumer's rolling error
-// window passed that one line the component read as fine, and the only thing
-// still printing was "reconnect backoff" at Info, which announces a retry but
-// never says what failed. An operator watching a down bridge has to see the
-// cause on each attempt.
-func TestReconnect_LogsEveryFailedAttemptAtError(t *testing.T) {
+// A reconnect logs Warn while it may still recover, and Error when it gives up:
+// a transient outage is not an action item until it persists (decision 4a).
+func TestReconnect_LogsWarnThenErrorOnGiveUp(t *testing.T) {
 	srv := startScriptableServer(t)
 	logs := &testLogHandler{}
 	const attempts = 3
@@ -530,20 +484,64 @@ func TestReconnect_LogsEveryFailedAttemptAtError(t *testing.T) {
 	sess.logger = slog.New(logs)
 	t.Cleanup(func() { sess.markClosed() })
 
+	// Nothing to dial: the shape of a PLC that has gone away.
 	srv.stop()
 	if err := sess.Reconnect(context.Background()); err == nil {
 		t.Fatal("Reconnect against a stopped server returned nil")
 	}
 
-	var failures int
-	for _, rec := range logs.recordsByLevel(slog.LevelError) {
-		if strings.Contains(rec.Message, "reconnect dial/start failed") ||
-			strings.Contains(rec.Message, "reconnect step failed") {
-			failures++
+	want := map[string]slog.Level{
+		"session disconnected":             slog.LevelWarn,
+		"reconnect dial/start failed":      slog.LevelWarn,
+		"max reconnect attempts exhausted": slog.LevelError,
+	}
+	for msg, level := range want {
+		rec := logs.findByMessage(msg)
+		switch {
+		case rec == nil:
+			t.Errorf("no record contains %q", msg)
+		case rec.Level != level:
+			t.Errorf("%q logged at %v, want %v", msg, rec.Level, level)
+		case rec.Attrs["code"] == "":
+			t.Errorf("%q logged without a code", msg)
+		default:
 		}
 	}
-	if failures < attempts {
-		t.Errorf("only %d of %d failed attempts logged at Error — the later ones decayed to Debug, "+
-			"so an outage outlasting the consumer's error window reads as healthy", failures, attempts)
+	var loud int
+	for _, rec := range logs.recordsByLevel(slog.LevelWarn) {
+		if strings.Contains(rec.Message, "reconnect dial/start failed") {
+			loud++
+		}
+	}
+	if loud != 1 {
+		t.Errorf("%d of %d quick failed attempts logged at Warn or above, want only the first", loud, attempts)
+	}
+}
+
+// A failure that keeps repeating logs Warn once, then Error once per minute while
+// it lasts, so a consumer's rolling error window never reads a long outage as
+// healthy; a success starts the next streak at Warn again.
+func TestTransientFailure_WarnThenOneErrorWhenPersistent(t *testing.T) {
+	var p persistLog
+	t0 := time.Unix(1000, 0)
+	steps := []struct {
+		at   time.Duration
+		want slog.Level
+	}{
+		{at: 0, want: slog.LevelWarn},
+		{at: 10 * time.Second, want: slog.LevelDebug},
+		{at: 59 * time.Second, want: slog.LevelDebug},
+		{at: persistAfter, want: slog.LevelError},
+		{at: persistAfter + time.Second, want: slog.LevelDebug},
+		{at: 2 * persistAfter, want: slog.LevelError},
+	}
+	for _, st := range steps {
+		if got := p.level(t0.Add(st.at)); got != st.want {
+			t.Errorf("failure at +%v logged at %v, want %v", st.at, got, st.want)
+		}
+	}
+	p.reset()
+	if got := p.level(t0.Add(3 * persistAfter)); got != slog.LevelWarn {
+		t.Errorf("first failure after a success logged at %v, want Warn", got)
 	}
 }

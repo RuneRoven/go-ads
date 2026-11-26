@@ -1,7 +1,7 @@
 package ads
 
 import (
-	"fmt"
+	"context"
 	"log/slog"
 	"net"
 	"time"
@@ -11,7 +11,7 @@ import (
 type SessionOption func(*Session)
 
 // WithLogger sets the logger for the Session and the underlying Client.
-// If not provided, slog.Default() is used.
+// Without it the Session logs nothing (see SetDefaultLogger).
 func WithLogger(logger *slog.Logger) SessionOption {
 	return func(s *Session) {
 		if logger != nil {
@@ -44,8 +44,7 @@ func WithLocalBindIP(ip string) SessionOption {
 		parsed := net.ParseIP(ip)
 		if parsed == nil {
 			if s.logger != nil {
-				s.logger.Warn("WithLocalBindIP: invalid IP, ignoring (using OS-default routing)",
-					"ip", ip)
+				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithLocalBindIP: invalid IP, ignoring (using OS-default routing)", "ip", ip)
 			}
 			return
 		}
@@ -145,34 +144,34 @@ func DefaultBackoffConfig() BackoffConfig {
 // (caps that defeat the slow-tier ramp).
 func (c BackoffConfig) Validate() error {
 	if c.InitialInterval <= 0 {
-		return fmt.Errorf("BackoffConfig.InitialInterval must be > 0 (got %v); zero-delay retries exhaust ephemeral ports", c.InitialInterval)
+		return invalidArg("BackoffConfig.InitialInterval must be > 0 (got %v); zero-delay retries exhaust ephemeral ports", c.InitialInterval)
 	}
 	if c.MidInterval <= 0 {
-		return fmt.Errorf("BackoffConfig.MidInterval must be > 0 (got %v)", c.MidInterval)
+		return invalidArg("BackoffConfig.MidInterval must be > 0 (got %v)", c.MidInterval)
 	}
 	if c.SlowInterval <= 0 {
-		return fmt.Errorf("BackoffConfig.SlowInterval must be > 0 (got %v)", c.SlowInterval)
+		return invalidArg("BackoffConfig.SlowInterval must be > 0 (got %v)", c.SlowInterval)
 	}
 	if c.MaxInterval <= 0 {
-		return fmt.Errorf("BackoffConfig.MaxInterval must be > 0 (got %v)", c.MaxInterval)
+		return invalidArg("BackoffConfig.MaxInterval must be > 0 (got %v)", c.MaxInterval)
 	}
 	if c.InitialAttempts < 0 {
-		return fmt.Errorf("BackoffConfig.InitialAttempts must be >= 0 (got %d); negative silently skips the tier", c.InitialAttempts)
+		return invalidArg("BackoffConfig.InitialAttempts must be >= 0 (got %d); negative silently skips the tier", c.InitialAttempts)
 	}
 	if c.MidAttempts < 0 {
-		return fmt.Errorf("BackoffConfig.MidAttempts must be >= 0 (got %d)", c.MidAttempts)
+		return invalidArg("BackoffConfig.MidAttempts must be >= 0 (got %d)", c.MidAttempts)
 	}
 	if c.SlowAttempts < 0 {
-		return fmt.Errorf("BackoffConfig.SlowAttempts must be >= 0 (got %d)", c.SlowAttempts)
+		return invalidArg("BackoffConfig.SlowAttempts must be >= 0 (got %d)", c.SlowAttempts)
 	}
 	if c.MidInterval < c.InitialInterval {
-		return fmt.Errorf("BackoffConfig.MidInterval (%v) < InitialInterval (%v); tiers must be monotonically non-decreasing", c.MidInterval, c.InitialInterval)
+		return invalidArg("BackoffConfig.MidInterval (%v) < InitialInterval (%v); tiers must be monotonically non-decreasing", c.MidInterval, c.InitialInterval)
 	}
 	if c.SlowInterval < c.MidInterval {
-		return fmt.Errorf("BackoffConfig.SlowInterval (%v) < MidInterval (%v); tiers must be monotonically non-decreasing", c.SlowInterval, c.MidInterval)
+		return invalidArg("BackoffConfig.SlowInterval (%v) < MidInterval (%v); tiers must be monotonically non-decreasing", c.SlowInterval, c.MidInterval)
 	}
 	if c.MaxInterval < c.SlowInterval {
-		return fmt.Errorf("BackoffConfig.MaxInterval (%v) < SlowInterval (%v); cap below slow tier defeats the ramp", c.MaxInterval, c.SlowInterval)
+		return invalidArg("BackoffConfig.MaxInterval (%v) < SlowInterval (%v); cap below slow tier defeats the ramp", c.MaxInterval, c.SlowInterval)
 	}
 	return nil
 }
@@ -185,8 +184,7 @@ func WithBackoff(cfg BackoffConfig) SessionOption {
 	return func(s *Session) {
 		if err := cfg.Validate(); err != nil {
 			if s.logger != nil {
-				s.logger.Warn("WithBackoff: invalid config, keeping current value",
-					"error", err)
+				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, err, "WithBackoff: invalid config, keeping current value")
 			}
 			return
 		}
@@ -342,6 +340,14 @@ func WithOnReconnect(fn func()) SessionOption {
 	}
 }
 
+// WithOnEvent registers fn for the session's events (see EventKind). Calls run
+// in order on one goroutine; while fn is slow, later events of a kind coalesce.
+func WithOnEvent(fn func(Event)) SessionOption {
+	return func(s *Session) {
+		s.onEvent = fn
+	}
+}
+
 // WithSymbolVersionStrategy selects the online-change handling strategy.
 // Default: SymbolVersionAutoReload (zero-value, applies if option not set).
 //
@@ -357,8 +363,7 @@ func WithSymbolVersionStrategy(s SymbolVersionStrategy) SessionOption {
 			sess.versionStrategy = s
 		default:
 			if sess.logger != nil {
-				sess.logger.Warn("invalid SymbolVersionStrategy, using AutoReload",
-					"got", uint8(s))
+				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "invalid SymbolVersionStrategy, using AutoReload", "got", uint8(s))
 			}
 			sess.versionStrategy = SymbolVersionAutoReload
 		}
@@ -376,7 +381,7 @@ func WithMaxSymbolVersionReloadAttempts(n int) SessionOption {
 	return func(sess *Session) {
 		if n < 1 {
 			if sess.logger != nil {
-				sess.logger.Warn("WithMaxSymbolVersionReloadAttempts: n<1 rejected, keeping current value", "n", n)
+				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithMaxSymbolVersionReloadAttempts: n<1 rejected, keeping current value", "n", n)
 			}
 			return
 		}
@@ -390,7 +395,7 @@ func WithSymbolVersionReloadWindow(d time.Duration) SessionOption {
 	return func(sess *Session) {
 		if d <= 0 {
 			if sess.logger != nil {
-				sess.logger.Warn("WithSymbolVersionReloadWindow: d<=0 rejected, keeping current value", "d", d)
+				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithSymbolVersionReloadWindow: d<=0 rejected, keeping current value", "d", d)
 			}
 			return
 		}
@@ -431,8 +436,7 @@ func WithNotificationHeartbeat(interval time.Duration, missed int) SessionOption
 			// slow one. Clamp rather than fail.
 			if interval > maxADSCycleTime {
 				if s.logger != nil {
-					s.logger.Warn("heartbeat interval exceeds what ADS can express; clamping",
-						"requested", interval, "using", maxADSCycleTime)
+					logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionClamped, nil, "heartbeat interval exceeds what ADS can express; clamping", "requested", interval, "using", maxADSCycleTime)
 				}
 				interval = maxADSCycleTime
 			}
@@ -478,8 +482,7 @@ func WithHeartbeatRecovery(mode HeartbeatRecovery) SessionOption {
 			s.heartbeatRecovery = mode
 		default:
 			if s.logger != nil {
-				s.logger.Warn("WithHeartbeatRecovery: unrecognised mode, keeping the default",
-					"mode", int(mode), "using", HeartbeatRecoveryImmediate.String())
+				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithHeartbeatRecovery: unrecognised mode, keeping the default", "mode", int(mode), "using", HeartbeatRecoveryImmediate.String())
 			}
 		}
 	}
@@ -526,12 +529,17 @@ func WithoutNotificationHeartbeat() SessionOption {
 }
 
 // WithTaskMonitor reads the PLC's real-time CPU load and the cycle and exceed
-// counters of its tasks every interval on the notification heartbeat watcher. It logs a Warn when the CPU load reaches 90% of its configured limit,
-// or a task overran its cycle or used more than 80% of it since the previous
-// reading. Off by default; it costs a few small reads per interval and needs the
-// heartbeat. Intervals under 10 s become 10 s.
+// counters of its tasks every interval while connected. It logs a Warn when the
+// CPU load reaches 90% of its configured limit, or a task overran its cycle or
+// used more than 80% of it since the previous reading. Off by default and with
+// an interval of 0 or less; it costs a few small reads per interval and does not
+// need the heartbeat. Intervals under 10 s become 10 s.
 func WithTaskMonitor(interval time.Duration) SessionOption {
 	return func(s *Session) {
+		if interval <= 0 {
+			s.taskMonitorInterval = 0
+			return
+		}
 		s.taskMonitorInterval = max(interval, 10*time.Second)
 	}
 }

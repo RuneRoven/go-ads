@@ -577,8 +577,16 @@ func TestOnlineChange_HeartbeatRecoveryRegistersTheCounterAgain(t *testing.T) {
 	}
 	sess.watchOnlineChanges(context.Background())
 
-	if outcome := sess.recoverDeadSubscriptions(recoverAll); outcome != recoveryDone {
-		t.Fatalf("recovery outcome %v", outcome)
+	// A silence took every registration with it: the table forgets the dead
+	// beat, and once a pass restored the subscriptions the counter comes back.
+	const beat = 0xBEA7
+	sess.notifications.heartbeatHandle.Store(beat)
+	sess.startShell().postWait(shellMsg{do: func(sh *shell) {
+		sh.runSubs(actForgetBeat{Handle: beat})
+		sh.emitted(Event{Kind: EventSubscriptionsRestored})
+	}})
+	for deadline := time.Now().Add(2 * time.Second); f.counterAdds.Load() < 2 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
 	}
 	if n := f.counterAdds.Load(); n != 2 {
 		t.Errorf("counter registered %d times, want again after the recovery", n)
@@ -640,5 +648,176 @@ func TestPoll_SymbolVersionMoveRunsTheStrategy(t *testing.T) {
 	}
 	if n := withVersion.Load(); n != 3 {
 		t.Errorf("symbol version carried in %d reads, want 3", n)
+	}
+}
+
+// A counter that moves on every read (a stale handle that now reads another,
+// changing variable) must not make a batched read retry for ever.
+func TestReadMultiple_OnlineChangeRetryIsBounded(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.b")
+	counter := f.plc.handleFor(onlineChangeCounters[0])
+	b := f.plc.handleFor("MAIN.b")
+	srv.onRead(GroupSymbolValueByHandle, func(_, offset, _ uint32) (ReturnCode, []byte) {
+		switch offset {
+		case counter:
+			return ReturnCodeNoErrors, binary.LittleEndian.AppendUint32(nil, f.count.Add(1))
+		case b:
+			return ReturnCodeNoErrors, make([]byte, 4)
+		default:
+			return ReturnCodeDeviceSymbolNoFound, nil
+		}
+	})
+	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, []byte{1} })
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
+	f.seedAt(sess, "MAIN.b", "DINT", 4)
+	sess.watchOnlineChanges(context.Background())
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := sess.ReadMultipleSymbols(ctx, []string{"MAIN.b"})
+	if ctx.Err() != nil {
+		t.Fatal("ReadMultipleSymbols was still retrying after 5 s: the retry is not bounded")
+	}
+	if err == nil {
+		t.Error("no error although every read saw the counter move; the values may predate the change")
+	}
+}
+
+// removeName makes the fake answer 0x710 for name until restoreName.
+func (f *fakeCounterPLC) removeName(name string) uint32 {
+	f.plc.mu.Lock()
+	defer f.plc.mu.Unlock()
+	h := f.plc.handles[strings.ToLower(name)]
+	delete(f.plc.handles, strings.ToLower(name))
+	return h
+}
+
+func (f *fakeCounterPLC) restoreName(name string, h uint32) {
+	f.plc.mu.Lock()
+	f.plc.handles[strings.ToLower(name)] = h
+	f.plc.mu.Unlock()
+}
+
+// subscribeOnCounter subscribes names on a counter session and forgets the adds.
+func subscribeOnCounter(t *testing.T, sess *Session, f *fakeCounterPLC, names ...string) chan *Update {
+	t.Helper()
+	ch := make(chan *Update, 8)
+	for _, n := range names {
+		if _, err := sess.AddSymbolNotification(context.Background(), n, 0, 10*time.Millisecond, TransModeServerCycle, ch); err != nil {
+			t.Fatalf("subscribe %s: %v", n, err)
+		}
+	}
+	f.mu.Lock()
+	f.adds = nil
+	f.mu.Unlock()
+	return ch
+}
+
+func (f *fakeCounterPLC) addsAt(offset uint32) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, a := range f.adds {
+		if a.Offset == offset {
+			n++
+		}
+	}
+	return n
+}
+
+// A finished check reports what it found: changed and removed symbols in use.
+func TestEvent_OnlineChangeApplied(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.a", "MAIN.b", "MAIN.c")
+	got := &eventLog{}
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat(), WithOnEvent(got.add))
+	f.seedAt(sess, "MAIN.a", "INT", 2) // changed: the fake reports DINT
+	f.seedAt(sess, "MAIN.b", "DINT", 4)
+	f.seedAt(sess, "MAIN.c", "DINT", 4)
+	subscribeOnCounter(t, sess, f, "MAIN.a", "MAIN.b", "MAIN.c")
+	sess.watchOnlineChanges(context.Background())
+	f.removeName("MAIN.c")
+
+	f.change()
+	time.Sleep(50 * time.Millisecond)
+	waitCheckDone(t, sess)
+
+	waitUntil(t, 2*time.Second, "the online-change event", func() bool {
+		return firstEvent(got, EventOnlineChangeApplied) != nil
+	})
+	ev := firstEvent(got, EventOnlineChangeApplied)
+	if ev.Changed != 1 || ev.Removed != 1 {
+		t.Errorf("event Changed=%d Removed=%d, want 1 and 1", ev.Changed, ev.Removed)
+	}
+}
+
+// A subscribed symbol an online change removed stays requested and is added
+// again by the check after the change that brings it back.
+func TestOnlineChange_RemovedSymbolReturnsWhenRestored(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.a", "MAIN.b")
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
+	f.seedAt(sess, "MAIN.a", "DINT", 4)
+	f.seedAt(sess, "MAIN.b", "DINT", 4)
+	subscribeOnCounter(t, sess, f, "MAIN.a", "MAIN.b")
+	sess.watchOnlineChanges(context.Background())
+
+	hb := f.removeName("MAIN.b")
+	f.change()
+	time.Sleep(50 * time.Millisecond)
+	waitCheckDone(t, sess)
+	if !slices.ContainsFunc(sess.requestedNames(), func(n string) bool { return strings.EqualFold(n, "MAIN.b") }) {
+		t.Fatalf("removed b is no longer requested: %v", sess.requestedNames())
+	}
+
+	f.restoreName("MAIN.b", hb)
+	f.change()
+	time.Sleep(50 * time.Millisecond)
+	waitCheckDone(t, sess)
+	waitUntil(t, 3*time.Second, "b added again after it returned", func() bool { return f.addsAt(hb) > 0 })
+}
+
+// Every trigger of the counter registration goes through the shell, which runs
+// one at a time: concurrent triggers make one registration, not a race.
+func TestCounter_OneRegistrationUnderConcurrentTriggers(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.b")
+	srv.delayBefore(CommandIDAddDeviceNotification, 0, 50*time.Millisecond)
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
+	f.seedAt(sess, "MAIN.b", "DINT", 4)
+	sess.startShell().postWait(shellMsg{do: func(sh *shell) {
+		for range 5 {
+			sh.watchCounter()
+		}
+	}})
+	waitUntil(t, 2*time.Second, "the counter registered", func() bool { return sess.onlineChange.notif.Load() != 0 })
+	time.Sleep(200 * time.Millisecond)
+	if n := f.counterAdds.Load(); n != 1 {
+		t.Errorf("counter registered %d times for five triggers, want 1", n)
+	}
+}
+
+// A rewatch that arrives while a registration runs is not lost: the dead
+// registration is replaced once the running one ends.
+func TestCounter_RewatchDuringARegistrationRunsAgain(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.b")
+	srv.delayBefore(CommandIDAddDeviceNotification, 0, 50*time.Millisecond)
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
+	f.seedAt(sess, "MAIN.b", "DINT", 4)
+	sess.startShell().postWait(shellMsg{do: func(sh *shell) {
+		sh.watchCounter()
+		sh.rewatchCounter()
+	}})
+	waitUntil(t, 2*time.Second, "a second registration", func() bool { return f.counterAdds.Load() >= 2 })
+	time.Sleep(200 * time.Millisecond)
+	if n := f.counterAdds.Load(); n != 2 {
+		t.Errorf("counter registered %d times, want 2", n)
 	}
 }

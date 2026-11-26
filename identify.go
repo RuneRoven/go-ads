@@ -95,7 +95,7 @@ func IdentifyRemote(ctx context.Context, host string) (RemoteIdentity, error) {
 func IdentifyRemoteWithLogger(ctx context.Context, logger *slog.Logger, host string) (RemoteIdentity, error) {
 	h, port, err := splitHostRouterPort(host)
 	if err != nil {
-		return RemoteIdentity{}, fmt.Errorf("identify: %w", err)
+		return RemoteIdentity{}, newError(CodeTargetDiscoveryFailed, "IdentifyRemote", err)
 	}
 	return identifyRemoteFrom(ctx, logger, nil, h, port)
 }
@@ -108,7 +108,12 @@ func IdentifyRemoteWithLogger(ctx context.Context, logger *slog.Logger, host str
 // AMSEndpoint.RouterPort (a NAT-forwarded PLC) or the caller embedded one in the
 // host string. Being a parameter also lets tests run a stub responder on an
 // ephemeral port instead of needing the protocol's fixed port to be free.
-func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP, host string, port int) (RemoteIdentity, error) {
+func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP, host string, port int) (id RemoteIdentity, err error) {
+	defer func() {
+		if err != nil {
+			err = newError(CodeTargetDiscoveryFailed, "IdentifyRemote", err)
+		}
+	}()
 	if logger == nil {
 		logger = getDefaultLogger()
 	}

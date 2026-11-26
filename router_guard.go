@@ -100,14 +100,14 @@ func (sess *Session) routerBudget(ctx context.Context, reqs []SumNotificationReq
 	}
 	maxMem, avail, err, unanswered := c.routerMemoryAnswered(ctx)
 	if unanswered {
-		sess.logger.Error("not subscribing: the PLC answered neither of two router reads; it is overloaded or unreachable",
+		logCode(ctx, sess.logger, slog.LevelError, CodeRouterUnresponsive, nil, "not subscribing: the PLC answered neither of two router reads; it is overloaded or unreachable",
 			"subscriptions", len(reqs), "requestTimeout", c.requestTimeout,
 			"detail", "an overloaded PLC stops answering requests shortly before it drops every subscription; subscribe again once it answers")
-		return 0, ErrRouterUnresponsive
+		return 0, newError(CodeRouterUnresponsive, "", nil)
 	}
 	if err != nil || maxMem == 0 {
-		sess.logger.Log(ctx, sess.repeats.level("routerUnreadable"),
-			"cannot read the PLC router's memory; subscriptions are not checked against it", "error", err)
+		logCode(ctx, sess.logger, sess.gate.once(0, "routerUnreadable", slog.LevelWarn), CodeRouterMemoryUnreadable, err,
+			"cannot read the PLC router's memory; subscriptions are not checked against it")
 		return len(reqs), nil
 	}
 	reserve := max(int64(maxMem)/10, routerReserveMin)
@@ -123,17 +123,17 @@ func (sess *Session) routerBudget(ctx context.Context, reqs []SumNotificationReq
 		keep++
 	}
 	if keep < len(reqs) {
-		sess.logger.Error("not subscribing all of these: the PLC router would be left with less than its reserve",
+		logCode(ctx, sess.logger, slog.LevelError, CodeRouterMemoryLow, nil, "not subscribing all of these: the PLC router would be left with less than its reserve",
 			"sent", keep, "refused", len(reqs)-keep, "routerMem", maxMem, "free", avail, "reserve", reserve,
 			"detail", "on TwinCAT 2 a full router stopped the whole runtime in tests and only a power cycle recovered it; subscribe fewer symbols, or structs and arrays instead of their members, or poll")
 	}
 	if left := int64(avail) - need; keep > 0 && left < int64(maxMem)/4 {
-		sess.logger.Log(ctx, sess.repeats.level("routerLow"),
+		logCode(ctx, sess.logger, sess.gate.once(0, "routerLow", slog.LevelWarn), CodeRouterMemoryLow, nil,
 			"the PLC router will have less than a quarter of its memory free after this subscribe",
 			"routerMem", maxMem, "freeAfter", left)
 	}
 	if keep < len(reqs) {
-		return keep, ErrRouterMemoryLow
+		return keep, newError(CodeRouterMemoryLow, "", nil)
 	}
 	return keep, nil
 }
@@ -177,13 +177,13 @@ func (sess *Session) watchRouter(ctx context.Context, w *routerWatch) {
 	detail := "a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll"
 	switch {
 	case int64(avail) < reserve:
-		sess.logger.Log(ctx, level("routerWatchFull", slog.LevelError), "the PLC router is nearly full while subscriptions run",
+		logCode(ctx, sess.logger, level("routerWatchFull", slog.LevelError), CodeRouterMemoryLow, nil, "the PLC router is nearly full while subscriptions run",
 			"routerMem", maxMem, "free", avail, "reserve", reserve, "detail", detail)
 	case avail < maxMem/4:
-		sess.logger.Log(ctx, level("routerWatchLow", slog.LevelWarn), "the PLC router has less than a quarter of its memory free while subscriptions run",
+		logCode(ctx, sess.logger, level("routerWatchLow", slog.LevelWarn), CodeRouterMemoryLow, nil, "the PLC router has less than a quarter of its memory free while subscriptions run",
 			"routerMem", maxMem, "free", avail, "detail", detail)
 	case fell > int64(maxMem)/4:
-		sess.logger.Log(ctx, level("routerWatchFalling", slog.LevelWarn), "the PLC router's free memory is falling fast while subscriptions run",
+		logCode(ctx, sess.logger, level("routerWatchFalling", slog.LevelWarn), CodeRouterMemoryLow, nil, "the PLC router's free memory is falling fast while subscriptions run",
 			"routerMem", maxMem, "free", avail, "fellWithinMinute", fell, "detail", detail)
 	default:
 	}

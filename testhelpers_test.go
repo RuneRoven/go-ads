@@ -176,9 +176,15 @@ func testEndpoint() AMSEndpoint {
 // and exercise the cache-aware handler.
 func newTestConnection() *Session {
 	ctx, cancel := context.WithCancel(context.Background())
+	closed := make(chan struct{})
+	var once sync.Once
+	shutdown := func() {
+		cancel()
+		once.Do(func() { close(closed) }) // ends the shell
+	}
 	conn := &Session{
-		lifecycle:     &sessionLifecycle{ctx: ctx, shutdown: cancel},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), configsByKey: make(map[string]struct{}), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		lifecycle:     &sessionLifecycle{ctx: ctx, shutdown: shutdown, closedCh: closed},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
 	}
@@ -308,6 +314,7 @@ func (h *testLogHandler) Handle(_ context.Context, r slog.Record) error {
 		collectAttr(attrs, h.groups, a)
 		return true
 	})
+	checkLogRecord(r, attrs)
 	root := h.root()
 	root.mu.Lock()
 	root.records = append(root.records, logRecord{Level: r.Level, Message: r.Message, Attrs: attrs})
@@ -336,6 +343,20 @@ func (h *testLogHandler) WithGroup(name string) slog.Handler {
 		with:   h.with,
 		groups: append(append([]string{}, h.groups...), name),
 	}
+}
+
+// lastByMessage is findByMessage for the most recent match.
+func (h *testLogHandler) lastByMessage(msg string) *logRecord {
+	root := h.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	for i := len(root.records) - 1; i >= 0; i-- {
+		if strings.Contains(root.records[i].Message, msg) {
+			r := root.records[i]
+			return &r
+		}
+	}
+	return nil
 }
 
 func (h *testLogHandler) findByMessage(msg string) *logRecord {
@@ -551,4 +572,22 @@ func (h *testLogHandler) countByMessage(msg string) int {
 		}
 	}
 	return n
+}
+
+// syncBuffer is a bytes.Buffer safe to log into from several goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

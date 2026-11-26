@@ -23,8 +23,13 @@ type livePLC struct {
 	next uint32
 	// delCode answers deletes of handles the PLC no longer holds.
 	delCode atomic.Uint32
-	quit    chan struct{}
-	done    chan struct{}
+	// hold, when set, makes every add wait until it is closed.
+	hold atomic.Pointer[chan struct{}]
+	// capacity, when above 0, is how many user registrations the PLC carries;
+	// adds past it are refused with 0x716 (no more handles).
+	capacity atomic.Int32
+	quit     chan struct{}
+	done     chan struct{}
 }
 
 const sampleEvery = 100 * time.Millisecond
@@ -37,8 +42,14 @@ func startLivePLC(t *testing.T, srv *scriptableServer, names ...string) *livePLC
 	}
 	p.delCode.Store(uint32(ReturnCodeDeviceNotifyHandleInvalid))
 	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+		if h := p.hold.Load(); h != nil {
+			<-*h
+		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
+		if c := int(p.capacity.Load()); c > 0 && Group(req.Group) != GroupSymbolVersion && p.liveUserLocked() >= c {
+			return addNotifResponse{Error: ReturnCodeDeviceNoMoreHandles}
+		}
 		p.next++
 		p.live[p.next] = req
 		p.adds = append(p.adds, req)
@@ -75,6 +86,9 @@ func (p *livePLC) run() {
 		case <-tick.C:
 		}
 		n++
+		if p.hold.Load() != nil {
+			continue // a held add holds the server's lock; pushing would wait on it
+		}
 		p.mu.Lock()
 		handles := make([]uint32, 0, len(p.live))
 		for h := range p.live {
@@ -113,6 +127,31 @@ func (p *livePLC) forget(code ReturnCode) {
 func (p *livePLC) liveUser() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.liveUserLocked()
+}
+
+// mute stops one registration delivering without telling the client, as a
+// subscription that dies on its own does.
+func (p *livePLC) mute(h uint32) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.live, h)
+}
+
+// userAddCount counts successful adds other than the heartbeat.
+func (p *livePLC) userAddCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, r := range p.adds {
+		if Group(r.Group) != GroupSymbolVersion {
+			n++
+		}
+	}
+	return n
+}
+
+func (p *livePLC) liveUserLocked() int {
 	n := 0
 	for _, r := range p.live {
 		if Group(r.Group) != GroupSymbolVersion {
@@ -135,6 +174,7 @@ type contractRig struct {
 	plc     *livePLC
 	srv     *scriptableServer
 	counts  *sampleCount
+	ch      chan *Update
 	handles []uint32 // as AddSymbolNotifications returned them, in name order
 }
 
@@ -165,7 +205,7 @@ func contractSession(t *testing.T, names []string, opts ...SessionOption) contra
 		}
 		handles[i] = r.Handle
 	}
-	return contractRig{sess: sess, plc: plc, srv: srv, counts: counts, handles: handles}
+	return contractRig{sess: sess, plc: plc, srv: srv, counts: counts, ch: ch, handles: handles}
 }
 
 type sampleCount struct {

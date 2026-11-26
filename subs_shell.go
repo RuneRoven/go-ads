@@ -1,0 +1,386 @@
+package ads
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"slices"
+	"time"
+)
+
+// resolvedItem is what the add worker learned about a handle it bound: the
+// symbol and the interval its samples are expected at.
+type resolvedItem struct {
+	sym      *symbol
+	expected time.Duration
+}
+
+// subsOpts are the subs table's settings, read once from the session options.
+func (sess *Session) subsOpts() subsOpts {
+	return subsOpts{
+		cycle:     sess.heartbeatCycle(),
+		baseTicks: sess.heartbeatAllowedMisses(),
+		mode:      sess.heartbeatRecoveryMode(),
+		ceiling:   sumRecoveryBackoff,
+		heartbeat: sess.heartbeatEnabled(),
+	}
+}
+
+func (sh *shell) handleSubs(msg shellMsg) {
+	ev := *msg.subs
+	switch ev.Kind {
+	case subsKindAdd:
+		if !sh.bindChannel(msg.ch) {
+			msg.reply <- actReply{ReqID: ev.ReqID, Err: newError(CodeNotifChannelMismatch, "", ErrNotificationChannelMismatch)}
+			return
+		}
+	case subsKindItem:
+		if ev.Item.Err == nil && msg.item.sym != nil {
+			sh.resolved[ev.Item.Handle] = msg.item
+		}
+	case subsKindBeat:
+		ev.Beat = sh.beatSnapshot()
+		sh.keepBeat()
+	case subsKindRestore:
+		// Re-read per connection; without sum commands a pass is slower, so the
+		// ceiling of its backoff is higher.
+		sh.subs.opts = sh.sess.subsOpts()
+		sh.subs.opts.ceiling = sh.sess.recoveryBackoffCeiling(0)
+		sh.subs.streak.stableTicks = 2 * max(sh.subs.opts.baseTicks, 1)
+	case subsKindCancel:
+		delete(sh.replies, ev.ReqID)
+	default:
+	}
+	if msg.reply != nil {
+		sh.replies[ev.ReqID] = msg.reply
+	}
+	if msg.settle != nil {
+		sh.settled = append(sh.settled, msg.settle)
+	}
+	sh.stepSubs(ev)
+	if ev.Kind == subsKindItem {
+		delete(sh.resolved, ev.Item.Handle) // not bound: released or collided
+	}
+	sh.drainLater()
+}
+
+func (sh *shell) stepSubs(ev subsEvent) {
+	for _, a := range fsmStep(sh.subsDef, sh.subs, &sh.subsState, time.Now(), ev) {
+		sh.runSubs(a)
+	}
+	sh.afterSubs()
+}
+
+// drainLater steps the subs events raised while actions ran.
+func (sh *shell) drainLater() {
+	for len(sh.later) > 0 {
+		ev := sh.later[0]
+		sh.later = sh.later[1:]
+		sh.stepSubs(ev)
+	}
+}
+
+// afterSubs publishes what readers outside the shell need and wakes restores
+// once subs has settled.
+func (sh *shell) afterSubs() {
+	sess := sh.sess
+	sess.subsRequested.Store(int64(len(sh.subs.requested)))
+	if len(sh.subs.requested) == 0 {
+		sh.freeChannel()
+	}
+	if !sh.subsSettled() {
+		return
+	}
+	for _, c := range sh.settled {
+		close(c)
+	}
+	sh.settled = nil
+	for _, r := range sh.retired {
+		sess.releaseRetiredNow(r.c, r.handles)
+	}
+	sh.retired = nil
+}
+
+// subsSettled reports whether no subs pass is in flight.
+func (sh *shell) subsSettled() bool {
+	switch sh.subsState {
+	case subsConverged, subsBackingOff, subsObserving, subsPaused, subsSuspended, subsClosed:
+		return true
+	default:
+		return false
+	}
+}
+
+// retire releases replaced symbol handles once no pass can still use them.
+func (sh *shell) retire(c *Client, handles []retiredHandle) {
+	sh.retired = append(sh.retired, retiredBatch{c: c, handles: handles})
+	sh.afterSubs()
+}
+
+type retiredBatch struct {
+	c       *Client
+	handles []retiredHandle
+}
+
+// bindChannel binds ch as the caller's channel; false when another is bound.
+func (sh *shell) bindChannel(ch chan *Update) bool {
+	n := sh.sess.notifications
+	n.lock.Lock()
+	defer n.lock.Unlock()
+	if n.notificationChannel != nil && n.notificationChannel != ch {
+		return false
+	}
+	n.notificationChannel = ch
+	return true
+}
+
+func (sh *shell) freeChannel() {
+	n := sh.sess.notifications
+	n.lock.Lock()
+	n.notificationChannel = nil
+	n.lock.Unlock()
+}
+
+func (sh *shell) runSubs(a action) {
+	sess := sh.sess
+	switch a := a.(type) {
+	case actSetTimer:
+		kind := subsKindBeat
+		if a.Kind == subsTimerBackoff {
+			kind = subsKindBackoff
+		}
+		sh.arm(sh.subsTimers, a, func() { sh.postAsync(shellMsg{subs: &subsEvent{Kind: kind}}) })
+	case actStopTimer:
+		disarm(sh.subsTimers, a.Kind)
+	case actAddChunk:
+		sh.startWorker(func(ctx context.Context) { sess.addChunk(ctx, sh, a) })
+	case actAddBeat:
+		sh.startWorker(func(ctx context.Context) { sess.addBeat(ctx, sh, a) })
+	case actForgetBeat:
+		// A beat that died took the online-change counter with it.
+		if sess.notifications.heartbeatHandle.CompareAndSwap(a.Handle, 0) {
+			sh.rewatch = true
+		}
+	case actDeleteHandles:
+		sh.startWorker(func(ctx context.Context) { sess.deleteHandles(ctx, sh, a) })
+	case actCancelWorker:
+		sh.stopWorker()
+	case actBind:
+		sess.bindNotification(a, sh.resolved[a.Handle])
+		delete(sh.resolved, a.Handle)
+	case actUnbind:
+		sess.notifications.lock.Lock()
+		delete(sess.notifications.activeNotifications, a.Handle)
+		sess.notifications.lock.Unlock()
+	case actUnbindAll:
+		sess.notifications.lock.Lock()
+		clear(sess.notifications.activeNotifications)
+		sess.notifications.lock.Unlock()
+	case actReply:
+		if c := sh.replies[a.ReqID]; c != nil {
+			c <- a
+			delete(sh.replies, a.ReqID)
+		}
+	case actLog:
+		logCode(context.Background(), sess.logger, a.Level, a.Code, a.Err, a.Msg, a.Attrs...)
+	case actEmit:
+		sh.emitted(a.Event)
+		sess.emit(a.Event)
+	case actChannelFree:
+		sh.freeChannel()
+	case actVersionCallback:
+		if cb := sess.versionCallback; cb != nil {
+			go cb(a.Reason)
+		}
+	case actLogUnexpected:
+		sess.logger.Debug("state table: unexpected event", "reason", a.Reason)
+	default:
+		sess.logger.Debug("state table: unknown action", "action", a)
+	}
+}
+
+// emitted re-registers a counter that died with the beat once a pass restored
+// the subscriptions, and tells about a PLC that keeps losing them.
+func (sh *shell) emitted(ev Event) {
+	if ev.Kind == EventSubscriptionsRestored && sh.rewatch {
+		sh.rewatch = false
+		sh.rewatchCounter()
+		return
+	}
+	if ev.Kind != EventSubscriptionsLost {
+		return
+	}
+	sh.sess.warnIfFlapping(sh.subs.streak.failures)
+}
+
+// startWorker runs fn for the subs table; one at a time, cancelled on exit.
+func (sh *shell) startWorker(fn func(ctx context.Context)) {
+	parent := sh.sess.currentLifecycleCtx()
+	if parent == nil {
+		parent = context.Background() // a session that never had a connection
+	}
+	ctx, cancel := context.WithCancel(parent)
+	sh.cancel = cancel
+	if !sh.sess.trackGoroutineOn(&sh.sess.shellWG, func() { defer cancel(); fn(ctx) }) {
+		cancel()
+	}
+}
+
+func (sh *shell) stopWorker() {
+	if sh.cancel != nil {
+		sh.cancel()
+		sh.cancel = nil
+	}
+}
+
+// beatSnapshot is what one detector tick reads: the beats so far and the live
+// cyclic handles that stopped delivering.
+func (sh *shell) beatSnapshot() beatSnapshot {
+	sess := sh.sess
+	floor := time.Duration(sess.heartbeatAllowedMisses()) * sess.heartbeatCycle()
+	if c := sess.client.Load(); c == nil || (c.ctx != nil && c.ctx.Err() != nil) {
+		return beatSnapshot{Blind: true}
+	}
+	return beatSnapshot{Beats: sess.notifications.heartbeatBeats.Load(), Stalled: sess.stalledHandles(floor)}
+}
+
+// beatKeeper notices a dead link from frames, until liveness is a conn timer
+// (step 2.2).
+type beatKeeper struct {
+	frames    uint64
+	beats     uint64
+	frameless int // ticks that saw no frame
+}
+
+func (sh *shell) keepBeat() {
+	sess, b := sh.sess, &sh.beat
+	c := sess.client.Load()
+	// Paused: silence is expected; its poll still notices a dead link. A pass
+	// in flight: its request's own timeout does.
+	if !sess.heartbeatEnabled() || len(sh.subs.requested) == 0 || c == nil || sh.subsState == subsPaused || sh.subs.pass.busy {
+		b.frameless = 0
+		return
+	}
+	// A silent beat may be the PLC, not the link: each silent window sends one
+	// cheap read, whose answer is a frame. Windows with none mean a dead link.
+	if b.frameSeen(c, sess.notifications.heartbeatBeats.Load()) {
+		return
+	}
+	b.frameless++
+	base, cycle := sess.heartbeatAllowedMisses(), sess.heartbeatCycle()
+	switch {
+	case b.frameless >= base*heartbeatFailuresBeforeReconnect:
+		sh.linkDead()
+	case b.frameless%base == 0:
+		sess.trackGoroutineOn(&sess.shellWG, func() { probeLink(sess, c, cycle) })
+	default:
+	}
+}
+
+// frameSeen reports whether a frame or a beat arrived since the last call; a
+// delivered beat proves the link as well as a frame does.
+func (b *beatKeeper) frameSeen(c *Client, beats uint64) bool {
+	frames := c.framesSeen()
+	if frames == b.frames && beats == b.beats {
+		return false
+	}
+	b.frames, b.beats, b.frameless = frames, beats, 0
+	return true
+}
+
+// probeLink sends one read whose only purpose is an answer frame.
+func probeLink(sess *Session, c *Client, timeout time.Duration) {
+	ctx, cancel := context.WithTimeout(sess.currentLifecycleCtx(), timeout)
+	defer cancel()
+	c.beginHandshake()
+	_, _ = c.ReadState(ctx)
+	c.endHandshake()
+}
+
+// linkDead hands a link with no frames to the reconnect path.
+func (sh *shell) linkDead() {
+	sh.beat.frameless = 0
+	logCode(context.Background(), sh.sess.logger, slog.LevelError, CodeTCPLinkSilent, nil, "no frame has arrived on either socket; treating the transport as dead and reconnecting",
+		"windows", heartbeatFailuresBeforeReconnect, "detail", "re-subscribing cannot fix a link that is gone, and retrying on it keeps TCP from noticing")
+	go sh.sess.triggerReconnect()
+}
+
+// bindNotification makes a handle deliver to the caller's channel.
+func (sess *Session) bindNotification(a actBind, item resolvedItem) {
+	sess.cache.lock.Lock()
+	sym := sess.cache.symbols[symbolKey(a.Cfg.SymbolName)]
+	sess.cache.lock.Unlock()
+	if sym == nil {
+		sym = item.sym
+	}
+	if sym == nil {
+		// Dispatch looks the name up again per sample, so a bare name suffices.
+		sym = &symbol{FullName: a.Cfg.SymbolName}
+	}
+	n := sess.notifications
+	n.lock.Lock()
+	n.activeNotifications[a.Handle] = activeNotification{
+		Sym:  sym,
+		Ch:   n.notificationChannel,
+		rate: n.rateFor(a.Cfg.SymbolName, item.expected, a.Cfg.MaxDelay),
+	}
+	n.lock.Unlock()
+}
+
+// addChunk is the worker of actAddChunk: it adds the chunk on the PLC and posts
+// each item's outcome, then the chunk's end.
+func (sess *Session) addChunk(ctx context.Context, sh *shell, a actAddChunk) {
+	done := subsEvent{Kind: subsKindChunkDone, Gen: a.Gen, Chunk: a.Chunk}
+	defer func() { sh.postWait(shellMsg{subs: &done}) }()
+	post := func(key subKey, h uint32, err error, item resolvedItem) {
+		ev := subsEvent{Kind: subsKindItem, Gen: a.Gen, Chunk: a.Chunk, Item: subsItem{Key: key, Handle: h, Err: err}}
+		sh.postWait(shellMsg{subs: &ev, item: item})
+	}
+	done.Err = sess.addOnPLC(ctx, a.Configs, post)
+}
+
+// addBeat is the worker of actAddBeat: it registers the heartbeat and posts
+// the handle, or why there is none.
+func (sess *Session) addBeat(ctx context.Context, sh *shell, a actAddBeat) {
+	// The PLC may push the beat before it answers: the window keeps that sample
+	// from reading as an orphan, whose handle the reaper would delete.
+	tok := sess.beginSubscribe()
+	h, err := sess.registerBeat(ctx)
+	if h != 0 {
+		// Published before the result is posted: a beat sample must not read as
+		// an unknown handle, which the orphan reaper deletes.
+		sess.notifications.heartbeatHandle.Store(h)
+	}
+	sess.endSubscribe(ctx, tok, nil)
+	sh.postWait(shellMsg{subs: &subsEvent{Kind: subsKindBeatDone, Gen: a.Gen, Handle: h, Err: err}})
+}
+
+// deleteHandles is the worker of actDeleteHandles: it reports the PLC's answer
+// per handle and which handles no delete reached.
+func (sess *Session) deleteHandles(ctx context.Context, sh *shell, a actDeleteHandles) {
+	ev := subsEvent{Kind: subsKindDeleteDone, Gen: a.Gen, Codes: map[uint32]ReturnCode{}}
+	defer func() { sh.postWait(shellMsg{subs: &ev}) }()
+	c := sess.client.Load()
+	if c == nil {
+		ev.Unreached = slices.Clone(a.Handles)
+		return
+	}
+	codes, err := c.SumDeleteDeviceNotification(ctx, a.Handles)
+	for i, code := range codes {
+		if i < len(a.Handles) {
+			ev.Codes[a.Handles[i]] = code
+		}
+	}
+	if err == nil || len(codes) >= len(a.Handles) {
+		return
+	}
+	rest := a.Handles[len(codes):]
+	var rc ReturnCode
+	if !errors.As(err, &rc) {
+		ev.Unreached = slices.Clone(rest)
+		return
+	}
+	for _, h := range rest {
+		ev.Codes[h] = rc
+	}
+}

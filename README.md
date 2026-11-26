@@ -290,7 +290,7 @@ sess, _ := ads.NewSession(ctx, ads.AMSEndpoint{IP: ip, Port: 48898, AMS: target}
     // Route registration — probe first, register with credentials only if needed
     ads.WithRoute("my-route", "Administrator", "1"),
 
-    // Custom logger (default: slog.Default())
+    // Logger (default: nothing is logged)
     ads.WithLogger(myLogger),
 
     // Reconnect backoff strategy (default: 1s×3, 5s×3, 15s×4, then 30s cap)
@@ -333,7 +333,7 @@ sess, _ := ads.NewSession(ctx, ads.AMSEndpoint{IP: ip, Port: 48898, AMS: target}
 | `WithStrictReconnect(n)` | Graceful skip (missing symbols warned + removed) | Fail if on-demand symbols missing after reconnect. `n` = max retry attempts before closing |
 | `WithForceRouteRegistration()` | Probe first | Always register route with credentials (skip probe). Requires `WithRoute` |
 | `WithHostIP(ip)` | Derived from AMS NetID | IP the PLC uses to reach this client (Docker/VPN/NAT). Requires `WithRoute` |
-| `WithLogger(logger)` | `slog.Default()` | Custom structured logger |
+| `WithLogger(logger)` | none: nothing is logged | Structured logger. Warn and Error records carry `code` and `category` (see ERRORS.md) |
 | `WithSymbolVersionStrategy(s)` | `SymbolVersionAutoReload` | Online-change handling strategy (`AutoReload` / `Close` / `Ignore`) |
 | `WithMaxSymbolVersionReloadAttempts(n)` | `3` | Cap reload attempts within the sliding window (AutoReload only) |
 | `WithSymbolVersionReloadWindow(d)` | `60s` | Sliding window length for the reload-attempt cap |
@@ -351,7 +351,7 @@ sess, _ := ads.NewSession(ctx, ads.AMSEndpoint{IP: ip, Port: 48898, AMS: target}
 | `WithoutRuntimeStateWatch()` | Watch on | Turn the state poll off. The gates on symbol and subscription calls then fall back to permitting, so a PLC in CONFIG fails the older, more obscure way |
 | `WithAmsPeerListen(port)` | Off (fallback binds 48898 on demand) | Listen on `port` for a connection the PLC opens to US. Needed for devices that treat their route to this host as a peer route and answer only on their own connection |
 | `WithoutAmsPeerFallback()` | Fallback on | Never bind the AMS port. Use on hosts where a local TwinCAT router owns 48898 |
-| `WithTaskMonitor(d)` | Off | Every `d` (at least 10 s), read the PLC's real-time CPU load and task counters and log a Warn when the CPU reaches 90 % of its limit, a task overran its cycle, or a task used more than 80 % of its cycle. Needs the heartbeat |
+| `WithTaskMonitor(d)` | Off | Every `d` (at least 10 s) while connected, read the PLC's real-time CPU load and task counters and log a Warn when the CPU reaches 90 % of its limit, a task overran its cycle, or a task used more than 80 % of its cycle. `d` of 0 or less is off. Works without the heartbeat |
 
 ### Combining options
 
@@ -383,15 +383,16 @@ connection it already has) and behaves accordingly:
 | | Behaviour |
 |---|---|
 | `Connect` | **Succeeds.** The session is usable and waits; there is simply no runtime to talk to yet |
-| `LoadSymbols`, `AddSymbolNotification(s)` | **Refuse**, with an error wrapping `ErrRuntimeNotRunning` that names the ADS state |
+| `LoadSymbols` | **Refuses**, with an error wrapping `ErrRuntimeNotRunning` that names the ADS state |
+| `AddSymbolNotification(s)` | **Accepts and waits**: each item reports `ErrRuntimeNotRunning` with the ADS state, stays requested, and is added when RUN returns |
 | `IsClosed()` | Stays `false` — nothing is wrong |
 | Back in RUN | The poll notices and the same calls start working, with no reconnect and no rebuild |
 
 ```go
-if _, err := sess.AddSymbolNotifications(ctx, configs, ch); errors.Is(err, ads.ErrRuntimeNotRunning) {
-    // Not a failure to give up on: the PLC is in CONFIG. Try again later.
-    state, _ := sess.RuntimeState(ctx) // ads.ADSStateConfig, ADSStateStop, ...
-    log.Printf("PLC not running (ADS state %d), will retry", state)
+if _, err := sess.AddSymbolNotification(ctx, "MAIN.x", 0, 0, ads.TransModeServerOnChange, ch); errors.Is(err, ads.ErrRuntimeNotRunning) {
+    // Not a failure: the PLC is in CONFIG. The subscription stays requested
+    // and starts delivering when the runtime returns to RUN.
+    log.Printf("PLC not running: %v", err)
 }
 ```
 
@@ -509,9 +510,9 @@ involvement, and the PLC does the sending. Cost: one notification handle and one
 byte per interval. Silence is counted in ticks of a monotonic ticker, so a
 wall-clock step (an RTC-less box syncing NTP, a resumed VM) cannot fake it.
 
-Recovery backs off as it fails, so a runtime left in CONFIG for an hour costs a
-handful of attempts rather than one per interval, and the subscriptions stay on
-file throughout. A re-subscribe the PLC accepts but drops again within two
+Recovery backs off as it fails, and while the runtime is known to be out of RUN
+it waits without attempting anything; the subscriptions stay requested
+throughout. A re-subscribe the PLC accepts but drops again within two
 windows counts as failed too. See
 [Notification limits and failure modes](#notification-limits-and-failure-modes)
 for what else is detected and what is not.

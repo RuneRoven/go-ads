@@ -43,7 +43,6 @@ func fastBackoff() BackoffConfig {
 func newTestNotificationManager() *notificationManager {
 	return &notificationManager{
 		activeNotifications: make(map[uint32]activeNotification),
-		configsByKey:        make(map[string]struct{}),
 		orphanSeen:          make(map[uint32]time.Time),
 		orphanSem:           make(chan struct{}, orphanDeleteMaxConcurrency),
 	}
@@ -251,26 +250,17 @@ func TestReconnect_CleanupKeepsTheUserChannel(t *testing.T) {
 	// State as it stands when a reconnect begins: one subscription, and the
 	// config + channel that a resubscribe will need.
 	const handle = 0xAB01
-	sym := preSeedTypedSymbol(sess, "MAIN.keepchan", 0xE300)
 	ch := make(chan *Update, 4)
-	sess.notifications.lock.Lock()
-	sess.notifications.activeNotifications[handle] = activeNotification{Sym: sym, Ch: ch}
-	sess.notifications.notificationChannel = ch
-	sess.notifications.addConfig(NotificationConfig{SymbolName: "MAIN.keepchan", TransmissionMode: TransModeServerOnChange})
-	sess.notifications.lock.Unlock()
+	seedLiveNotification(sess, "MAIN.keepchan", handle, ch)
 
-	// Exactly what Reconnect does: snapshot the handles, wipe the map, then
-	// release the old registrations.
-	sess.notifications.lock.Lock()
-	saved := []uint32{handle}
-	sess.notifications.activeNotifications = make(map[uint32]activeNotification)
-	sess.notifications.lock.Unlock()
-	sess.bestEffortDeleteNotifications(context.Background(), saved)
+	// What Reconnect does: park the subscriptions, then release the heartbeat.
+	sess.suspendSubscriptions()
+	sess.bestEffortDeleteNotifications(context.Background(), sess.takeNotificationHandles(false))
 
 	sess.notifications.lock.Lock()
 	gotCh := sess.notifications.notificationChannel
-	pending := len(sess.notifications.pending)
 	sess.notifications.lock.Unlock()
+	pending := sess.subsRequested.Load()
 
 	if gotCh == nil {
 		t.Error("cleanup cleared notificationChannel; resubscribeNotifications will return early and no notification will ever be restored")
@@ -285,8 +275,8 @@ func TestReconnect_CleanupKeepsTheUserChannel(t *testing.T) {
 		adds.Add(1)
 		return addNotifResponse{Handle: 0xAB02}
 	})
-	if err := sess.resubscribeNotifications(); err != nil {
-		t.Fatalf("resubscribeNotifications: %v", err)
+	if err := sess.restoreSubscriptions(); err != nil {
+		t.Fatalf("restoreSubscriptions: %v", err)
 	}
 	if adds.Load() == 0 {
 		t.Error("resubscribe issued no Add — the subscription is gone for the life of the session")
@@ -1107,11 +1097,7 @@ func TestReconnect_RuntimeNotRunningDoesNotBurnAttempts(t *testing.T) {
 	// A subscription on file, and a runtime that is not running: the resubscribe
 	// inside the reconnect loop is refused by the gate every time.
 	ch := make(chan *Update, 4)
-	preSeedTypedSymbol(sess, "MAIN.waiting", 0x4100)
-	sess.notifications.lock.Lock()
-	sess.notifications.notificationChannel = ch
-	sess.notifications.addConfig(NotificationConfig{SymbolName: "MAIN.waiting", TransmissionMode: TransModeServerOnChange})
-	sess.notifications.lock.Unlock()
+	seedLiveNotification(sess, "MAIN.waiting", 0x4101, ch)
 	sess.recordRuntimeState(ADSStateConfig)
 
 	sess.lifecycle.state.transitionTo(SessionStateDisconnected)

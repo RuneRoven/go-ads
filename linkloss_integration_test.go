@@ -311,12 +311,12 @@ func TestIntegrationLinkLossFlapping(t *testing.T) {
 	assertHealthyAfterRecovery(t, sess, ch, bound)
 	sess.notifications.lock.Lock()
 	active := len(sess.notifications.activeNotifications)
-	pending := len(sess.notifications.pending)
 	sess.notifications.lock.Unlock()
-	// One entry per subscribed symbol, no matter how many cycles ran: a config
-	// list that grows per flap is the resubscribe path duplicating work.
-	if active != bound || pending != bound {
-		t.Errorf("after %d flaps: active=%d pending=%d, want %d each", cycles, active, pending, bound)
+	requested := int(sess.subsRequested.Load())
+	// One entry per subscribed symbol, no matter how many cycles ran: a set
+	// that grows per flap is the restore path duplicating work.
+	if active != bound || requested != bound {
+		t.Errorf("after %d flaps: active=%d requested=%d, want %d each", cycles, active, requested, bound)
 	}
 }
 

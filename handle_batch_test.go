@@ -147,15 +147,19 @@ func newFakeHandlePLC(t *testing.T, srv *scriptableServer, names ...string) *fak
 		}
 		return ReturnCodeNoErrors, buildSumRWResponse(codes, data)
 	})
-	srv.onWriteRead(GroupSymbolInfoByNameEx, func(req []byte) []byte {
+	srv.onWriteReadCode(GroupSymbolInfoByNameEx, func(req []byte) (ReturnCode, []byte) {
 		f.infoSingles.Add(1)
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		h, ok := f.lookup(req)
-		if !ok || f.refuse.Load() {
-			return nil // parses as an error on the client
+		switch {
+		case f.refuse.Load():
+			return ReturnCodeNoErrors, nil // parses as an error on the client
+		case !ok:
+			return ReturnCodeDeviceSymbolNoFound, nil
+		default:
+			return ReturnCodeNoErrors, f.infoPayload(string(req[:len(req)-1]), h)
 		}
-		return f.infoPayload(string(req[:len(req)-1]), h)
 	})
 	srv.onWriteRead(GroupSymbolHandleByName, func(req []byte) []byte {
 		f.singles.Add(1)
@@ -1266,5 +1270,40 @@ func TestAddSymbolNotifications_DoesNotRetryAMissingSymbol(t *testing.T) {
 	}
 	if n := countWriteReads(srv, GroupSymbolInfoByNameEx); n != 1 {
 		t.Errorf("looked up a missing symbol %d times, want 1", n)
+	}
+}
+
+// After a pool refusal only the refused names are asked again: a name that
+// resolved keeps its handle, and asking again would take a second reference
+// on the PLC that nothing releases.
+func TestRetryHandlePoolRefusal_AsksOnlyForRefusedNames(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	names := testNames("MAIN.v", 4)
+	plc := newFakeHandlePLC(t, srv, names...)
+	var asked [][]string
+	plc.onBatch = func(items []handleBatchItem) {
+		got := make([]string, 0, len(items))
+		for _, it := range items {
+			got = append(got, strings.TrimRight(string(it.payload), "\x00"))
+		}
+		asked = append(asked, got)
+	}
+	sess, c := newWiredTestSession(t, srv)
+	first := []handleResult{
+		{Handle: plc.handleFor(names[0])},
+		{Error: ReturnCodeDeviceNoMoreHandles},
+		{Handle: plc.handleFor(names[2])},
+		{Error: ReturnCodeDeviceNoMoreHandles},
+	}
+	got := sess.retryHandlePoolRefusal(context.Background(), c, names, first)
+
+	if len(asked) != 1 || !slices.Equal(asked[0], []string{names[1], names[3]}) {
+		t.Errorf("retry asked for %v, want only the refused %v", asked, []string{names[1], names[3]})
+	}
+	for i, n := range names {
+		if got[i].Error != ReturnCodeNoErrors || got[i].Handle != plc.handleFor(n) {
+			t.Errorf("result %d (%s) = %+v, want handle 0x%X", i, n, got[i], plc.handleFor(n))
+		}
 	}
 }

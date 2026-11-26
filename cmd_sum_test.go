@@ -1210,3 +1210,76 @@ func TestSumRead_PrefersSumRead(t *testing.T) {
 		t.Errorf("0xF084 tried %d times, 0xF080 %d; want 0 and 2", ex2.Load(), plain.Load())
 	}
 }
+
+// silentAfterFirst answers the first request on a group and then stops
+// answering, the way a PLC behind a dead link does.
+func silentAfterFirst(srv *scriptableServer, group Group) {
+	var calls atomic.Int32
+	srv.onRead(group, func(_, _, length uint32) (ReturnCode, []byte) {
+		if calls.Add(1) > 1 {
+			time.Sleep(2 * time.Second)
+		}
+		return ReturnCodeNoErrors, make([]byte, length)
+	})
+	srv.onWrite(group, func(_, _ uint32, _ []byte) ReturnCode {
+		if calls.Add(1) > 1 {
+			time.Sleep(2 * time.Second)
+		}
+		return ReturnCodeNoErrors
+	})
+}
+
+// A transport failure in the one-by-one read fallback ends it with an error:
+// a dead link is not a device answer, and each further item would cost a
+// whole request timeout.
+func TestSumReadFallback_TransportFailureReturnsError(t *testing.T) {
+	srv := startScriptableServer(t)
+	const g Group = 0xABCD1235
+	silentAfterFirst(srv, g)
+	c, err := Dial(srv.host, srv.port, AMSAddress{}, AMSAddress{}, 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer c.Close()
+	reqs := make([]SumReadRequest, 5)
+	for i := range reqs {
+		reqs[i] = SumReadRequest{Group: uint32(g), Offset: uint32(i), Length: 4}
+	}
+	start := time.Now()
+	results, err := c.sumReadFallback(context.Background(), reqs)
+	if err == nil {
+		t.Fatalf("no error after the link went silent; results %+v", results)
+	}
+	if took := time.Since(start); took > 600*time.Millisecond {
+		t.Errorf("fallback took %v: it kept going after the first timeout", took)
+	}
+	if len(results) != 1 || results[0].Error != ReturnCodeNoErrors {
+		t.Errorf("results = %+v, want the one item read before the failure", results)
+	}
+}
+
+func TestSumWriteFallback_TransportFailureReturnsError(t *testing.T) {
+	srv := startScriptableServer(t)
+	const g Group = 0xABCD1236
+	silentAfterFirst(srv, g)
+	c, err := Dial(srv.host, srv.port, AMSAddress{}, AMSAddress{}, 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer c.Close()
+	reqs := make([]SumWriteRequest, 5)
+	for i := range reqs {
+		reqs[i] = SumWriteRequest{Group: uint32(g), Offset: uint32(i), Data: []byte{1, 2, 3, 4}}
+	}
+	start := time.Now()
+	results, err := c.sumWriteFallback(context.Background(), reqs)
+	if err == nil {
+		t.Fatalf("no error after the link went silent; results %+v", results)
+	}
+	if took := time.Since(start); took > 600*time.Millisecond {
+		t.Errorf("fallback took %v: it kept going after the first timeout", took)
+	}
+	if len(results) != 1 || results[0].Error != ReturnCodeNoErrors {
+		t.Errorf("results = %+v, want the one item written before the failure", results)
+	}
+}

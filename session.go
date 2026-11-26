@@ -164,8 +164,7 @@ func nextFlapCount(prev int, lastConnected, now time.Time, servedNothing bool) i
 func (sess *Session) enterConnected() {
 	from, ok := sess.lifecycle.state.transitionTo(SessionStateConnected)
 	if !ok {
-		sess.logger.Warn("FSM invalid transition (ignoring)",
-			"from", from, "to", SessionStateConnected)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionFSMInvalid, nil, "FSM invalid transition (ignoring)", "from", from, "to", SessionStateConnected)
 		return
 	}
 	sess.logger.Log(context.Background(), LevelTrace, "FSM transition",
@@ -202,9 +201,10 @@ type Session struct {
 	ip   string
 	port int
 
-	// repeats keeps per-symbol and per-connection warnings to one Warn per
-	// session; the rest go to Debug.
-	repeats repeatLog
+	// gate keeps recurring warnings to one per scope or interval; the rest go to Debug.
+	gate logGate
+	// reconnectLog sets the level of the failed reconnect attempts of one outage.
+	reconnectLog persistLog
 
 	// The PLC's task table, read lazily per connection for the notification
 	// cycle warnings; see checkNotificationCycles.
@@ -277,7 +277,8 @@ type Session struct {
 	taskMonitorInterval time.Duration
 	heartbeatMissed     int
 	heartbeatDisabled   bool
-	heartbeatOnce       sync.Once
+	diagOnce            sync.Once
+	diagWG              sync.WaitGroup
 	heartbeatWG         sync.WaitGroup
 	// What WithNotificationSilenceTimeout asked for, converted to heartbeatMissed
 	// once after the option loop (normalizeHeartbeatOptions). Not lazily at first
@@ -294,18 +295,22 @@ type Session struct {
 	stateWatchInterval time.Duration
 	stateWatchDisabled bool
 
-	// Last ADS state read from the system service port, and when. Zero means "not
-	// known yet": the gates refuse only on a positive non-RUN reading, never on the
-	// absence of one. Without asking port 10000 a session cannot tell "the runtime
-	// is in CONFIG" from "this device is broken", and retries blindly either way.
-	runtimeState   atomic.Uint32
-	runtimeStateNs atomic.Int64
-	// stateWG, not lifecycle.waitGroup: the watch lives for the whole session, and
-	// tearDownAndReset waits lifecycle.waitGroup on every reconnect — putting it
-	// there deadlocked the first reconnect, exactly as it once did for the peer
-	// accept loop.
-	stateWG   sync.WaitGroup
-	stateOnce sync.Once
+	// The shell runs the state tables; it starts on first use and ends at Close.
+	// shellWG, not lifecycle.waitGroup, which every reconnect waits on.
+	shellOnce sync.Once
+	sh        atomic.Pointer[shell]
+	shellWG   sync.WaitGroup
+	// runtimeView is the runtime table's state and the last ADS state it heard,
+	// published by the shell for the gates.
+	runtimeView atomic.Uint64
+	rtGen       atomic.Uint64 // connections the runtime watch was started on
+	// Published by the shell for the subs table's callers.
+	subsRequested atomic.Int64  // entries requested and not deleted
+	subsGen       atomic.Uint64 // connections a restore was started for
+	nextReq       atomic.Uint64 // ids of subs requests
+	// The caller's event callback runs on its own goroutine, started on first use.
+	callbacksOnce sync.Once
+	cbs           atomic.Pointer[callbacks]
 
 	// Online changes, seen through the PLC's counter (TwinCAT 3).
 	onlineChange        onlineChangeWatch
@@ -315,6 +320,7 @@ type Session struct {
 	// Event callbacks (run in goroutine, must not block)
 	onDisconnect func()
 	onReconnect  func()
+	onEvent      func(Event)
 
 	// Online-change handling (R-SES-011, R-CACHE-013).
 	versionStrategy   SymbolVersionStrategy
@@ -390,7 +396,6 @@ func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) 
 		route:               &routeManager{},
 		notifications: &notificationManager{
 			activeNotifications: make(map[uint32]activeNotification),
-			configsByKey:        make(map[string]struct{}),
 			orphanSeen:          make(map[uint32]time.Time),
 			orphanSem:           make(chan struct{}, orphanDeleteMaxConcurrency),
 		},
@@ -414,7 +419,7 @@ func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) 
 			ctx:                  sessCtx,
 			shutdown:             cancel,
 		},
-		logger: slog.Default(),
+		logger: getDefaultLogger(),
 	}
 	// idempotent: zero state is Constructed already
 	sess.lifecycle.state.transitionTo(SessionStateConstructed)
@@ -531,13 +536,7 @@ func (sess *Session) applyTargetCheck(id RemoteIdentity) error {
 		return fmt.Errorf("ads: target NetID %s does not match the NetID %s reported by %s (%s, TwinCAT %s): %s",
 			sess.target.NetIDString(), id.AMS.NetIDString(), sess.ip, id.HostName, id.Version(), hint)
 	}
-	sess.logger.Warn("target NetID differs from the NetID this device reports for itself",
-		"host", sess.ip,
-		"configured", sess.target.NetIDString(),
-		"reported", id.AMS.NetIDString(),
-		"hostName", id.HostName,
-		"twinCAT", id.Version(),
-		"hint", hint)
+	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeTargetNetIDMismatch, nil, "target NetID differs from the NetID this device reports for itself", "host", sess.ip, "configured", sess.target.NetIDString(), "reported", id.AMS.NetIDString(), "hostName", id.HostName, "twinCAT", id.Version(), "hint", hint)
 	return nil
 }
 
@@ -622,7 +621,7 @@ func (sess *Session) Connect(ctx context.Context) (retErr error) {
 		// (the deferred rollback restores Disconnected), and a reconnecting caller
 		// dials again — so this is a transient condition being retried, not
 		// something only a human can clear.
-		sess.logger.Warn("could not dial the PLC", "ip", sess.ip, "port", sess.port, "error", err)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeTCPDialFailed, err, "could not dial the PLC", "ip", sess.ip, "port", sess.port)
 		return err
 	}
 	sess.tx.connMu.Lock()
@@ -673,9 +672,7 @@ func (sess *Session) Connect(ctx context.Context) (retErr error) {
 				if ok {
 					udpIP := udpAddr.IP.To4()
 					if udpIP != nil && !ip.Equal(udpIP) {
-						sess.logger.Warn("TCP and UDP source IPs differ — possible NAT/Docker/VPN",
-							"tcpIP", ip.String(), "udpIP", udpIP.String(),
-							"hint", "set WithHostIP() to the IP the PLC can reach")
+						logCode(ctx, sess.logger, slog.LevelWarn, CodeRouteSourceIPMismatch, nil, "TCP and UDP source IPs differ — possible NAT/Docker/VPN", "tcpIP", ip.String(), "udpIP", udpIP.String(), "hint", "set WithHostIP() to the IP the PLC can reach")
 					}
 				}
 			}
@@ -724,9 +721,7 @@ func (sess *Session) Connect(ctx context.Context) (retErr error) {
 			// Warn, not Debug: this names a port conflict an operator has to resolve
 			// (usually a local TwinCAT router owning 48898), and swallowing it is
 			// what made the same failure invisible before.
-			sess.logger.Warn("could not bind the inbound AMS port for a device known to need it; requests may all time out",
-				"host", sess.ip, "error", err,
-				"hint", "pass WithAmsPeerListen(port) to use a different port, or WithoutAmsPeerFallback() to opt out")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "could not bind the inbound AMS port for a device known to need it; requests may all time out", "host", sess.ip, "hint", "pass WithAmsPeerListen(port) to use a different port, or WithoutAmsPeerFallback() to opt out")
 		} else {
 			sess.logger.Info("device is known to answer on its own connection; listening before probing", "host", sess.ip)
 		}
@@ -780,8 +775,7 @@ func (sess *Session) Connect(ctx context.Context) (retErr error) {
 					// state poll and the gates on the symbol calls carry it from here.
 					haveVersion = false
 				} else if rescued, ferr := sess.tryPeerFallback(ctx); rescued {
-					sess.logger.Warn("route probe was silent, but the PLC answers on a connection it opens to us; continuing",
-						"host", sess.ip)
+					logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "route probe was silent, but the PLC answers on a connection it opens to us; continuing", "host", sess.ip)
 					haveVersion = false
 				} else {
 					if ferr != nil {
@@ -862,6 +856,10 @@ func (sess *Session) Connect(ctx context.Context) (retErr error) {
 	// usable, it just has no runtime to talk to yet — and the poll is what lets the
 	// symbol and subscription calls say so instead of failing obscurely.
 	sess.startRuntimeStateWatch()
+	sess.startDiagnostics()
+	if err := sess.restoreSubscriptions(); err != nil {
+		sess.logger.Debug("subscriptions not restored on connect", "error", err)
+	}
 	// One synchronous read before returning, so the very first LoadSymbols or
 	// subscribe already has evidence. Waiting for the poller's first tick would
 	// leave that call to fail the old obscure way — measured on a PLC in CONFIG:
@@ -869,8 +867,7 @@ func (sess *Session) Connect(ctx context.Context) (retErr error) {
 	if state, serr := sess.readRuntimeState(ctx, true); serr != nil {
 		sess.logger.Debug("could not read the runtime state from the system service at connect", "error", serr)
 	} else if state != ADSStateRun {
-		sess.logger.Warn("connected, but the PLC runtime is not in RUN: symbol and subscription calls will refuse until it returns",
-			"state", uint16(state), "detail", "in CONFIG the runtime port does not exist, so those calls cannot succeed")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "connected, but the PLC runtime is not in RUN: symbol and subscription calls will refuse until it returns", "state", uint16(state), "detail", "in CONFIG the runtime port does not exist, so those calls cannot succeed")
 	}
 	// This Connect worked, and if it never heard from the device on a connection the
 	// device opened, the listener is not needed whatever an earlier session decided.
@@ -882,7 +879,7 @@ func (sess *Session) Connect(ctx context.Context) (retErr error) {
 	sess.lifecycle.flapMu.Lock()
 	sess.lifecycle.lastConnectedAt = time.Now()
 	sess.lifecycle.flapMu.Unlock()
-	sess.watchOnlineChanges(ctx)
+	sess.startShell().postAsync(shellMsg{do: (*shell).watchCounter})
 	return nil
 }
 
@@ -1244,8 +1241,7 @@ func (sess *Session) awaitRouteActive(ctxFor func() context.Context) (uint8, err
 		stateCancel()
 		if serr == nil && state != ADSStateRun {
 			sess.route.routeProbeFailures.Store(0)
-			sess.logger.Warn("route is active but the PLC runtime is not in RUN; connecting anyway and waiting for it",
-				"state", uint16(state), "probeAttempts", attempt)
+			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "route is active but the PLC runtime is not in RUN; connecting anyway and waiting for it", "state", uint16(state), "probeAttempts", attempt)
 			// ErrRuntimeNotRunning, not (0, nil): the route is proven but no version
 			// was read, and reporting 0 as the real version disables
 			// online-change detection and skips the liveness block.
@@ -1259,8 +1255,7 @@ func (sess *Session) awaitRouteActive(ctxFor func() context.Context) (uint8, err
 			// polling on is a tight spin that cannot discover anything. Without this,
 			// capping the redials makes the loop worse rather than better.
 			if redials >= maxRouteActivationRedials {
-				sess.logger.Error("route activation gave up: redial budget spent and the transport is gone",
-					"attempt", attempt, "redials", redials, "error", lastErr)
+				logCode(context.Background(), sess.logger, slog.LevelError, CodeRouteActivationFailed, lastErr, "route activation gave up: redial budget spent and the transport is gone", "attempt", attempt, "redials", redials)
 				break
 			}
 			wait := redialBackoff(redials)
@@ -1308,8 +1303,12 @@ func (sess *Session) handleStaleDetection(rc ReturnCode) (stale bool, reason Rea
 	if !stale {
 		return false, ""
 	}
-	sess.logger.Warn("stale-cache detection",
-		"code", rc, "reason", reason, "strategy", sess.versionStrategy)
+	// One online change fails every request in flight with the same code.
+	level := slog.LevelDebug
+	if ok, _ := sess.gate.every("staleCache", orphanReportInterval, time.Now()); ok {
+		level = slog.LevelWarn
+	}
+	logCode(context.Background(), sess.logger, level, CodeSymbolStaleDetected, rc, "stale-cache detection", "reason", reason, "strategy", sess.versionStrategy)
 	switch sess.versionStrategy {
 	case SymbolVersionIgnore:
 		// Mark all active notification handles stale — next sample for each
@@ -1392,7 +1391,7 @@ func (sess *Session) closeOnStaleDetection(reason Reason) {
 		go sess.onDisconnect()
 	}
 	if err := sess.Close(); err != nil {
-		sess.logger.Warn("Close error during stale-detection shutdown", "err", err)
+		logCode(context.Background(), sess.logger, slog.LevelError, CodeSessionCloseFailed, nil, "Close error during stale-detection shutdown", "err", err)
 	}
 }
 
@@ -1428,8 +1427,7 @@ func (sess *Session) autoReloadOnStaleDetection(reason Reason) {
 		return
 	}
 	if !sess.tryRecordReloadAttempt() {
-		sess.logger.Warn("reload cap exhausted - degrading to Ignore",
-			"reason", reason, "max", sess.maxReloadAttempts, "window", sess.reloadWindow)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolReloadCapExhausted, nil, "reload cap exhausted - degrading to Ignore", "reason", reason, "max", sess.maxReloadAttempts, "window", sess.reloadWindow)
 		sess.markAllHandlesStale(reason) // what Ignore does: the next samples carry the flag
 		if sess.versionCallback != nil {
 			go sess.versionCallback(ReasonReloadCapExhausted)
@@ -1463,7 +1461,7 @@ func (sess *Session) autoReloadOnStaleDetection(reason Reason) {
 		if sess.parkReloadOutsideRun() {
 			return
 		}
-		sess.logger.Error("auto-reload failed", "err", err)
+		logCode(context.Background(), sess.logger, slog.LevelError, CodeSymbolReloadFailed, nil, "auto-reload failed", "err", err)
 		return
 	}
 	sess.logger.Info("auto-reload complete")
@@ -1515,30 +1513,22 @@ func (sess *Session) reloadChangedSymbols(inUse []symbolInUse, types map[string]
 		case <-time.After(reloadRetryDelays[attempt]):
 		}
 	}
-	sess.logger.Warn("checking the symbols after a symbol version change failed; reloading all symbols and re-subscribing",
-		"error", err)
+	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "checking the symbols after a symbol version change failed; reloading all symbols and re-subscribing")
 	return sess.reloadSymbolsAndResubscribe()
 }
 
-// reloadSymbolsAndResubscribe re-runs discovery and resubscribes after an online
-// change, deleting the old handles first: left behind they hold table slots for
-// ~10 min and repeated changes flood the router (Beckhoff #268).
+// reloadSymbolsAndResubscribe re-runs discovery after an online change, then
+// has every subscription released and added again.
 func (sess *Session) reloadSymbolsAndResubscribe() error {
-	// One sequence under resubscribeMu: a heartbeat recovery adding chunks meanwhile
-	// re-added the configs this reload re-adds, and both lost some to "duplicate".
-	sess.notifications.resubscribeMu.Lock()
-	defer sess.notifications.resubscribeMu.Unlock()
-	// Transport is alive here, so quiesce dispatch: samples still arriving for the
-	// handles being deleted are race-window noise, not orphans.
-	oldHandles := sess.takeNotificationHandles(true)
-	sess.releaseNotificationHandles(sess.currentLifecycleCtx(), oldHandles, "auto-reload before resubscribe")
-
 	// In the session's own discovery mode: a full upload for a session that
 	// loaded the table, the names in use for one that resolves on demand.
 	if err := sess.reloadSymbols(); err != nil {
+		sess.emit(Event{Kind: EventSymbolsReloaded, Err: newError(CodeSymbolReloadFailed, "reloading symbols", err)})
 		return fmt.Errorf("reloading symbols: %w", err)
 	}
-	return sess.resubscribeNotificationsLocked()
+	sess.subscriptionsChanged(nil, true)
+	sess.emit(Event{Kind: EventSymbolsReloaded})
+	return nil
 }
 
 // trackGoroutine registers a background goroutine with the session's WaitGroup and
@@ -1572,21 +1562,6 @@ func (sess *Session) trackGoroutineOn(wg *sync.WaitGroup, fn func()) bool {
 		fn()
 	}()
 	return true
-}
-
-// admitBackgroundWork reports whether work touching PLC state may still start.
-// Shares spawnMu with markClosed so "not closed" and "we have begun" are one
-// decision: a bare isClosed() leaves a window where Close finishes its release and
-// the work re-registers handles nobody will delete.
-func (sess *Session) admitBackgroundWork() bool {
-	sess.lifecycle.spawnMu.Lock()
-	defer sess.lifecycle.spawnMu.Unlock()
-	select {
-	case <-sess.lifecycle.closedCh:
-		return false
-	default:
-	}
-	return !sess.isClosed()
 }
 
 // markClosed closes the closedCh signal channel exactly once. Safe for
@@ -1646,11 +1621,9 @@ func (sess *Session) releasePLCResources(wasDisconnected bool) {
 	released, err := sess.client.Load().releaseHandles(sess.currentLifecycleCtx(), symHandles)
 	switch {
 	case err != nil:
-		sess.logger.Warn("releasePLCResources: handle cleanup stopped",
-			"error", err, "released", released, "remaining", len(symHandles)-released)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, err, "releasePLCResources: handle cleanup stopped", "released", released, "remaining", len(symHandles)-released)
 	case released < len(symHandles):
-		sess.logger.Warn("releasePLCResources: the PLC refused some handle releases",
-			"released", released, "refused", len(symHandles)-released)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, nil, "releasePLCResources: the PLC refused some handle releases", "released", released, "refused", len(symHandles)-released)
 	default:
 		sess.logger.Debug("releasePLCResources: symbol handles released", "released", released)
 	}
@@ -1707,13 +1680,14 @@ func (sess *Session) Close() error {
 	// network ops; once state is Closed, isDisconnected() returns false even
 	// if the transport was already gone.
 	wasDisconnected := sess.isDisconnected()
-	// NOT gated on winning this transition: giveUpReconnecting may already have
-	// moved the FSM to Closed, and returning early there left the socket, listener
-	// and workers up. Only Close can wait for those workers, since
-	// giveUpReconnecting runs inside the goroutine it waits for.
+	sess.logger.Info("Close called, shutting down")
+	// While the session still runs workers and requests: a subscribe in flight is
+	// bound, then everything the subs table holds is released.
+	sess.closeSubscriptions()
+	// Not gated on winning this transition: giveUpReconnecting may already be in
+	// Closed, and only Close can wait for the workers.
 	sess.lifecycle.state.transitionToOnce(SessionStateClosed)
 	sess.markClosed()
-	sess.logger.Info("Close called, shutting down")
 	sess.shutdownTransport(wasDisconnected)
 	// Wait out any in-progress reconnect BEFORE the goroutine waitGroup: its retry
 	// loop may Add after Close, and Wait first races that into "WaitGroup misuse".
@@ -1728,16 +1702,18 @@ func (sess *Session) Close() error {
 		select {
 		case <-ch:
 		case <-time.After(closeReconnectGrace):
-			sess.logger.Warn("Close proceeded without waiting out the in-flight reconnect",
-				"grace", closeReconnectGrace,
-				"detail", "an attempt was mid-dial when Close ran; its own context is cancelled and it will exit")
+			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionCloseTimeout, nil, "Close proceeded without waiting out the in-flight reconnect", "grace", closeReconnectGrace, "detail", "an attempt was mid-dial when Close ran; its own context is cancelled and it will exit")
 		}
 	}
 	// The heartbeat watcher's exit was the one Close never observed, so it could
 	// return mid-recovery. Waited after the cancel and socket close above, so
 	// anything in flight aborts rather than holding this up.
 	sess.heartbeatWG.Wait()
-	sess.stateWG.Wait()
+	sess.diagWG.Wait()
+	sess.shellWG.Wait()
+	if cb := sess.cbs.Load(); cb != nil {
+		cb.stop()
+	}
 	sess.onlineChangeWG.Wait()
 	sess.logger.Info("Waiting for workers to close")
 	if c := sess.client.Load(); c != nil {
@@ -1761,15 +1737,7 @@ var ErrDisconnected = errors.New("connection is disconnected")
 
 // errSessionClosed is returned by every call after Close, or after reconnecting
 // gave up. It matches both ErrDisconnected and ErrTransportClosed.
-var errSessionClosed error = sessionClosedError{}
-
-type sessionClosedError struct{}
-
-func (sessionClosedError) Error() string { return "ads: the session is closed" }
-
-func (sessionClosedError) Is(target error) bool {
-	return target == ErrDisconnected || target == ErrTransportClosed
-}
+var errSessionClosed error = newError(CodeSessionClosed, "", nil)
 
 // requireClient refuses a call on a closed session, or one made before Connect
 // has succeeded: there is no client to send it on.
@@ -1778,7 +1746,7 @@ func (sess *Session) requireClient() error {
 		return errSessionClosed
 	}
 	if sess.client.Load() == nil {
-		return fmt.Errorf("%w: the session has not connected yet; call Connect first", ErrDisconnected)
+		return newError(CodeSessionNotConnected, "", errors.New("call Connect first"))
 	}
 	return nil
 }
@@ -1799,12 +1767,10 @@ func (sess *Session) reconnectBackoff(attempt int) time.Duration {
 	}
 }
 
-// logAttempt reports a failed reconnect attempt at Error, every time. Reporting
-// only the first left a long outage looking healthy once a consumer's rolling
-// error window passed it, with nothing but "reconnect backoff" at Info still
-// printing -- which never says what failed.
-func (sess *Session) logAttempt(msg string, args ...any) {
-	sess.logger.Error(msg, args...)
+// logAttempt reports a failed reconnect attempt: Warn first, then Error once a
+// minute while the outage lasts, so a rolling error window never sees it healthy.
+func (sess *Session) logAttempt(err error, msg string, args ...any) {
+	logCode(sess.lifecycle.ctx, sess.logger, sess.reconnectLog.level(time.Now()), CodeSessionReconnectFailed, err, msg, args...)
 }
 
 // reconnectSleep sleeps for the appropriate backoff duration based on the attempt
@@ -1875,9 +1841,7 @@ func isUnservedError(err error) bool {
 // while waiting.
 func (sess *Session) coolDownAfterUnserved(ctx context.Context, attempts int, cause error) error {
 	d := sess.unservedCooldownDuration()
-	sess.logger.Error("PLC accepted the connection but answered nothing; backing off completely before trying again",
-		"unservedAttempts", attempts, "cooldown", d, "error", cause,
-		"hint", "a stale or duplicate route entry for this source NetID, or another client on this IP, can hold a TwinCAT router in this state")
+	logCode(ctx, sess.logger, slog.LevelError, CodeRouteSilent, cause, "PLC accepted the connection but answered nothing; backing off completely before trying again", "unservedAttempts", attempts, "cooldown", d, "hint", "a stale or duplicate route entry for this source NetID, or another client on this IP, can hold a TwinCAT router in this state")
 	// Nothing open while we wait: the point is to stop competing for the
 	// router's one-connection-per-IP slot.
 	sess.tearDownAndReset()
@@ -1921,9 +1885,9 @@ func (sess *Session) triggerReconnect() {
 	// detecting the same TCP failure) skip the callback to avoid double-firing.
 	firstDetector := sess.tx.disconnected.CompareAndSwap(false, true)
 	if firstDetector {
+		sess.stopRuntimeStateWatch()
 		if from, ok := sess.lifecycle.state.markDropped(); !ok {
-			sess.logger.Warn("FSM invalid transition (ignoring)",
-				"from", from, "to", SessionStateDisconnected)
+			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionFSMInvalid, nil, "FSM invalid transition (ignoring)", "from", from, "to", SessionStateDisconnected)
 		}
 	}
 	// Fire disconnect callback in goroutine (must not block).
@@ -2036,7 +2000,7 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 		// leaving an orphan open here is a hang whether or not we are closed.
 		return nil
 	} else if !ok {
-		sess.logger.Warn("taking over a reconnect state left behind by an earlier attempt")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSessionReconnectTakeover, nil, "taking over a reconnect state left behind by an earlier attempt")
 	}
 
 	// Create a channel that waiters (sendRequest) can block on.
@@ -2063,27 +2027,21 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 
 	if flapCount > 0 {
 		delay := sess.reconnectBackoff(flapCount)
-		sess.logger.Error("connection flapping, applying cross-cycle cooldown before reconnect",
-			"flapCount", flapCount, "delay", delay,
-			"lastConnectedAgo", time.Since(lastConn),
-			"lastDropServedNothing", neverServed,
-			"detail", "each reconnect costs the PLC an accepted socket; backing off protects its socket table as much as ours")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSessionFlapping, nil, "connection flapping, applying cross-cycle cooldown before reconnect", "flapCount", flapCount, "delay", delay, "lastConnectedAgo", time.Since(lastConn), "lastDropServedNothing", neverServed, "detail", "each reconnect costs the PLC an accepted socket; backing off protects its socket table as much as ours")
 		if err := sess.reconnectWait(ctx, delay, "flap cooldown"); err != nil {
 			return err
 		}
 	}
 
-	// Error, not Info: from here until "reconnect successful" nothing is read and
-	// every notification sample in the gap is lost.
-	sess.logger.Error("session disconnected, reconnecting; no data is read until it succeeds",
-		"flapCount", flapCount)
+	// Warn: nothing is read until "reconnect successful"; the attempts escalate to
+	// Error if the outage lasts.
+	logCode(ctx, sess.logger, slog.LevelWarn, CodeSessionDisconnected, nil, "session disconnected, reconnecting; no data is read until it succeeds", "flapCount", flapCount)
 	sess.tx.disconnected.Store(true)
 	// State is already Reconnecting (transitionToOnce above).
 
-	// Snapshot the handles before clearing: the PLC may still hold them. Load
-	// bearing on a silent loss where it never saw a FIN -- those handles stream
-	// alongside the new ones and uncleaned fill the router's table (Beckhoff #268).
-	// The heartbeat rides along, which lets establishHeartbeat register a fresh one.
+	// Subscriptions park their handles as owed: the next pass deletes them before
+	// adding anything (Beckhoff #268), the heartbeat with them.
+	sess.suspendSubscriptions()
 	savedHandles := sess.takeNotificationHandles(false)
 
 	sess.tearDownAndReset()
@@ -2106,8 +2064,8 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 		if c := sess.client.Load(); c != nil {
 			servedNothing = !c.wasEstablished()
 		}
-		sess.logAttempt("reconnect step failed, retrying",
-			"stage", stage, "error", err, "attempt", attempts,
+		sess.logAttempt(err, "reconnect step failed, retrying",
+			"stage", stage, "attempt", attempts,
 			"servedNothing", servedNothing)
 		sess.resetForRetry()
 		// isUnservedError alone misses the field shape: the PLC accepts the TCP and
@@ -2137,17 +2095,16 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 		}
 
 		if sess.lifecycle.maxReconnectAttempts > 0 && attempts > sess.lifecycle.maxReconnectAttempts {
-			sess.logger.Error("max reconnect attempts exhausted, closing session",
-				"maxAttempts", sess.lifecycle.maxReconnectAttempts, "error", lastErr)
+			logCode(ctx, sess.logger, slog.LevelError, CodeSessionReconnectExhausted, lastErr, "max reconnect attempts exhausted, closing session", "maxAttempts", sess.lifecycle.maxReconnectAttempts)
 			// lastErr can be nil: a path that retries without recording an error
 			// (waiting for a runtime that is not running) leaves it unset, and
 			// wrapping nil with %w prints "%!w(<nil>)" — which is what this said
 			// before.
-			giveUp := fmt.Errorf("reconnect failed after %d attempts", sess.lifecycle.maxReconnectAttempts)
+			giveUp := fmt.Errorf("%d attempts", sess.lifecycle.maxReconnectAttempts)
 			if lastErr != nil {
-				giveUp = fmt.Errorf("reconnect failed after %d attempts: %w", sess.lifecycle.maxReconnectAttempts, lastErr)
+				giveUp = fmt.Errorf("%d attempts: %w", sess.lifecycle.maxReconnectAttempts, lastErr)
 			}
-			return sess.giveUpReconnecting(giveUp)
+			return sess.giveUpReconnecting(newError(CodeSessionReconnectExhausted, "Reconnect", giveUp))
 		}
 
 		// Dial TCP, configure keepalive, clear disconnected flag, start goroutines.
@@ -2155,8 +2112,8 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 		sess.lifecycle.reconnectAttempts.Add(1)
 		if err := sess.dialAndStart(); err != nil {
 			lastErr = err
-			sess.logAttempt("reconnect dial/start failed, retrying",
-				"error", err, "ip", sess.ip, "port", sess.port, "attempt", attempts)
+			sess.logAttempt(err, "reconnect dial/start failed, retrying",
+				"ip", sess.ip, "port", sess.port, "attempt", attempts)
 			if err := sess.reconnectSleep(ctx, attempts); err != nil {
 				return err
 			}
@@ -2197,12 +2154,10 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 				// Bounded on purpose: reconnect attempts are unbounded by default,
 				// and a PLC that keeps refusing leaves the orphan reaper as the
 				// backstop — it deletes these if they ever stream again.
-				sess.logger.Warn("reconnect: giving up on releasing pre-reconnect notification handles",
-					"unreleased", len(savedHandles)-deleted, "attempts", releaseTries)
+				logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, nil, "reconnect: giving up on releasing pre-reconnect notification handles", "unreleased", len(savedHandles)-deleted, "attempts", releaseTries)
 				savedHandles = nil
 			default:
-				sess.logger.Warn("reconnect: keeping unreleased notification handles for the next attempt",
-					"unreleased", len(savedHandles)-deleted, "attempt", releaseTries)
+				logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, nil, "reconnect: keeping unreleased notification handles for the next attempt", "unreleased", len(savedHandles)-deleted, "attempt", releaseTries)
 			}
 		}
 
@@ -2219,8 +2174,8 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 			continue
 		}
 
-		// Re-subscribe notifications using stored configs.
-		if err := sess.resubscribeNotifications(); err != nil {
+		// Restore the subscriptions; what the PLC may still hold goes first.
+		if err := sess.restoreSubscriptions(); err != nil {
 			if errors.Is(err, ErrRuntimeNotRunning) {
 				// Transport fine, route served, runtime not running. Counting this as an
 				// attempt spends the budget with no network involved and eventually
@@ -2243,7 +2198,7 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 				attempts--
 				continue
 			}
-			if rerr := retryAfter(err, "notification resubscribe"); rerr != nil {
+			if rerr := retryAfter(err, "subscription restore"); rerr != nil {
 				return rerr
 			}
 			continue
@@ -2263,10 +2218,11 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 		sess.lifecycle.flapMu.Lock()
 		sess.lifecycle.lastConnectedAt = time.Now()
 		sess.lifecycle.flapMu.Unlock()
+		sess.reconnectLog.reset()
 		sess.logger.Info("reconnect successful", "attempts", attempts, "flapCount", flapCount)
-		wctx, wcancel := context.WithTimeout(sess.currentLifecycleCtx(), sess.requestTimeout)
-		sess.watchOnlineChanges(wctx)
-		wcancel()
+		sess.startRuntimeStateWatch()
+		sess.startDiagnostics()
+		sess.startShell().postAsync(shellMsg{do: (*shell).watchCounter})
 
 		// Fire reconnect callback in goroutine (must not block).
 		// Callback must not call Session methods — connection may be closing.
@@ -2346,27 +2302,6 @@ func (sess *Session) ensureRoute() error {
 	return err
 }
 
-// filterValidPending returns only pending entries whose symbols still exist
-// in the current symbol table. Logs a warning for dropped subscriptions.
-func (sess *Session) filterValidPending(entries []pendingNotification) []pendingNotification {
-	sess.cache.lock.Lock()
-	defer sess.cache.lock.Unlock()
-
-	valid := make([]pendingNotification, 0, len(entries))
-	for _, entry := range entries {
-		name := entry.Config.SymbolName
-		if _, exists := sess.cache.symbols[symbolKey(name)]; exists {
-			valid = append(valid, entry)
-		} else if _, onDemand := sess.cache.onDemandSymbols[symbolKey(name)]; onDemand {
-			valid = append(valid, entry)
-		} else {
-			sess.logger.Warn("notification symbol gone after reconnect, dropping subscription",
-				"symbol", name)
-		}
-	}
-	return valid
-}
-
 // reloadSymbols re-establishes the symbol table after a reconnect, matching
 // the discovery mode that was used before the connection dropped.
 func (sess *Session) reloadSymbols() error {
@@ -2430,8 +2365,7 @@ func (sess *Session) reloadSymbols() error {
 					}
 					return fmt.Errorf("re-resolve symbol %q (strict mode, attempt %d/%d): %w", name, sess.lifecycle.strictReconnectFailures, sess.lifecycle.strictReconnectMaxAttempts, err)
 				}
-				sess.logger.Warn("on-demand symbol unavailable after reconnect, skipping",
-					"symbol", name, "error", err)
+				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "on-demand symbol unavailable after reconnect, skipping", "symbol", name)
 			}
 		}
 
@@ -2589,7 +2523,6 @@ func (sess *Session) publishWiredClient() *Client {
 		source:         sess.sourceAddr(),
 		requestTimeout: sess.requestTimeout,
 		logger:         sess.logger,
-		repeats:        &sess.repeats,
 		tx:             sess.tx,
 		dropped:        make(chan struct{}),
 		ctx:            clientCtx,
@@ -2673,11 +2606,9 @@ func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why err
 			return false, err
 		}
 		if _, err := sess.client.Load().GetSymbolVersion(ctx); err == nil {
-			sess.logger.Warn("PLC answers on a connection it opens to us, not on ours; using that connection",
-				"attempts", attempt, "listenPort", sess.peerListenPortOrDefault(),
-				"detail", "the device treats its route to this host as a peer route. "+
-					"Its route table most likely holds more than one entry for this source NetID; "+
-					"a client that cannot accept the inbound connection sees every request time out")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "PLC answers on a connection it opens to us, not on ours; using that connection", "attempts", attempt, "listenPort", sess.peerListenPortOrDefault(), "detail", "the device treats its route to this host as a peer route. "+
+				"Its route table most likely holds more than one entry for this source NetID; "+
+				"a client that cannot accept the inbound connection sees every request time out")
 			rememberPeerRouteHost(sess.peerRouteCacheKey())
 			return true, nil
 		}
@@ -2819,201 +2750,6 @@ func (sess *Session) localHandshake() error {
 	return nil
 }
 
-// resubscribeNotifications restores the stored subscriptions after a reconnect,
-// filtering out symbols that no longer exist. On error it rolls back partial
-// PLC-side successes and restores the configs for the next attempt.
-func (sess *Session) resubscribeNotifications() error {
-	// One re-subscribe at a time, whichever path asked for it. See
-	// notificationManager.resubscribeMu: the snapshot-then-clear at the top of this
-	// function is what makes an overlap destructive.
-	sess.notifications.resubscribeMu.Lock()
-	defer sess.notifications.resubscribeMu.Unlock()
-	return sess.resubscribeNotificationsLocked()
-}
-
-// skippedForThePLC reports a subscribe skip caused by the PLC or the link as a
-// whole (router unanswered or full, transport failed), not by the symbol.
-func skippedForThePLC(err error) bool {
-	for _, cause := range []error{
-		ErrRouterUnresponsive, ErrRouterMemoryLow, ErrNotificationTransportFailure,
-		ErrTransportClosed, ErrDisconnected, ErrEstablishedDropped, ErrRouteNotServed,
-	} {
-		if errors.Is(err, cause) {
-			return true
-		}
-	}
-	return false
-}
-
-// resubscribeNotificationsLocked is resubscribeNotifications with resubscribeMu
-// already held. Callers whose whole sequence must be atomic — snapshot the intent,
-// try, restore on failure — hold the mutex across all of it and call this, rather
-// than letting another path slip in between their snapshot and their restore.
-func (sess *Session) resubscribeNotificationsLocked() error {
-	sess.notifications.lock.Lock()
-	savedPending := sess.notifications.pending
-	savedChannel := sess.notifications.notificationChannel
-	// Nothing to resubscribe, so nothing may be destroyed on the way out. Clearing
-	// before this guard meant a no-op reporting success wiped the caller's declared
-	// intent -- every symbol they never cancelled dropped from the set, with
-	// "reconnect successful" logged over the top.
-	if len(savedPending) == 0 || savedChannel == nil {
-		sess.notifications.lock.Unlock()
-		if len(savedPending) > 0 {
-			// Not silent, and not a Warn: the caller cannot act on this, and the
-			// intent is being KEPT. It matters only when reading back why a
-			// resubscribe registered nothing.
-			sess.logger.Debug("re-subscribe skipped: no channel is bound; keeping the declared subscriptions on file",
-				"configs", len(savedPending))
-		}
-		return nil
-	}
-	// Clear via resetConfigs so the key-index mirror is wiped in lockstep — the
-	// resubscribe below re-files every entry it commits, and a stale mirror would
-	// leave the intent describing symbols this attempt has already replaced.
-	sess.notifications.resetConfigs(nil)
-	sess.notifications.lock.Unlock()
-	validPending := sess.filterValidPending(savedPending)
-	validConfigs := make([]NotificationConfig, len(validPending))
-	for i, p := range validPending {
-		validConfigs[i] = p.Config
-	}
-	if len(validConfigs) == 0 {
-		// All symbols gone (e.g., PLC online change removed all subscribed vars).
-		// Clear channel reference so a future AddSymbolNotification can use a new channel.
-		sess.notifications.lock.Lock()
-		sess.notifications.notificationChannel = nil
-		// A healthy session now holds nothing, so the baseline has to say so.
-		// Left where it was, the gap check would re-subscribe for ever against
-		// symbols the PLC has told us it no longer has.
-		sess.notifications.lowerRegisteredTo(0)
-		sess.notifications.lock.Unlock()
-		return nil
-	}
-	// What filterValidPending dropped is gone from the PLC, not missing because a
-	// re-subscribe failed, so it comes off the baseline. Everything still on file --
-	// including what this attempt re-queues -- stays counted, leaving a shortfall
-	// visible as want > have.
-	if dropped := len(savedPending) - len(validPending); dropped > 0 {
-		sess.notifications.lock.Lock()
-		sess.notifications.lowerRegisteredTo(len(validPending))
-		sess.notifications.lock.Unlock()
-		sess.logger.Info("re-subscribe: symbols are no longer on the PLC, lowering what a healthy session holds",
-			"dropped", dropped, "remaining", len(validPending))
-	}
-	// Snapshot the handles first: on a partial success that then errors, the diff is
-	// what rolls back the registrations this attempt created. Without it, repeated
-	// retries accumulate orphaned notifications until the next disconnect.
-	sess.notifications.lock.Lock()
-	preHandles := make(map[uint32]struct{}, len(sess.notifications.activeNotifications))
-	for h := range sess.notifications.activeNotifications {
-		preHandles[h] = struct{}{}
-	}
-	sess.notifications.lock.Unlock()
-
-	subResults, err := sess.AddSymbolNotifications(sess.currentLifecycleCtx(), validConfigs, savedChannel)
-
-	// Skipped+Handle entries: the PLC accepted but we refused to commit, so the
-	// handle is not in activeNotifications and leaks unless released here. Re-queue
-	// the config for the next reconnect, dropping it after resubscribeMaxAttempts so
-	// a persistently flapping symbol cannot churn for ever.
-	var orphanHandles []uint32
-	var retryEntries []pendingNotification
-	var droppedConfigs []string
-	for i, r := range subResults {
-		if r.Skipped != nil && r.Handle != 0 {
-			orphanHandles = append(orphanHandles, r.Handle)
-		}
-		// A PLC refusal is re-queued too: dropped, it stayed in "want" and no attempt
-		// ever retried it. The attempt cap still ends a permanent refusal.
-		if (r.Skipped != nil || r.Error != ReturnCodeNoErrors) && i < len(validPending) {
-			entry := validPending[i]
-			// A skip about the PLC or the link as a whole says nothing about this
-			// symbol: it is retried without using up an attempt, or one outage
-			// drops every subscription for good.
-			if !skippedForThePLC(r.Skipped) {
-				entry.resubscribeAttempts++
-			}
-			if entry.resubscribeAttempts >= resubscribeMaxAttempts {
-				droppedConfigs = append(droppedConfigs, entry.Config.SymbolName)
-				continue
-			}
-			retryEntries = append(retryEntries, entry)
-		}
-	}
-	if len(orphanHandles) > 0 {
-		deleted := sess.bestEffortDeleteNotifications(sess.currentLifecycleCtx(), orphanHandles)
-		sess.logger.Warn("resubscribe: released PLC handles for Skipped+Handle entries",
-			"orphan_handles", len(orphanHandles),
-			"deleted", deleted)
-	}
-	if len(retryEntries) > 0 {
-		sess.notifications.lock.Lock()
-		for _, p := range retryEntries {
-			sess.notifications.addPending(p)
-		}
-		sess.notifications.lock.Unlock()
-		sess.logger.Info("resubscribe: queued Skipped configs for next reconnect retry",
-			"retry_count", len(retryEntries))
-	}
-	if len(droppedConfigs) > 0 {
-		// Abandoned for good, so they stop counting toward healthy -- otherwise
-		// the gap they leave is permanent and recovery retries them for the life
-		// of the session, which is the churn resubscribeMaxAttempts exists to stop.
-		sess.notifications.lock.Lock()
-		sess.notifications.lowerRegisteredTo(len(validPending) - len(droppedConfigs))
-		sess.notifications.lock.Unlock()
-		sess.logger.Error("resubscribe: dropping configs after max retries",
-			"dropped", droppedConfigs,
-			"max_attempts", resubscribeMaxAttempts)
-	}
-
-	if err != nil {
-		// Identify handles created during THIS attempt and best-effort delete.
-		sess.notifications.lock.Lock()
-		var newHandles []uint32
-		for h := range sess.notifications.activeNotifications {
-			if _, existed := preHandles[h]; !existed {
-				newHandles = append(newHandles, h)
-				// Drop client-side bookkeeping for the rollback handles.
-				delete(sess.notifications.activeNotifications, h)
-			}
-		}
-		// Restore configs so they can be retried by the next reconnect attempt.
-		// resetConfigs rebuilds the key-index mirror to match savedPending.
-		sess.notifications.resetConfigs(savedPending)
-		sess.notifications.notificationChannel = savedChannel
-		sess.notifications.lock.Unlock()
-		if len(newHandles) > 0 {
-			deleted := sess.bestEffortDeleteNotifications(sess.currentLifecycleCtx(), newHandles)
-			sess.logger.Warn("resubscribe rollback: deleted partial-success handles",
-				"new_handles", len(newHandles),
-				"deleted", deleted)
-		}
-		return err
-	}
-
-	// Report what came back: "reconnect successful" says the socket is up, not that
-	// data is flowing, and a session that returned short otherwise reads as healthy
-	// everywhere. This is the only place the shortfall is visible.
-	sess.notifications.lock.Lock()
-	restored := len(sess.notifications.activeNotifications)
-	sess.notifications.lock.Unlock()
-	// Same message text the initial subscribe logs, with the counts as fields
-	// rather than formatted into it: a bridge that dropped and came back reports
-	// the event the same way whether it was a first connect or a recovery, and
-	// the counts stay filterable instead of being baked into the string.
-	if restored < len(validConfigs) {
-		sess.logger.Error(fmt.Sprintf(
-			"Registering notifications restored only %d/%d symbols; the missing ones deliver nothing until a later attempt restores them",
-			restored, len(validConfigs)))
-	} else {
-		sess.logger.Info(fmt.Sprintf("Registering notifications succeeded for %d/%d symbols",
-			restored, len(validConfigs)))
-	}
-	return nil
-}
-
 // resetForRetry tears down goroutines, closes the TCP connection, and resets
 // channels/state so the next retry iteration starts clean.
 func (sess *Session) resetForRetry() {
@@ -3080,6 +2816,16 @@ func (sess *Session) releaseRetiredHandles(c *Client, retired []retiredHandle) {
 	if c == nil || len(retired) == 0 {
 		return
 	}
+	// A pass in flight may subscribe with an old record: wait for it to settle.
+	if sh := sess.sh.Load(); sh != nil {
+		sh.postWait(shellMsg{do: func(sh *shell) { sh.retire(c, retired) }})
+		return
+	}
+	sess.releaseRetiredNow(c, retired)
+}
+
+// releaseRetiredNow releases the handles no subscription was added with.
+func (sess *Session) releaseRetiredNow(c *Client, retired []retiredHandle) {
 	sess.trackGoroutine(func() {
 		subscribed := map[*symbol]bool{}
 		sess.notifications.lock.Lock()
@@ -3111,7 +2857,7 @@ func (sess *Session) loadSymbols(ctx context.Context) error {
 	// Read and store symbol version
 	version, err := c.GetSymbolVersion(ctx)
 	if err != nil {
-		sess.logger.Warn("failed to read symbol version, continuing with symbol load", "error", err)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "failed to read symbol version, continuing with symbol load")
 	} else {
 		sess.cache.lock.Lock()
 		sess.cache.symbolVersion = version
@@ -3250,54 +2996,21 @@ func (sess *Session) readRuntimeState(ctx context.Context, quiet bool) (ADSState
 	return state.ADSState, nil
 }
 
+// recordRuntimeState hands a state read outside the poll to the runtime table.
 func (sess *Session) recordRuntimeState(state ADSState) {
-	previous := ADSState(sess.runtimeState.Swap(uint32(state)))
-	sess.runtimeStateNs.Store(time.Now().UnixNano())
-	if previous == state || previous == ADSStateInvalid {
-		return
-	}
-	sess.logger.Info("PLC runtime state changed", "from", previous, "to", state)
-	if previous == ADSStateRun || state == ADSStateRun {
-		// A loss across this is explained, so the next recovery is never a ramp.
-		sess.runtimeLeftRun.Store(true)
-		// A system restart invalidates every handle and TC3 hands the numbers out
-		// again, so an old one can read another variable; re-resolve by name.
-		sess.cache.lock.Lock()
-		zeroOldSymbolHandles(sess.cache.symbols)
-		sess.cache.lock.Unlock()
-		// The counter's registration went with the runtime; the next poll in RUN
-		// subscribes again and compares the count.
-		sess.forgetOnlineChangeWatch()
-	}
-	if state == ADSStateRun && sess.reloadOnRun.CompareAndSwap(true, false) &&
-		sess.reloadInProgress.CompareAndSwap(false, true) {
-		go sess.autoReloadOnStaleDetection(ReasonSymbolVersionInvalid)
-	}
-	// No nudge into the heartbeat watcher. One was written and removed: with
-	// deferrals no longer counted as failures the interval never inflates while the
-	// runtime is away, so no test could tell the nudge from its absence.
+	sess.post(rtEvent{Kind: rtKindObserved, State: state})
 }
 
-// runtimeStateTTL is how long a reading is trusted; beyond it the gates permit
-// again. Without it a session that saw CONFIG and lost the system service refused
-// everything for life. Failing open costs one attempt the PLC answers, failing
-// closed costs the session.
-const runtimeStateTTL = 30 * time.Second
-
-// knownRuntimeState returns the last observed state and whether one was observed
-// recently enough to act on.
+// knownRuntimeState returns the last state the PLC answered while the runtime
+// table trusts it; a reading expires after rtStateTTL, so the gates fail open.
 func (sess *Session) knownRuntimeState() (ADSState, bool) {
-	state := ADSState(sess.runtimeState.Load())
-	if state == ADSStateInvalid {
-		return state, false
-	}
-	// Wall clock, deliberately: a clock step here can only make a fresh reading look
-	// stale, which permits — the safe direction. (Contrast the heartbeat detector,
-	// where a step in either direction was harmful, so that one counts ticks.)
-	if at := sess.runtimeStateNs.Load(); at != 0 && time.Since(time.Unix(0, at)) > runtimeStateTTL {
+	v := sess.runtimeView.Load()
+	switch rtState(v >> 32) {
+	case rtRun, rtNotServing, rtOther:
+		return ADSState(uint16(v)), true
+	default:
 		return ADSStateInvalid, false
 	}
-	return state, true
 }
 
 // requireRunningRuntime refuses an operation that cannot work outside RUN. With
@@ -3327,89 +3040,20 @@ func (sess *Session) requireRunningRuntime(what string) error {
 	return nil
 }
 
-// startRuntimeStateWatch polls the system service for the runtime state every
-// stateWatchCycle. Polling is the only option: in CONFIG the runtime port that
-// would carry a notification does not exist. Gives up after a run of failures, so
-// a device without a system service port costs nothing and the gates permit.
+// startRuntimeStateWatch polls the runtime state on this connection. A poll is the
+// only way: in CONFIG the runtime port that would carry a notification is gone.
 func (sess *Session) startRuntimeStateWatch() {
-	// Checked OUTSIDE stateOnce.Do: consuming the Once here would leave a session
-	// that had the watch disabled unable to ever start one. With it off, Close's
-	// wait is a no-op and the gates fall back to permitting.
 	if sess.stateWatchDisabled {
 		sess.logger.Debug("runtime state watch disabled by option")
 		return
 	}
-	sess.stateOnce.Do(func() {
-		started := sess.trackGoroutineOn(&sess.stateWG, func() {
-			interval := sess.stateWatchCycle()
-			ticker := time.NewTicker(interval)
-			defer ticker.Stop()
-			failures := 0
-			const giveUpAfter = 5
-			for {
-				select {
-				case <-sess.lifecycle.closedCh:
-					return
-				case <-ticker.C:
-				}
-				// Connected, not merely "not disconnected": dialAndStart clears the flag
-				// before the route, reload and resubscribe steps run. Polling through
-				// that fires requests at a router not yet serving us, and counts each
-				// timeout as evidence the device has no system service.
-				if sess.lifecycle.state.load() != SessionStateConnected {
-					continue
-				}
-				c := sess.client.Load()
-				if c == nil || (c.ctx != nil && c.ctx.Err() != nil) {
-					continue
-				}
-				// requestTimeout, not the tick period: a device answering slower than
-				// one interval would otherwise be declared unable to answer at all.
-				pollTimeout := sess.requestTimeout
-				if pollTimeout < interval {
-					pollTimeout = interval
-				}
-				ctx, cancel := context.WithTimeout(sess.currentLifecycleCtx(), pollTimeout)
-				// Quietly: on a device with no system service every poll fails, and
-				// readStateOn logs a transport fault at Error in steady state, which
-				// is exactly the log-based health signal transportFaultLevel exists
-				// to protect.
-				_, err := sess.readRuntimeState(ctx, true)
-				cancel()
-				if err != nil {
-					// Only an answer is evidence. A timeout is what a busy device or a
-					// router mid-activation produces, so counting those towards "no
-					// system service" retired the feature on healthy hardware.
-					if !isDeviceAnswer(err) {
-						sess.logger.Debug("runtime-state poll did not get an answer; not counting it against the device",
-							"error", err)
-						continue
-					}
-					failures++
-					sess.logger.Debug("the system service refused the runtime-state read",
-						"error", err, "attempt", failures)
-					if failures >= giveUpAfter {
-						// Clear the last reading on the way out, or it stands forever
-						// with nothing left to refresh it and every gated call keeps
-						// refusing. knownRuntimeState's TTL would eventually do this
-						// too; doing it here makes the hand-off immediate.
-						sess.runtimeState.Store(uint32(ADSStateInvalid))
-						sess.logger.Info("this device does not answer on the system service port; runtime-state reporting is off for this session, and symbol calls will be attempted as before",
-							"port", uint32(PortSystemService), "attempts", failures)
-						return
-					}
-					continue
-				}
-				failures = 0
-				if state, ok := sess.knownRuntimeState(); ok && state == ADSStateRun {
-					wctx, wcancel := context.WithTimeout(sess.currentLifecycleCtx(), pollTimeout)
-					sess.watchOnlineChanges(wctx)
-					wcancel()
-				}
-			}
-		})
-		if !started {
-			sess.logger.Debug("not starting the runtime-state watch: the session is closed")
-		}
-	})
+	sess.post(rtEvent{Kind: rtKindStart, Gen: sess.rtGen.Add(1)})
+}
+
+// stopRuntimeStateWatch stops the poll while the connection is down; a read in
+// flight is dropped when it answers.
+func (sess *Session) stopRuntimeStateWatch() {
+	if sh := sess.sh.Load(); sh != nil {
+		sh.postAsync(shellMsg{rt: &rtEvent{Kind: rtKindStop}})
+	}
 }

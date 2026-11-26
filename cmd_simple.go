@@ -34,8 +34,7 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group, offset, l
 
 	err = binary.Write(request, binary.LittleEndian, content)
 	if err != nil {
-		c.logger.Error("binary.Write failed", "error", err)
-		return nil, err
+		return nil, newError(CodeFrameEncodeFailed, "Read", err)
 	}
 
 	c.logger.Log(context.Background(), LevelTrace, "request", "request", content)
@@ -56,7 +55,7 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group, offset, l
 	response := &readResponse{}
 	err = binary.Read(respBuff, binary.LittleEndian, response)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse Read response: %w", err)
+		return nil, newError(CodeFrameMalformed, "Read", err)
 	}
 	if response.Error > 0 {
 		err = fmt.Errorf("ADS error in Read: %w", response.Error)
@@ -66,7 +65,7 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group, offset, l
 	// Returning the raw remaining buffer would silently pass through truncated
 	// or padded payloads. Trust the declared Length; reject undersized.
 	if uint64(respBuff.Len()) < uint64(response.Length) {
-		return nil, fmt.Errorf("Read: declared length %d, body has %d bytes", response.Length, respBuff.Len())
+		return nil, newError(CodeFrameMalformed, "Read", fmt.Errorf("declared length %d, body has %d bytes", response.Length, respBuff.Len()))
 	}
 	return respBuff.Next(int(response.Length)), nil
 }
@@ -87,13 +86,11 @@ func (c *Client) Write(ctx context.Context, group uint32, offset uint32, data []
 
 	err := binary.Write(request, binary.LittleEndian, writeRequest)
 	if err != nil {
-		c.logger.Error("binary.Write failed", "error", err)
-		return err
+		return newError(CodeFrameEncodeFailed, "Write", err)
 	}
 	err = binary.Write(request, binary.LittleEndian, data)
 	if err != nil {
-		c.logger.Error("binary.Write failed", "error", err)
-		return err
+		return newError(CodeFrameEncodeFailed, "Write", err)
 	}
 
 	// Try to send the request
@@ -106,7 +103,7 @@ func (c *Client) Write(ctx context.Context, group uint32, offset uint32, data []
 	var respCode ReturnCode
 	// Check the result error code
 	if err = binary.Read(respBuffer, binary.LittleEndian, &respCode); err != nil {
-		return fmt.Errorf("failed to parse Write response: %w", err)
+		return newError(CodeFrameMalformed, "Write", err)
 	}
 	if respCode > 0 {
 		return fmt.Errorf("ADS error in Write: %w", respCode)
@@ -139,11 +136,11 @@ func (c *Client) WriteRead(ctx context.Context, group uint32, offset uint32, rea
 
 	err = binary.Write(request, binary.LittleEndian, content)
 	if err != nil {
-		return nil, fmt.Errorf("binary.Write failed: %w", err)
+		return nil, newError(CodeFrameEncodeFailed, "WriteRead", err)
 	}
 	err = binary.Write(request, binary.LittleEndian, send)
 	if err != nil {
-		return nil, fmt.Errorf("binary.Write failed: %w", err)
+		return nil, newError(CodeFrameEncodeFailed, "WriteRead", err)
 	}
 
 	c.logger.Log(context.Background(), LevelTrace, "request", "request", request)
@@ -158,14 +155,14 @@ func (c *Client) WriteRead(ctx context.Context, group uint32, offset uint32, rea
 	respBuff := bytes.NewBuffer(resp)
 	response := &readResponse{}
 	if err = binary.Read(respBuff, binary.LittleEndian, response); err != nil {
-		return nil, fmt.Errorf("failed to parse WriteRead response: %w", err)
+		return nil, newError(CodeFrameMalformed, "WriteRead", err)
 	}
 	if response.Error > 0 {
 		return nil, fmt.Errorf("ADS error in WriteRead: %w", response.Error)
 	}
 	// validate body length against declared Length (same rationale as Read above).
 	if uint64(respBuff.Len()) < uint64(response.Length) {
-		return nil, fmt.Errorf("WriteRead: declared length %d, body has %d bytes", response.Length, respBuff.Len())
+		return nil, newError(CodeFrameMalformed, "WriteRead", fmt.Errorf("declared length %d, body has %d bytes", response.Length, respBuff.Len()))
 	}
 	return respBuff.Next(int(response.Length)), nil
 }
@@ -205,7 +202,7 @@ func (c *Client) readStateOn(ctx context.Context, target AMSAddress) (response S
 	stateResponse := &readStateResponse{}
 	buff := bytes.NewBuffer(resp)
 	if err = binary.Read(buff, binary.LittleEndian, stateResponse); err != nil {
-		return response, fmt.Errorf("failed to parse ReadState response: %w", err)
+		return response, newError(CodeFrameMalformed, "ReadState", err)
 	}
 	if stateResponse.Error > 0 {
 		return response, fmt.Errorf("ADS error in ReadState: %w", stateResponse.Error)
@@ -237,7 +234,7 @@ func (c *Client) ReadDeviceInfo(ctx context.Context) (response DeviceInfo, err e
 
 	// Check the response length
 	if len(resp) != 24 {
-		return response, fmt.Errorf("wrong length of response! Got %d bytes and it should be 24", len(resp))
+		return response, newError(CodeFrameMalformed, "ReadDeviceInfo", fmt.Errorf("response has %d bytes, want 24", len(resp)))
 	}
 	type readDeviceInfoResponse struct {
 		Error      ReturnCode
@@ -246,7 +243,7 @@ func (c *Client) ReadDeviceInfo(ctx context.Context) (response DeviceInfo, err e
 	respBuffer := bytes.NewBuffer(resp)
 	deviceInfoResponse := readDeviceInfoResponse{}
 	if err = binary.Read(respBuffer, binary.LittleEndian, &deviceInfoResponse); err != nil {
-		return response, fmt.Errorf("failed to parse ReadDeviceInfo response: %w", err)
+		return response, newError(CodeFrameMalformed, "ReadDeviceInfo", err)
 	}
 	if deviceInfoResponse.Error > 0 {
 		err = fmt.Errorf("ADS error in ReadDeviceInfo: %w", deviceInfoResponse.Error)

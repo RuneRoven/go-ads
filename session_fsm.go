@@ -3,6 +3,7 @@ package ads
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sync"
 	"sync/atomic"
 )
@@ -182,8 +183,7 @@ func (s *sessionFSM) markDropped() (from SessionState, ok bool) {
 func (sess *Session) transitionState(want SessionState) {
 	from, ok := sess.lifecycle.state.transitionTo(want)
 	if !ok {
-		sess.logger.Warn("FSM invalid transition (ignoring)",
-			"from", from, "to", want)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionFSMInvalid, nil, "FSM invalid transition (ignoring)", "from", from, "to", want)
 		return
 	}
 	sess.logger.Log(context.Background(), LevelTrace, "FSM transition", "from", from, "to", want)

@@ -552,9 +552,9 @@ func TestNotification_StaleFlag_OneShotAfterDetection(t *testing.T) {
 	}
 	select {
 	case u := <-ch:
-		if u.Stale == nil || u.Stale.Reason != ReasonSymbolVersionInvalid {
-			t.Errorf("first sample: got Stale=%v, want non-nil with Reason=%q",
-				u.Stale, ReasonSymbolVersionInvalid)
+		if u.Stale == nil || u.Stale.Reason != ReasonSymbolVersionInvalid || u.Stale.Code != CodeSymbolStaleDetected {
+			t.Errorf("first sample: got Stale=%v, want Reason=%q and Code %s",
+				u.Stale, ReasonSymbolVersionInvalid, CodeSymbolStaleDetected)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no first sample")
@@ -735,7 +735,7 @@ func TestOrphanDelete_FiresOnUnknownHandleOutsideRaceWindow(t *testing.T) {
 	c.SetNotificationHandler(sess.handleNotification)
 	// Push lastSubscribeNs far into the past so the race-window guard
 	// passes and the default (Warn + orphan-Delete) branch fires.
-	sess.notifications.lastSubscribeNs.Store(time.Now().Add(-1 * time.Second).UnixNano())
+	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
 
 	pkt := buildNotificationPacket(0xDEADBEEF, 0, []byte{0x01, 0x02})
 	if err := sess.drivePacket(sess.lifecycle.ctx, pkt); err != nil {
@@ -768,7 +768,7 @@ func TestOrphanDelete_ThrottledOnRepeatedHandle(t *testing.T) {
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	sess.notifications.lastSubscribeNs.Store(time.Now().Add(-1 * time.Second).UnixNano())
+	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
 
 	for i := 0; i < 10; i++ {
 		pkt := buildNotificationPacket(0xCAFE, 0, []byte{0xAA})
@@ -801,7 +801,7 @@ func TestOrphanDelete_DistinctHandlesNotThrottled(t *testing.T) {
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	sess.notifications.lastSubscribeNs.Store(time.Now().Add(-1 * time.Second).UnixNano())
+	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
 
 	for _, h := range []uint32{0xAAA, 0xBBB, 0xCCC} {
 		pkt := buildNotificationPacket(h, 0, []byte{0x00})
@@ -840,7 +840,7 @@ func TestOrphanDelete_SuppressedDuringRaceWindow(t *testing.T) {
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
 	// Mark lastSubscribeNs as just now — race-window active.
-	sess.notifications.lastSubscribeNs.Store(time.Now().UnixNano())
+	sess.notifications.lastSubscribeNs.Store(monoNanos())
 
 	pkt := buildNotificationPacket(0xBEEF, 0, []byte{0x42})
 	_ = sess.drivePacket(sess.lifecycle.ctx, pkt)
@@ -867,7 +867,7 @@ func TestOrphanDelete_SuppressedDuringReconnect(t *testing.T) {
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	sess.notifications.lastSubscribeNs.Store(time.Now().Add(-1 * time.Second).UnixNano())
+	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
 	// Walk FSM into Reconnecting state.
 	sess.lifecycle.state.value.Store(uint32(SessionStateReconnecting))
 
@@ -914,7 +914,7 @@ func TestOrphanDelete_RPCFailureNonFatal(t *testing.T) {
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	sess.notifications.lastSubscribeNs.Store(time.Now().Add(-1 * time.Second).UnixNano())
+	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
 
 	pkt := buildNotificationPacket(0x9999, 0, []byte{0x00})
 	if err := sess.drivePacket(sess.lifecycle.ctx, pkt); err != nil {
@@ -971,5 +971,26 @@ func TestDeviceNotification_UnknownHandleWarnsOnceWhileInterleaved(t *testing.T)
 	}
 	if warns != 1 {
 		t.Errorf("got %d warns for 20 interleaved orphans, want 1 — the throttle resets on owned samples again", warns)
+	}
+}
+
+// A slow consumer loses samples per sample; the log says so once per interval
+// with a count, not once per dropped sample.
+func TestSlowConsumer_ReportsOncePerInterval(t *testing.T) {
+	ch := make(chan *Update, 1)
+	ch <- &Update{Variable: "filler"}
+	logs := &testLogHandler{}
+	sess := &Session{logger: slog.New(logs)}
+	for range 50 {
+		sess.deliverNotification(context.Background(), ch, &Update{Variable: "x"}, 42, "x")
+	}
+	if n := logs.countByMessage("notifications dropped (channel full, receiver too slow)"); n != 1 {
+		t.Errorf("%d drop lines for 50 dropped samples, want 1", n)
+	}
+	sess.gate.last["consumerDrop"] = time.Now().Add(-orphanReportInterval)
+	sess.deliverNotification(context.Background(), ch, &Update{Variable: "x"}, 42, "x")
+	rec := logs.lastByMessage("notifications dropped (channel full, receiver too slow)")
+	if rec == nil || rec.attr("sinceLastReport") != "50" {
+		t.Errorf("second report %+v, want sinceLastReport=50 (49 held back plus this one)", rec)
 	}
 }

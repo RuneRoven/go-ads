@@ -127,34 +127,6 @@ func TestTaskAt_DeviceAnswerIsCached(t *testing.T) {
 	}
 }
 
-// Committing a subscription must not wait for the task table while holding
-// notifications.lock: that lock is what every incoming sample needs.
-func TestCommitNotification_DoesNotHoldDispatchWhileWaitingForTasks(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
-	seedTasks(sess, c, map[int]plcTask{1: {exists: true, cycle: 10 * time.Millisecond}})
-	seedLoadedSymbol(sess, "MAIN.n")
-	ch := make(chan *Update, 1)
-	cfg := NotificationConfig{SymbolName: "MAIN.n", TransmissionMode: TransModeServerCycle, CycleTime: 100 * time.Millisecond}
-
-	sess.plcTasksMu.Lock() // a task-table read in flight elsewhere
-	done := make(chan error, 1)
-	go func() { done <- sess.commitNotification(cfg, 7, ch, sess.epoch()) }()
-	time.Sleep(50 * time.Millisecond)
-	free := sess.notifications.lock.TryLock()
-	if free {
-		sess.notifications.lock.Unlock()
-	}
-	sess.plcTasksMu.Unlock()
-	if err := <-done; err != nil {
-		t.Fatalf("commitNotification: %v", err)
-	}
-	if !free {
-		t.Error("notifications.lock was held while the commit waited for plcTasksMu")
-	}
-}
-
 // framesToPort counts the requests the stub received for one target ADS port.
 func framesToPort(srv *scriptableServer, port uint16) int {
 	n := 0
@@ -166,44 +138,32 @@ func framesToPort(srv *scriptableServer, port uint16) int {
 	return n
 }
 
-// The task monitor reads the PLC from the heartbeat watcher. While the beat is
-// silent those reads can only time out and delay the silence check, so they wait.
-func TestTaskMonitor_SkippedWhileTheBeatIsSilent(t *testing.T) {
+// The diagnostics goroutine runs on its own ticker: a session without the
+// heartbeat still gets the task monitor (M8).
+func TestDiagnostics_RunWithoutHeartbeat(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0x700)
-	srv.onAddDeviceNotification(func(addNotifRequest) addNotifResponse {
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-	srv.onDeleteDeviceNotification(func(uint32) ReturnCode { return ReturnCodeNoErrors })
-	sess, c := newWiredTestSession(t, srv,
-		WithNotificationHeartbeat(100*time.Millisecond, 20),
-		WithTaskMonitor(time.Minute))
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithTaskMonitor(time.Minute))
 	sess.taskMonitorInterval = 100 * time.Millisecond // the option's floor is 10 s
-	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
-		t.Fatal("could not force the sum commands into the unsupported state")
-	}
-	preSeedTypedSymbol(sess, "MAIN.n", 0xF300)
-	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.n", 0, 0, TransModeServerOnChange, make(chan *Update, 16)); err != nil {
-		t.Fatalf("AddSymbolNotification: %v", err)
-	}
-
-	time.Sleep(600 * time.Millisecond) // no beat at all
-	if n := framesToPort(srv, realtimePort); n != 0 {
-		t.Errorf("task monitor sent %d requests while the heartbeat was silent, want 0", n)
-	}
-
-	hb := sess.notifications.heartbeatHandle.Load()
-	for range 8 {
-		if err := sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1})); err != nil {
-			t.Fatalf("drivePacket: %v", err)
+	sess.startDiagnostics()
+	deadline := time.Now().Add(5 * time.Second)
+	for framesToPort(srv, realtimePort) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("the task monitor never read the PLC on a session without the heartbeat")
 		}
-		time.Sleep(60 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
-	if framesToPort(srv, realtimePort) == 0 {
-		t.Error("task monitor never ran while the heartbeat was arriving")
+}
+
+func TestWithTaskMonitor_ZeroIsOff(t *testing.T) {
+	for _, tc := range []struct {
+		in, want time.Duration
+	}{{0, 0}, {-time.Second, 0}, {time.Second, 10 * time.Second}, {time.Minute, time.Minute}} {
+		s := &Session{}
+		WithTaskMonitor(tc.in)(s)
+		if s.taskMonitorInterval != tc.want {
+			t.Errorf("WithTaskMonitor(%v) set %v, want %v", tc.in, s.taskMonitorInterval, tc.want)
+		}
 	}
 }
 

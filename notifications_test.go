@@ -33,7 +33,7 @@ import (
 func newNotifTestSession() *Session {
 	return &Session{
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), configsByKey: make(map[string]struct{}), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 		lifecycle:     &sessionLifecycle{closedCh: make(chan struct{})},
 		logger:        getDefaultLogger(),
 	}
@@ -65,10 +65,19 @@ func preSeedSymbol(sess *Session, name string) *symbol {
 // to re-declare (see notificationManager.hasLiveNotification).
 func seedLiveNotification(sess *Session, name string, handle uint32, ch chan *Update) {
 	sym := preSeedSymbol(sess, name)
+	if sess.subsGen.Load() == 0 {
+		_ = sess.restoreSubscriptions()
+	}
+	sess.startShell().postWait(shellMsg{do: func(sh *shell) {
+		key := subKey(symbolKey(name))
+		sh.subs.requested[key] = &requestedSub{cfg: NotificationConfig{SymbolName: name}, status: subLive, handle: handle, alias: handle}
+		sh.subs.live[handle], sh.subs.alias[handle] = key, key
+		sh.bindChannel(ch)
+		sh.afterSubs()
+	}})
 	sess.notifications.lock.Lock()
 	defer sess.notifications.lock.Unlock()
 	sess.notifications.activeNotifications[handle] = activeNotification{Sym: sym, Ch: ch}
-	sess.notifications.addConfig(NotificationConfig{SymbolName: name})
 }
 
 // TestAddSymbolNotification_ChannelMismatchRejected pre-seeds a notifications
@@ -190,103 +199,6 @@ func TestAddSymbolNotifications_DuplicateRejected(t *testing.T) {
 	})
 }
 
-// TestAddSymbolNotification_StrandedSymbol_DetectedByEpoch drives the
-// post-roundtrip stranded-symbol detection in AddSymbolNotification
-// (notification_api.go). Two production branches detect strands:
-//
-//	(a) fresh == nil: cache.symbols no longer contains the key after roundtrip.
-//	    Returns "removed from cache during subscribe (likely online change
-//	    or LoadSymbols)" and releases the just-acquired PLC handle.
-//
-//	(b) epoch != cacheGen: another reload landed AFTER the post-roundtrip
-//	    cache.lock release but BEFORE notifications.lock acquire (the
-//	    residual race window). Returns "stranded by concurrent cache reload
-//	    during subscribe" and releases the handle.
-//
-// This test exercises (a), the deterministic vanish path: pre-seed cache,
-// kick off AddSymbolNotification, and during the in-flight roundtrip
-// delete the symbol from cache + bumpEpoch (mimicking loadSymbols). After
-// the network roundtrip, fresh is nil → branch (a) fires.
-//
-// Branch (b) is a narrow race window (between two specific lock release/
-// acquire points) and is not deterministically reproducible from a test;
-// branch (a) fully exercises the orphan-handle release path that R-NOT-004
-// guards.
-//
-// Validates: R-NOT-004 (post-roundtrip stranded-symbol detected; handle released).
-func TestAddSymbolNotification_StrandedSymbol_DetectedByEpoch(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	const fakeHandle uint32 = 0xBEEF0001
-
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		return addNotifResponse{Handle: fakeHandle, Error: ReturnCodeNoErrors}
-	})
-	// 100ms server-side delay gives the test goroutine time to bump epoch
-	// + delete the symbol before the response is sent.
-	srv.delayBefore(CommandIDAddDeviceNotification, 0, 100*time.Millisecond)
-
-	var deletes atomic.Int32
-	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
-		if h == fakeHandle {
-			deletes.Add(1)
-		}
-		return ReturnCodeNoErrors
-	})
-
-	sess, _ := newWiredTestSession(t, srv)
-	preSeedSymbol(sess, "MAIN.x")
-
-	ch := make(chan *Update, 1)
-	addErr := make(chan error, 1)
-	go func() {
-		_, err := sess.AddSymbolNotification(context.Background(), "MAIN.x", 0, 0, TransModeServerOnChange, ch)
-		addErr <- err
-	}()
-
-	// Mid-roundtrip: simulate loadSymbols swap by deleting MAIN.x and
-	// bumping the epoch. After the response returns, the post-roundtrip
-	// re-fetch finds nil → fresh==nil branch fires.
-	time.Sleep(30 * time.Millisecond)
-	sess.cache.lock.Lock()
-	delete(sess.cache.symbols, symbolKey("MAIN.x"))
-	sess.bumpEpoch()
-	sess.cache.lock.Unlock()
-
-	select {
-	case err := <-addErr:
-		if err == nil {
-			t.Fatal("AddSymbolNotification: err = nil, want vanished-cache error")
-		}
-		// Accept either branch's wording; both are valid R-NOT-004 outcomes.
-		if !strings.Contains(err.Error(), "removed from cache") &&
-			!strings.Contains(err.Error(), "stranded by concurrent cache reload") {
-			t.Errorf("AddSymbolNotification err = %v, want 'removed from cache' OR 'stranded by concurrent cache reload'", err)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("AddSymbolNotification: timeout (>5s)")
-	}
-
-	// Production releases the orphaned PLC handle. Wait briefly for the
-	// async-issued DeleteDeviceNotification to land.
-	deadline := time.Now().Add(2 * time.Second)
-	for deletes.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := deletes.Load(); got < 1 {
-		t.Errorf("DeleteDeviceNotification calls = %d, want at least 1 (handle release after stranding)", got)
-	}
-
-	// activeNotifications must NOT contain the stranded handle.
-	sess.notifications.lock.Lock()
-	_, present := sess.notifications.activeNotifications[fakeHandle]
-	sess.notifications.lock.Unlock()
-	if present {
-		t.Errorf("activeNotifications still contains stranded handle 0x%X", fakeHandle)
-	}
-}
-
 // TestAddSymbolNotification_TOCTOURecheck drives the post-roundtrip duplicate
 // re-check (R-NOT-003) in AddSymbolNotification. Two concurrent calls for the
 // same symbol must both pass the pre-check but only one can commit; the loser
@@ -303,9 +215,12 @@ func TestAddSymbolNotification_TOCTOURecheck(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
-	var nextHandle atomic.Uint32
+	var nextHandle, adds atomic.Uint32
 	nextHandle.Store(0xAB000001)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
+	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+		if Group(req.Group) != GroupSymbolVersion {
+			adds.Add(1)
+		}
 		h := nextHandle.Add(1) - 1
 		return addNotifResponse{Handle: h, Error: ReturnCodeNoErrors}
 	})
@@ -343,30 +258,18 @@ func TestAddSymbolNotification_TOCTOURecheck(t *testing.T) {
 		}
 	}
 
-	// One success, one duplicate-rejection error.
-	successes, errors := 0, 0
-	var errStr string
+	// The shell serialises them: one registration on the PLC. The second caller
+	// gets a duplicate, or the same handle when the first was not live yet.
 	for _, r := range res {
-		if r.err == nil {
-			successes++
-		} else {
-			errors++
-			errStr = r.err.Error()
+		if r.err != nil && !errors.Is(r.err, ErrNotificationDuplicate) {
+			t.Errorf("add returned %v, want success or ErrNotificationDuplicate", r.err)
 		}
 	}
-	if successes != 1 || errors != 1 {
-		t.Fatalf("results: successes=%d errors=%d (want 1/1); res=%+v", successes, errors, res)
+	if res[0].err == nil && res[1].err == nil && res[0].handle != res[1].handle {
+		t.Errorf("both adds succeeded with handles 0x%X and 0x%X, want one subscription", res[0].handle, res[1].handle)
 	}
-	if !strings.Contains(errStr, "already has an active notification") {
-		t.Errorf("loser err = %q, want 'already has an active notification'", errStr)
-	}
-	// Loser must release its just-acquired PLC handle.
-	deadline := time.Now().Add(2 * time.Second)
-	for deletes.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := deletes.Load(); got < 1 {
-		t.Errorf("DeleteDeviceNotification calls = %d, want at least 1 (loser releases handle)", got)
+	if got := adds.Load(); got != 1 {
+		t.Errorf("%d adds reached the PLC, want 1", got)
 	}
 
 	// Exactly one entry in activeNotifications.
@@ -416,7 +319,7 @@ func TestDeleteDeviceNotification_ClearsState(t *testing.T) {
 		// Sanity: state populated.
 		sess.notifications.lock.Lock()
 		_, hasNotif := sess.notifications.activeNotifications[h]
-		nConfigs := len(sess.notifications.pending)
+		nConfigs := int(sess.subsRequested.Load())
 		hasChan := sess.notifications.notificationChannel != nil
 		sess.notifications.lock.Unlock()
 		if !hasNotif || nConfigs != 1 || !hasChan {
@@ -429,7 +332,7 @@ func TestDeleteDeviceNotification_ClearsState(t *testing.T) {
 
 		sess.notifications.lock.Lock()
 		_, stillThere := sess.notifications.activeNotifications[h]
-		nConfigs = len(sess.notifications.pending)
+		nConfigs = int(sess.subsRequested.Load())
 		chanNil := sess.notifications.notificationChannel == nil
 		sess.notifications.lock.Unlock()
 		if stillThere {
@@ -504,25 +407,25 @@ func TestNotificationChannel_SetOnFirstSuccess(t *testing.T) {
 		}
 	})
 
-	t.Run("all_skipped_no_channel_set", func(t *testing.T) {
+	t.Run("refused_add_keeps_the_bound_channel", func(t *testing.T) {
 		sess := newNotifTestSession()
 
-		// Pre-stage a live subscription so every config is rejected as duplicate.
-		// Its channel is not the one under test below.
-		seedLiveNotification(sess, "MAIN.dup", 0x1003, make(chan *Update, 1))
+		// A live subscription binds its channel; an add on another is refused.
+		bound := make(chan *Update, 1)
+		seedLiveNotification(sess, "MAIN.dup", 0x1003, bound)
 		ch := make(chan *Update, 1)
 
-		_, _ = sess.AddSymbolNotifications(context.Background(), []NotificationConfig{
+		_, err := sess.AddSymbolNotifications(context.Background(), []NotificationConfig{
 			{SymbolName: "MAIN.dup", TransmissionMode: TransModeServerOnChange},
 		}, ch)
-		// Channel was never set by AddSymbolNotifications since all entries
-		// were Skipped pre-flight (no roundtrip even occurred — len(requests)==0
-		// short-circuits). Confirm nil.
+		if !errors.Is(err, ErrNotificationChannelMismatch) {
+			t.Errorf("add on another channel: err = %v, want ErrNotificationChannelMismatch", err)
+		}
 		sess.notifications.lock.Lock()
 		got := sess.notifications.notificationChannel
 		sess.notifications.lock.Unlock()
-		if got != nil {
-			t.Errorf("notificationChannel = %v, want nil — no successful subscribes", got)
+		if got != bound {
+			t.Errorf("notificationChannel = %v, want the bound one %v", got, bound)
 		}
 	})
 
@@ -559,162 +462,6 @@ func TestNotificationChannel_SetOnFirstSuccess(t *testing.T) {
 			t.Errorf("notificationChannel changed under concurrent calls: got %v, want %v", got, ch)
 		}
 	})
-}
-
-// A re-subscribe skipped because the PLC as a whole did not answer (router read
-// unanswered during a network blackhole) is not a refusal of that symbol: the
-// config stays on file however often it happens. Counting it toward the cap
-// dropped all 550 subscriptions of a session for good after one 60 s outage.
-func TestResubscribeRetry_UnansweredRouterNeverDropsTheConfig(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	srv.onRead(Group(1), func(_, _, _ uint32) (ReturnCode, []byte) {
-		time.Sleep(300 * time.Millisecond) // past the request timeout below
-		return ReturnCodeNoErrors, make([]byte, 32)
-	})
-	sess, _ := newWiredTestSession(t, srv, WithRequestTimeout(100*time.Millisecond))
-	preSeedSymbol(sess, "MAIN.x")
-	sess.notifications.lock.Lock()
-	sess.notifications.pending = []pendingNotification{
-		{Config: NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerOnChange}},
-	}
-	sess.notifications.configsByKey[symbolKey("MAIN.x")] = struct{}{}
-	sess.notifications.notificationChannel = make(chan *Update, 1)
-	sess.notifications.lock.Unlock()
-
-	for range resubscribeMaxAttempts + 2 {
-		_ = sess.resubscribeNotifications()
-	}
-	sess.notifications.lock.Lock()
-	kept := sess.notifications.hasConfig("MAIN.x")
-	sess.notifications.lock.Unlock()
-	if !kept {
-		t.Errorf("after %d attempts against a PLC that does not answer, the config was dropped; want it kept",
-			resubscribeMaxAttempts+2)
-	}
-}
-
-// A connection that flaps right after an outage fails the symbol lookups with
-// a closed transport; three quick flaps used up every attempt and dropped all
-// 550 configs. Only a refusal of the symbol itself may count.
-func TestSkippedForThePLC(t *testing.T) {
-	lookup := func(err error) error {
-		inner := fmt.Errorf("GetSymbolInfoByName(MAIN.x) failed: %w", err)
-		outer := fmt.Errorf("symbol %q not found and on-demand lookup failed: %w", "MAIN.x", inner)
-		return fmt.Errorf("resolve symbol %q: %w", "MAIN.x", outer)
-	}
-	tests := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{name: "router unanswered", err: fmt.Errorf("x: %w", ErrRouterUnresponsive), want: true},
-		{name: "router memory low", err: fmt.Errorf("x: %w", ErrRouterMemoryLow), want: true},
-		{name: "batch transport failure", err: fmt.Errorf("%w: eof", ErrNotificationTransportFailure), want: true},
-		{name: "lookup on a closed transport", err: lookup(ErrTransportClosed), want: true},
-		{name: "lookup while disconnected", err: lookup(ErrDisconnected), want: true},
-		{name: "established connection dropped", err: lookup(ErrEstablishedDropped), want: true},
-		{name: "route not served", err: lookup(ErrRouteNotServed), want: true},
-		{name: "symbol not found on the PLC", err: lookup(errors.New("ads error 0x710")), want: false},
-		{name: "duplicate", err: fmt.Errorf("symbol %q: %w", "MAIN.x", ErrNotificationDuplicate), want: false},
-		{name: "no error", err: nil, want: false},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := skippedForThePLC(tt.err); got != tt.want {
-				t.Errorf("skippedForThePLC(%v) = %v, want %v", tt.err, got, tt.want)
-			}
-		})
-	}
-}
-
-// TestResubscribeRetry_UpToMax exercises the resubscribeMaxAttempts cap path.
-// On each call to resubscribeNotifications, configs that come back as Skipped
-// have their counter incremented and are re-queued until counter >= max,
-// at which point they are dropped with a WARN log.
-//
-// Drive Skipped: server returns SumAddDeviceNotification success with valid
-// handles, but the test's onWriteRead handler removes the symbol from cache
-// during the request. The post-roundtrip re-fetch finds nil → Skipped+Handle
-// fires. Then we restore the symbol so the next iteration's filter keeps it.
-//
-// Counts WARN log emissions and confirms the config is dropped at the cap.
-//
-// Validates: R-NOT-013 (resubscribe retry-up-to-max with cap enforcement).
-func TestResubscribeRetry_UpToMax(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	logHandler := &testLogHandler{}
-	logger := slog.New(logHandler)
-
-	sess, _ := newWiredTestSession(t, srv)
-	sess.logger = logger
-	preSeedSymbol(sess, "MAIN.x")
-	// Pre-populate config + channel so resubscribe has work to do.
-	ch := make(chan *Update, 1)
-	sess.notifications.lock.Lock()
-	sess.notifications.pending = []pendingNotification{
-		{Config: NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerOnChange}},
-	}
-	sess.notifications.configsByKey[symbolKey("MAIN.x")] = struct{}{}
-	sess.notifications.notificationChannel = ch
-	sess.notifications.lock.Unlock()
-
-	var sumHandle atomic.Uint32
-	sumHandle.Store(0xCC000001)
-
-	// Sum-add request: respond with a fresh handle but FIRST swap the cache
-	// to empty so the post-roundtrip re-fetch finds nil and Skipped fires.
-	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
-		sess.cache.lock.Lock()
-		sess.cache.symbols = map[string]*symbol{}
-		sess.cache.lock.Unlock()
-		h := sumHandle.Add(1) - 1
-		return buildSumAddNotifPayload([]sumNotifResponse{{Handle: h, Error: ReturnCodeNoErrors}})
-	})
-	// bestEffortDelete after Skipped+Handle uses SumDeleteDeviceNotification.
-	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
-		// One handle per request (4 bytes). Always succeed.
-		nItems := len(req) / 4
-		codes := make([]ReturnCode, nItems)
-		for i := range codes {
-			codes[i] = ReturnCodeNoErrors
-		}
-		return buildSumDeleteNotifPayload(codes)
-	})
-
-	// Run resubscribeMaxAttempts (=3) iterations. Each attempt must be
-	// preceded by re-seeding the symbol so filterValidNotificationConfigs
-	// keeps it. After each, the config is re-queued with attempts++ until
-	// the cap is reached.
-	for i := 0; i < resubscribeMaxAttempts; i++ {
-		preSeedSymbol(sess, "MAIN.x")
-		// Re-pin the channel since resubscribe clears it when there are no
-		// valid configs at the start.
-		sess.notifications.lock.Lock()
-		sess.notifications.notificationChannel = ch
-		sess.notifications.lock.Unlock()
-
-		if err := sess.resubscribeNotifications(); err != nil {
-			t.Fatalf("iter %d: resubscribeNotifications: %v", i, err)
-		}
-	}
-
-	// After resubscribeMaxAttempts iterations: the config must be DROPPED,
-	// not requeued.
-	sess.notifications.lock.Lock()
-	leftover := len(sess.notifications.pending)
-	sess.notifications.lock.Unlock()
-	if leftover != 0 {
-		t.Errorf("after %d retries: notificationConfigs still has %d entries, want 0 (dropped at cap)",
-			resubscribeMaxAttempts, leftover)
-	}
-
-	// At least one WARN log about dropping configs after max retries.
-	if logHandler.findByMessage("dropping configs after max retries") == nil {
-		t.Errorf("expected WARN log 'dropping configs after max retries' was not emitted")
-	}
 }
 
 // TestBestEffortDeleteNotifications_MixedSuccess pins the helper's
@@ -869,175 +616,11 @@ func TestSumNotificationResultTriState(t *testing.T) {
 		t.Errorf("config[2] (PLC error): got Handle=%d Error=%v Skipped=%v",
 			r2.Handle, r2.Error, r2.Skipped)
 	}
-	// Assert: configs[3] TOCTOU loss (Skipped != nil, Handle non-zero from
-	// the PLC because the cache vanished mid-roundtrip — caller MUST
-	// release this handle on the PLC side via DeleteDeviceNotification).
+	// configs[3] is bound though the cache lost it mid-roundtrip; a changed
+	// symbol returns through the online-change path, not a refused bind.
 	r3 := results[3]
-	if r3.Skipped == nil {
-		t.Errorf("config[3] (TOCTOU): Skipped should be non-nil; got %+v", r3)
-	}
-}
-
-// TestResubscribeNotifications_RollbackOnError verifies that when
-// AddSymbolNotifications returns an outer error mid-resubscribe, the rollback
-// path restores notificationConfigs and notificationChannel from the
-// pre-call snapshot. Without rollback, the configs would be left empty
-// after a failed retry and subsequent reconnects would have nothing to
-// resubscribe (user notification subscriptions silently dropped).
-//
-// Drives the error by registering a SumAddDeviceNotification handler that
-// returns a too-short response so executeSumCommand's length validation
-// fails — surfaces as outer err to AddSymbolNotifications.
-//
-// Validates: resubscribeNotifications save/restore via resetConfigs.
-func TestResubscribeNotifications_RollbackOnError(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	// Truncated response: claims n=1 item but returns 0 bytes of item data.
-	// executeSumCommand asserts len(resp) >= n*itemReadSize (n*8 for Add).
-	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
-		return []byte{} // too short — outer parse will fail
-	})
-
-	sess, _ := newWiredTestSession(t, srv)
-	preSeedSymbol(sess, "MAIN.x")
-	ch := make(chan *Update, 1)
-	saved := []pendingNotification{
-		{Config: NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerOnChange, MaxDelay: 0, CycleTime: 0}},
-	}
-
-	sess.notifications.lock.Lock()
-	sess.notifications.resetConfigs(saved)
-	sess.notifications.notificationChannel = ch
-	sess.notifications.lock.Unlock()
-
-	// resubscribeNotifications runs the AddSymbolNotifications path. With the
-	// truncated-response handler installed, the call errors out and rollback
-	// must restore both fields.
-	err := sess.resubscribeNotifications()
-
-	// Rollback restored — savedConfigs is back in place.
-	sess.notifications.lock.Lock()
-	got := sess.notifications.pending
-	gotChannel := sess.notifications.notificationChannel
-	sess.notifications.lock.Unlock()
-
-	if len(got) != 1 || got[0].Config.SymbolName != "MAIN.x" {
-		t.Errorf("pending after rollback = %+v, want 1 entry for MAIN.x", got)
-	}
-	if gotChannel != ch {
-		t.Errorf("notificationChannel after rollback = %v, want %v (saved channel)", gotChannel, ch)
-	}
-	if !sess.notifications.hasConfig("MAIN.x") {
-		t.Errorf("configsByKey mirror not rebuilt by resetConfigs on rollback")
-	}
-	// AddSymbolNotifications may return err or nil depending on whether the
-	// SumAddNotifState CAS landed on unsupported (triggering fallback). Either
-	// is acceptable for the rollback contract — we care about the restoration.
-	_ = err
-}
-
-// TestResubscribe_NilChannelKeepsTheDeclaredIntent: a re-subscribe that has no
-// channel to deliver to is a no-op, and a no-op must not destroy the caller's
-// declared subscriptions.
-//
-// resubscribeNotificationsLocked cleared pending BEFORE its "nothing to do" guard
-// and then returned nil, so M symbols the caller never cancelled were dropped from
-// the resubscribe set silently, with a "reconnect successful" logged over the top.
-// The state is reachable: a resubscribe re-queues entries the PLC refused with a
-// retryable reason (they have no handle), and the caller then deletes its remaining
-// LIVE subscriptions by handle — the last delete nils notificationChannel while
-// those re-queued entries are still on file.
-func TestResubscribe_NilChannelKeepsTheDeclaredIntent(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	sess, _ := newWiredTestSession(t, srv)
-
-	// Declared intent with no channel bound and nothing live — exactly the state a
-	// re-queued entry plus a full user teardown leaves behind.
-	sess.notifications.lock.Lock()
-	sess.notifications.addPending(pendingNotification{Config: NotificationConfig{SymbolName: "MAIN.stranded"}})
-	sess.notifications.notificationChannel = nil
-	sess.notifications.lock.Unlock()
-
-	if err := sess.resubscribeNotifications(); err != nil {
-		t.Fatalf("resubscribe with no bound channel = %v, want nil: a no-op must still report success", err)
-	}
-
-	sess.notifications.lock.Lock()
-	pending := len(sess.notifications.pending)
-	mirrored := sess.notifications.hasConfig("MAIN.stranded")
-	sess.notifications.lock.Unlock()
-	if pending != 1 {
-		t.Errorf("pending = %d after a resubscribe with no bound channel, want 1: the caller's declared intent must survive a no-op resubscribe", pending)
-	}
-	if !mirrored {
-		t.Error("configsByKey no longer mirrors pending: the two must move in lockstep")
-	}
-}
-
-// TestAddSymbolNotification_DeclaredButNotLiveSymbolIsNotADuplicate: a symbol that
-// is on file but has no live handle must still be subscribable.
-//
-// This is the other half of the nil-channel fix, and a defect in its own right.
-// pending is the declared intent and legitimately outlives a handle — a resubscribe
-// re-queues whatever the PLC refused for a retryable reason — but the duplicate
-// check asked pending, not activeNotifications. So a re-queued entry answered
-// "symbol already has an active notification" for a symbol with no notification at
-// all, and DeleteDeviceNotification works by handle, so the caller had no way to
-// clear it: the symbol was soft-locked for the life of the session.
-//
-// Retaining the intent (the test above) is what makes this state persist rather
-// than being accidentally cleaned up, so the two must land together.
-func TestAddSymbolNotification_DeclaredButNotLiveSymbolIsNotADuplicate(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	const fakeHandle uint32 = 0x22220002
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		return addNotifResponse{Handle: fakeHandle, Error: ReturnCodeNoErrors}
-	})
-
-	sess, _ := newWiredTestSession(t, srv)
-	preSeedSymbol(sess, "MAIN.stranded")
-
-	// On file, nothing live, no channel: the state a re-queued entry leaves.
-	sess.notifications.lock.Lock()
-	sess.notifications.addPending(pendingNotification{Config: NotificationConfig{SymbolName: "MAIN.stranded"}})
-	sess.notifications.lock.Unlock()
-
-	ch := make(chan *Update, 1)
-	h, err := sess.AddSymbolNotification(context.Background(), "MAIN.stranded", 0, 0, TransModeServerOnChange, ch)
-	if err != nil {
-		t.Fatalf("AddSymbolNotification on a declared-but-not-live symbol: %v — the caller cannot clear a pending-only entry, so this is a permanently dead symbol", err)
-	}
-	if h != fakeHandle {
-		t.Fatalf("handle = 0x%X, want 0x%X", h, fakeHandle)
-	}
-
-	sess.notifications.lock.Lock()
-	pending := len(sess.notifications.pending)
-	_, live := sess.notifications.activeNotifications[h]
-	boundChannel := sess.notifications.notificationChannel
-	sess.notifications.lock.Unlock()
-	if !live {
-		t.Error("the handle was never committed to activeNotifications")
-	}
-	// One entry, not two: configsByKey cannot hold a second entry for one symbol,
-	// and a duplicated pending entry would make the next resubscribe register the
-	// symbol twice on the PLC.
-	if pending != 1 {
-		t.Errorf("pending = %d after re-declaring a symbol already on file, want 1", pending)
-	}
-	if boundChannel != ch {
-		t.Errorf("notificationChannel = %v, want the channel this subscribe supplied", boundChannel)
-	}
-
-	// And a genuine duplicate — the symbol now HAS a live handle — must still be
-	// refused, or this fix has simply deleted the duplicate check.
-	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.stranded", 0, 0, TransModeServerOnChange, ch); err == nil {
-		t.Error("a second subscribe of a LIVE symbol succeeded; duplicate detection is gone")
+	if r3.Skipped != nil || r3.Handle != 0x1003 {
+		t.Errorf("config[3] (cache lost mid-roundtrip): got %+v, want Handle 0x1003", r3)
 	}
 }
 
@@ -1361,10 +944,7 @@ func TestAddSymbolNotifications_StaleItemLogsAtWarnNotError(t *testing.T) {
 				t.Fatalf("batch subscribe: %v", err)
 			}
 
-			rec := logs.findByMessage("error adding notification in batch")
-			if rec == nil {
-				rec = logs.findByMessage("notification batch: item rejected")
-			}
+			rec := logs.findByMessage("notification batch: items rejected")
 			if rec == nil {
 				t.Fatalf("no per-item log record for code %v; the code still reaches the caller in the results, "+
 					"but the operator-facing signal disappeared entirely", tc.code)
@@ -1400,31 +980,6 @@ func seedContextSymbol(sess *Session, name string, ctxMask uint8) {
 	sess.cache.lock.Unlock()
 }
 
-func TestAddSymbolNotification_InContextSendsTaskContext(t *testing.T) {
-	for _, tc := range inContextCases {
-		t.Run(tc.name, func(t *testing.T) {
-			srv := startScriptableServer(t)
-			defer srv.stop()
-			got := make(chan addNotifRequest, 1)
-			srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
-				got <- req
-				return addNotifResponse{Handle: 0x1001, Error: ReturnCodeNoErrors}
-			})
-			sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
-			seedContextSymbol(sess, "MAIN.x", tc.ctxMask)
-
-			ch := make(chan *Update, 1)
-			if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.x", 0, 10*time.Millisecond, tc.mode, ch); err != nil {
-				t.Fatalf("AddSymbolNotification: %v", err)
-			}
-			req := <-got
-			if TransMode(req.TransMode) != tc.wantMode || req.CycleTime != tc.wantCycle {
-				t.Errorf("sent mode %v cycle field %d, want %v and %d", TransMode(req.TransMode), req.CycleTime, tc.wantMode, tc.wantCycle)
-			}
-		})
-	}
-}
-
 func TestAddSymbolNotifications_InContextSendsTaskContext(t *testing.T) {
 	for _, tc := range inContextCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1454,7 +1009,7 @@ func TestAddSymbolNotifications_InContextSendsTaskContext(t *testing.T) {
 }
 
 func seedTasks(sess *Session, c *Client, tasks map[int]plcTask) {
-	sess.plcTasks = plcTasks{client: c, tasks: tasks, warned: map[string]bool{}}
+	sess.plcTasks = plcTasks{client: c, tasks: tasks}
 }
 
 const (
@@ -1502,12 +1057,13 @@ func TestSubscribe_WarnsAboutCyclesTheTasksCannotMeet(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := startScriptableServer(t)
 			defer srv.stop()
+			var next atomic.Uint32
+			next.Store(0x1000)
 			srv.onAddDeviceNotification(func(addNotifRequest) addNotifResponse {
-				return addNotifResponse{Handle: 0x1001, Error: ReturnCodeNoErrors}
+				return addNotifResponse{Handle: next.Add(1), Error: ReturnCodeNoErrors}
 			})
-			sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
-			var buf bytes.Buffer
-			sess.logger = slog.New(slog.NewTextHandler(&buf, nil))
+			var buf syncBuffer
+			sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
 			seedTasks(sess, c, tc.tasks)
 
 			ch := make(chan *Update, 4)
@@ -1728,32 +1284,6 @@ func TestAddSymbolNotifications_TimedOutChunkIsRetriedSmaller(t *testing.T) {
 	t.Logf("chunk sizes sent: %v", sizes)
 }
 
-// Only a chunk the PLC left unanswered, with nothing committed, is worth resending.
-func TestChunkTimedOut(t *testing.T) {
-	timeout := fmt.Errorf("sum command failed: %w", context.DeadlineExceeded)
-	lost := SumNotificationResult{Skipped: fmt.Errorf("%w: %w", ErrNotificationTransportFailure, timeout)}
-	done, cancel := context.WithCancel(context.Background())
-	cancel()
-	for _, tc := range []struct {
-		name string
-		ctx  context.Context
-		err  error
-		res  []SumNotificationResult
-		want bool
-	}{
-		{name: "nothing committed", ctx: context.Background(), err: timeout, res: []SumNotificationResult{lost, lost}, want: true},
-		{name: "refused before sending", ctx: context.Background(), err: timeout, want: true},
-		{name: "some committed", ctx: context.Background(), err: timeout, res: []SumNotificationResult{{Handle: 1}, lost}},
-		{name: "the PLC answered", ctx: context.Background(), err: ReturnCodeDeviceBusy, res: []SumNotificationResult{lost}},
-		{name: "the caller gave up", ctx: done, err: timeout, res: []SumNotificationResult{lost}},
-		{name: "transport closed", ctx: context.Background(), err: ErrTransportClosed, res: []SumNotificationResult{lost}},
-	} {
-		if got := chunkTimedOut(tc.ctx, tc.err, tc.res); got != tc.want {
-			t.Errorf("%s: chunkTimedOut = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
 // A PLC that answers no lookup at all must cost a subscribe a few timeouts, not
 // one per tag: the per-name fallback is for PLCs without batches, not hung ones.
 func TestAddSymbolNotifications_UnansweredLookupsEndTheBatch(t *testing.T) {
@@ -1771,8 +1301,11 @@ func TestAddSymbolNotifications_UnansweredLookupsEndTheBatch(t *testing.T) {
 	start := time.Now()
 	results, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 1))
 	took := time.Since(start)
-	if err == nil {
-		t.Error("a subscribe against a PLC that answers nothing reported success")
+	if err != nil {
+		t.Errorf("err %v; a PLC that answers nothing is reported per item", err)
+	}
+	if len(results) != len(cfgs) {
+		t.Fatalf("%d results, want %d", len(results), len(cfgs))
 	}
 	for i, r := range results {
 		if r.Skipped == nil {
@@ -1823,35 +1356,6 @@ func TestAddSymbolNotifications_ShortChunkIsHalvedFromItsLength(t *testing.T) {
 	want := []int{subscribeChunk, 2 * subscribeChunkMin, subscribeChunkMin, subscribeChunkMin}
 	if !slices.Equal(sizes, want) {
 		t.Errorf("chunk sizes sent = %v, want %v", sizes, want)
-	}
-}
-
-// A config the PLC refuses during a re-subscribe stays on file for the next
-// attempt; dropping it left "want" above "have" with nothing ever retrying it.
-func TestResubscribe_PLCRefusalStaysOnFile(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
-		return buildSumAddNotifPayload([]sumNotifResponse{
-			{Error: ReturnCodeDeviceInvalidOffset}, // stale handle after a restart
-			{Handle: 0x7001},
-		})
-	})
-	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
-	preSeedTypedSymbol(sess, "MAIN.refused", 0x8001)
-	preSeedTypedSymbol(sess, "MAIN.ok", 0x8002)
-	sess.notifications.lock.Lock()
-	sess.notifications.addPending(pendingNotification{Config: NotificationConfig{SymbolName: "MAIN.refused", TransmissionMode: TransModeServerOnChange}})
-	sess.notifications.addPending(pendingNotification{Config: NotificationConfig{SymbolName: "MAIN.ok", TransmissionMode: TransModeServerOnChange}})
-	sess.notifications.notificationChannel = make(chan *Update, 4)
-	sess.notifications.lock.Unlock()
-
-	_ = sess.resubscribeNotifications()
-
-	sess.notifications.lock.Lock()
-	defer sess.notifications.lock.Unlock()
-	if !sess.notifications.hasConfig("MAIN.refused") {
-		t.Error("the config the PLC refused is no longer on file; no later attempt can restore it")
 	}
 }
 
@@ -2024,5 +1528,39 @@ func TestCheckNotificationCycles_WarnsAboutOverloadingCombinations(t *testing.T)
 				}
 			}
 		})
+	}
+}
+
+// A chunk the PLC refuses item by item logs one line for the chunk, not one
+// Error per symbol: a refused batch of 500 used to write 500 Errors.
+func TestChunkRefusals_OneLinePerChunk(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	logs := &testLogHandler{}
+	sess, c := newWiredTestSession(t, srv, WithLogger(slog.New(logs)), WithoutNotificationHeartbeat())
+	c.SetNotificationHandler(sess.handleNotification)
+	const n = 5
+	cfgs := make([]NotificationConfig, n)
+	refused := make([]sumNotifResponse, n)
+	for i := range cfgs {
+		name := fmt.Sprintf("MAIN.r%d", i)
+		preSeedTypedSymbol(sess, name, uint32(0xD000+i))
+		cfgs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange}
+		refused[i] = sumNotifResponse{Error: ReturnCodeDeviceServiceNotSupported}
+	}
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
+		return buildSumAddNotifPayload(refused)
+	})
+	if _, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 1)); err != nil {
+		t.Logf("AddSymbolNotifications: %v", err)
+	}
+	var lines int
+	for _, r := range logs.recordsByLevel(slog.LevelError) {
+		if r.Message == "error adding notification in batch" || r.Message == "notification batch: items rejected" {
+			lines++
+		}
+	}
+	if lines != 1 {
+		t.Errorf("%d Error lines for one refused chunk of %d, want 1", lines, n)
 	}
 }

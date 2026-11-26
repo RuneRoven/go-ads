@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"reflect"
 	"strings"
@@ -64,8 +65,10 @@ type onlineChangeWatch struct {
 	haveKnown bool
 	last      onlineChangeEvent
 	haveLast  bool
-	done      chan struct{} // non-nil while a check runs, closed when it ends
-	again     bool          // another change arrived during the running check
+	done      chan struct{}   // non-nil while a check runs, closed when it ends
+	again     bool            // another change arrived during the running check
+	changed   map[string]bool // keys found changed by this run of checks
+	removed   map[string]bool // keys found removed by this run of checks
 }
 
 // lastOnlineChange returns the most recent online change this session saw,
@@ -112,10 +115,7 @@ func (sess *Session) watchOnlineChanges(ctx context.Context) {
 		return
 	}
 	w.absent.Store(true)
-	sess.logger.Log(ctx, sess.repeats.level("onlineChangeCounterMissing"),
-		"this PLC has no online-change counter: an online change that changes a variable's type can deliver wrong values until the symbols in use are checked again",
-		"checkedEvery", sess.onlineChangeRecheck,
-		"detail", "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download")
+	logCode(ctx, sess.logger, sess.gate.once(0, "onlineChangeCounterMissing", slog.LevelWarn), CodeCapabilityNoOnlineChangeCounter, nil, "this PLC has no online-change counter: an online change that changes a variable's type can deliver wrong values until the symbols in use are checked again", "checkedEvery", sess.onlineChangeRecheck, "detail", "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download")
 	w.recheck.Do(func() {
 		if sess.onlineChangeRecheck > 0 {
 			sess.trackGoroutineOn(&sess.onlineChangeWG, sess.recheckSymbolsPeriodically)
@@ -192,8 +192,7 @@ func (sess *Session) recheckSymbolsPeriodically() {
 		case err != nil:
 			sess.logger.Debug("periodic symbol check failed", "error", err)
 		case len(changed) > 0:
-			sess.logger.Warn("symbols changed on the PLC without an online-change signal; re-subscribed them, and values read before this may have been wrong",
-				"changed", changed)
+			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolStaleDetected, nil, "symbols changed on the PLC without an online-change signal; re-subscribed them, and values read before this may have been wrong", "changed", changed)
 		default:
 		}
 	}
@@ -261,8 +260,11 @@ func (sess *Session) runOnlineChangeChecks() {
 			w.mu.Unlock()
 			continue
 		}
+		ev := Event{Kind: EventOnlineChangeApplied, Changed: len(w.changed), Removed: len(w.removed)}
+		w.changed, w.removed = nil, nil
 		w.mu.Unlock()
 		sess.endOnlineChangeCheck()
+		sess.emit(ev)
 		return
 	}
 }
@@ -279,10 +281,9 @@ func (sess *Session) checkAfterOnlineChange(pass string) {
 	start := time.Now()
 	changed, err := sess.checkSymbols(sess.currentLifecycleCtx(), true)
 	if err != nil {
-		sess.logger.Warn("checking the symbols after an online change failed; reloading all symbols and re-subscribing",
-			"pass", pass, "error", err)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "checking the symbols after an online change failed; reloading all symbols and re-subscribing", "pass", pass)
 		if rerr := sess.reloadSymbolsAndResubscribe(); rerr != nil {
-			sess.logger.Error("reload after an online change failed", "error", rerr)
+			logCode(context.Background(), sess.logger, slog.LevelError, CodeSymbolReloadFailed, rerr, "reload after an online change failed")
 		}
 		return
 	}
@@ -423,8 +424,18 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 	var changed []symbolInUse
 	for _, u := range inUse {
 		k := symbolKey(u.name)
+		// A subscribed symbol missing from the cache was removed earlier: it is
+		// added again once it is back, and left alone while it is still gone.
+		if u.old == nil {
+			if fresh[k] != nil {
+				changed = append(changed, u)
+				sess.noteChecked(k, false, true)
+			}
+			continue
+		}
 		if removed[k] || symbolDiffers(u.old, fresh[k]) || usesChangedType(u.old.DataType, oldTypes, changedTypes) {
 			changed = append(changed, u)
+			sess.noteChecked(k, removed[k], fresh[k] != nil)
 		}
 	}
 	if len(changed) == 0 {
@@ -445,15 +456,35 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 	return names, err
 }
 
+// noteChecked records one key's outcome for the run's event.
+func (sess *Session) noteChecked(key string, gone, present bool) {
+	w := &sess.onlineChange
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch {
+	case gone:
+		w.removed = mapSet(w.removed, key)
+	case present:
+		w.changed = mapSet(w.changed, key)
+	default:
+	}
+}
+
+func mapSet(m map[string]bool, key string) map[string]bool {
+	if m == nil {
+		m = map[string]bool{}
+	}
+	m[key] = true
+	return m
+}
+
 // symbolsInUse lists subscribed symbols and cached symbols holding a handle,
 // with the datatypes they reach.
 func (sess *Session) symbolsInUse() (inUse []symbolInUse, types map[string]SymbolUploadDataType, fullTable bool) {
 	subscribed := map[string]string{}
-	sess.notifications.lock.Lock()
-	for _, p := range sess.notifications.pending {
-		subscribed[symbolKey(p.Config.SymbolName)] = p.Config.SymbolName
+	for _, name := range sess.requestedNames() {
+		subscribed[symbolKey(name)] = name
 	}
-	sess.notifications.lock.Unlock()
 
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
@@ -461,12 +492,15 @@ func (sess *Session) symbolsInUse() (inUse []symbolInUse, types map[string]Symbo
 	seen := map[string]bool{}
 	add := func(key, name string, sub bool) {
 		s := sess.cache.symbols[key]
-		if s == nil || seen[key] {
+		if (s == nil && !sub) || seen[key] {
 			return
 		}
 		seen[key] = true
+		// A subscribed symbol not cached was removed by an earlier change.
 		inUse = append(inUse, symbolInUse{name: name, subscribed: sub, old: s})
-		collectTypes(s.DataType, sess.cache.datatypes, types)
+		if s != nil {
+			collectTypes(s.DataType, sess.cache.datatypes, types)
+		}
 	}
 	for key, name := range subscribed {
 		add(key, name, true)
@@ -558,64 +592,24 @@ func (sess *Session) dropFromCache(changed []symbolInUse, changedTypes map[strin
 	return retireHandles(dropped)
 }
 
-// resubscribeChanged ends the subscriptions of changed symbols and subscribes
-// them again with the same settings; removed symbols are only ended.
+// resubscribeChanged has the subscriptions of changed symbols released and
+// added again; a removed symbol stays requested and is retried.
 func (sess *Session) resubscribeChanged(ctx context.Context, changed []symbolInUse, removed map[string]bool) error {
-	sess.notifications.resubscribeMu.Lock()
-	defer sess.notifications.resubscribeMu.Unlock()
-
-	sess.notifications.lock.Lock()
-	ch := sess.notifications.notificationChannel
-	handles := map[string][]uint32{}
-	for h, e := range sess.notifications.activeNotifications {
-		if e.Sym != nil {
-			k := symbolKey(e.Sym.FullName)
-			handles[k] = append(handles[k], h)
-		}
-	}
-	configs := map[string]NotificationConfig{}
-	for _, p := range sess.notifications.pending {
-		configs[symbolKey(p.Config.SymbolName)] = p.Config
-	}
-	sess.notifications.lock.Unlock()
-
-	var again []NotificationConfig
+	var keys []subKey
 	for _, u := range changed {
 		if !u.subscribed {
 			continue
 		}
 		k := symbolKey(u.name)
-		for _, h := range handles[k] {
-			if err := sess.DeleteDeviceNotification(ctx, h); err != nil {
-				sess.logger.Debug("ending a subscription changed by an online change", "symbol", u.name, "error", err)
-			}
-		}
 		if removed[k] {
-			sess.logger.Warn("an online change removed a subscribed symbol; its subscription has ended", "symbol", u.name)
-			continue
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolNotFound, nil, "an online change removed a subscribed symbol; it stays requested and returns if the symbol does", "symbol", u.name)
 		}
-		if cfg, ok := configs[k]; ok {
-			again = append(again, cfg)
-		}
+		keys = append(keys, subKey(k))
 	}
-	if len(again) == 0 || ch == nil {
-		return nil
+	if len(keys) > 0 {
+		sess.subscriptionsChanged(keys, false)
 	}
-	res, err := sess.AddSymbolNotifications(ctx, again, ch)
-	if err != nil {
-		return fmt.Errorf("re-subscribing after the online change: %w", err)
-	}
-	var failed []error
-	for i, r := range res {
-		switch {
-		case r.Skipped != nil:
-			failed = append(failed, fmt.Errorf("%s: %w", again[i].SymbolName, r.Skipped))
-		case r.Error != ReturnCodeNoErrors:
-			failed = append(failed, fmt.Errorf("%s: %w", again[i].SymbolName, r.Error))
-		default:
-		}
-	}
-	return errors.Join(failed...)
+	return nil
 }
 
 // filetimeToTime converts a PLC timestamp (100 ns since 1601) to time.Time;

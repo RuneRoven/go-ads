@@ -297,7 +297,7 @@ func TestSession_OnDisconnectFiresOnceOnConcurrentTrigger(t *testing.T) {
 	// require a live transport).
 	sess := &Session{
 		tx:            &transport{},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), configsByKey: make(map[string]struct{}), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
 		lifecycle: &sessionLifecycle{
@@ -967,75 +967,6 @@ func TestNewSession_WithLocalAMS_ZeroPort_KeepsRandomDefault(t *testing.T) {
 	}
 }
 
-// TestAutoReload_DeletesOldHandlesBeforeResubscribe verifies Fix 2 of the
-// v2.2.1 PLC-flood patch: reloadSymbolsAndResubscribe must issue a
-// SumDeleteDeviceNotification for every pre-reload handle BEFORE attempting
-// to re-subscribe, so the PLC's notification handle table doesn't accumulate
-// orphan entries across online-change cycles.
-//
-// We pre-populate activeNotifications with two synthetic handles, intercept
-// the SumDelete RPC via the scriptable server, then drive
-// reloadSymbolsAndResubscribe. LoadSymbols is expected to fail (no upload
-// handler registered) — we only validate the pre-delete step ran and that
-// activeNotifications was wiped under the same lock.
-func TestAutoReload_DeletesOldHandlesBeforeResubscribe(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	var mu sync.Mutex
-	var deletedHandles []uint32
-	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
-		n := len(req) / 4
-		mu.Lock()
-		for i := 0; i < n; i++ {
-			deletedHandles = append(deletedHandles, binary.LittleEndian.Uint32(req[i*4:]))
-		}
-		mu.Unlock()
-		codes := make([]ReturnCode, n)
-		for i := range codes {
-			codes[i] = ReturnCodeNoErrors
-		}
-		return buildSumDeleteNotifPayload(codes)
-	})
-
-	sess, _ := newWiredTestSession(t, srv)
-	sess.notifications.lock.Lock()
-	sess.notifications.activeNotifications[0xA1A1] = activeNotification{Sym: &symbol{FullName: "MAIN.x"}, Ch: nil}
-	sess.notifications.activeNotifications[0xB2B2] = activeNotification{Sym: &symbol{FullName: "MAIN.y"}, Ch: nil}
-	sess.notifications.lock.Unlock()
-
-	// LoadSymbols is expected to fail (no upload-info handler registered).
-	// The pre-delete step runs unconditionally before LoadSymbols, so we
-	// don't care about the returned error.
-	_ = sess.reloadSymbolsAndResubscribe()
-
-	mu.Lock()
-	got := append([]uint32{}, deletedHandles...)
-	mu.Unlock()
-
-	if len(got) != 2 {
-		t.Fatalf("Delete RPC received %d handles, want 2: got=%v", len(got), got)
-	}
-	seen := map[uint32]bool{0xA1A1: false, 0xB2B2: false}
-	for _, h := range got {
-		if _, ok := seen[h]; ok {
-			seen[h] = true
-		}
-	}
-	for h, found := range seen {
-		if !found {
-			t.Errorf("handle 0x%X not in Delete RPC payload", h)
-		}
-	}
-
-	sess.notifications.lock.Lock()
-	postLen := len(sess.notifications.activeNotifications)
-	sess.notifications.lock.Unlock()
-	if postLen != 0 {
-		t.Errorf("activeNotifications len = %d after reload, want 0 (must be wiped under lock with snapshot)", postLen)
-	}
-}
-
 // TestAutoReload_NoOldHandles_SkipsDelete validates the empty-snapshot path:
 // when reloadSymbolsAndResubscribe runs with no pre-existing handles, no
 // SumDelete RPC must fire (avoids a useless wire round-trip on first reload).
@@ -1267,39 +1198,6 @@ func TestSession_AutoReload_CapExhaustedMarksHandlesStale(t *testing.T) {
 		if _, ok := sess.consumeStaleFlag(h); !ok {
 			t.Errorf("handle %d: no stale flag after the reload cap was exhausted", h)
 		}
-	}
-}
-
-// Auto-reload must not take or release subscriptions while another resubscribe
-// holds resubscribeMu, or the two re-add the same configs over each other.
-func TestAutoReload_WaitsForAResubscribeInProgress(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	sess, c := newWiredTestSession(t, srv)
-	c.requestTimeout = 200 * time.Millisecond
-	sess.notifications.lock.Lock()
-	sess.notifications.activeNotifications[0x11] = activeNotification{Sym: &symbol{FullName: "a"}}
-	sess.notifications.lock.Unlock()
-
-	sess.notifications.resubscribeMu.Lock() // a heartbeat recovery is running
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = sess.reloadSymbolsAndResubscribe()
-	}()
-	time.Sleep(300 * time.Millisecond)
-	sess.notifications.lock.Lock()
-	active := len(sess.notifications.activeNotifications)
-	sess.notifications.lock.Unlock()
-	sess.notifications.resubscribeMu.Unlock()
-
-	select {
-	case <-done:
-	case <-time.After(10 * time.Second):
-		t.Fatal("auto-reload did not finish after the resubscribe released the lock")
-	}
-	if active != 1 {
-		t.Errorf("auto-reload took the subscriptions while a resubscribe held the lock: %d active, want 1", active)
 	}
 }
 

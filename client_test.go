@@ -121,8 +121,8 @@ func TestClient_DialFailsWhenServerUnreachable(t *testing.T) {
 		_ = c.Close()
 		t.Skip("port 1 unexpectedly accepted connection on this host")
 	}
-	if !strings.Contains(err.Error(), "ads: dial 127.0.0.1:1") {
-		t.Errorf("expected wrapped 'ads: dial 127.0.0.1:1' error, got %v", err)
+	if !errors.Is(err, CodeTCPDialFailed) || !strings.Contains(err.Error(), "127.0.0.1:1") {
+		t.Errorf("Dial error = %v, want %s naming 127.0.0.1:1", err, CodeTCPDialFailed)
 	}
 }
 

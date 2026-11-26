@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"log/slog"
 	"math"
 	"time"
@@ -24,11 +23,11 @@ import (
 // Returns an error if d is negative or exceeds the ADS 32-bit limit (~429.5 s).
 func durationToADSTicks(d time.Duration, name string) (uint32, error) {
 	if d < 0 {
-		return 0, fmt.Errorf("%s must be non-negative, got %v", name, d)
+		return 0, invalidArg("%s must be non-negative, got %v", name, d)
 	}
 	ticks := d.Nanoseconds() / 100
 	if ticks > math.MaxUint32 {
-		return 0, fmt.Errorf("%s exceeds ADS 32-bit 100ns limit (~429.5s), got %v", name, d)
+		return 0, invalidArg("%s exceeds ADS 32-bit 100ns limit (~429.5s), got %v", name, d)
 	}
 	return uint32(ticks), nil
 }
@@ -73,7 +72,7 @@ func (c *Client) AddDeviceNotification(
 		[16]byte{},
 	}
 	if err = binary.Write(request, binary.LittleEndian, content); err != nil {
-		return 0, fmt.Errorf("binary.Write failed: %w", err)
+		return 0, newError(CodeFrameEncodeFailed, "AddDeviceNotification", err)
 	}
 	type addDeviceNotificationResponse struct {
 		Error  ReturnCode
@@ -88,7 +87,7 @@ func (c *Client) AddDeviceNotification(
 	if err = binary.Read(respBuffer, binary.LittleEndian, &notificationResponse); err != nil {
 		// Error stays: a response that will not decode is broken framing, not a PLC
 		// saying no. Retrying cannot fix it and someone has to look.
-		c.logger.Error("failed to parse notification response", "error", err)
+		logCode(ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "failed to parse notification response")
 		return 0, err
 	}
 	if notificationResponse.Error != 0 {
@@ -96,8 +95,8 @@ func (c *Client) AddDeviceNotification(
 		// runtime is in CONFIG, and the heartbeat watcher retries on a cadence — an
 		// Error per attempt is what produced 28% of one integration log. The code is
 		// returned to the caller either way, so nothing loses its signal.
-		c.logger.Warn("failed to add notification handler", "errorCode", uint32(notificationResponse.Error))
-		return 0, fmt.Errorf("unable to create notification: %w", notificationResponse.Error)
+		logCode(ctx, c.logger, slog.LevelWarn, CodeNotifAddRefused, notificationResponse.Error, "failed to add notification handler")
+		return 0, newError(CodeNotifAddRefused, "AddDeviceNotification", notificationResponse.Error)
 	}
 	c.logger.Log(context.Background(), LevelTrace, "added notification handler", "handle", notificationResponse.Handle)
 	return notificationResponse.Handle, nil
@@ -114,25 +113,28 @@ func (c *Client) DeleteDeviceNotification(ctx context.Context, handle uint32) er
 	}
 	content := deleteNotificationCommandPacket{handle}
 	if err := binary.Write(request, binary.LittleEndian, content); err != nil {
-		return fmt.Errorf("binary.Write failed: %w", err)
+		return newError(CodeFrameEncodeFailed, "DeleteDeviceNotification", err)
 	}
 	resp, err := c.sendRequest(ctx, CommandIDDeleteDeviceNotification, request.Bytes())
 	if err != nil {
-		c.logger.Warn("error deleting handle", "handle", handle, "error", err)
+		logCode(ctx, c.logger, slog.LevelWarn, CodeNotifReleaseFailed, err, "error deleting handle", "handle", handle)
 		return err
 	}
 	respBuffer := bytes.NewBuffer(resp)
 	var adsError ReturnCode
 	if err = binary.Read(respBuffer, binary.LittleEndian, &adsError); err != nil {
-		return fmt.Errorf("failed to parse DeleteDeviceNotification response: %w", err)
+		return newError(CodeNotifDecodeFailed, "DeleteDeviceNotification", err)
 	}
 	if adsError > 0 {
 		level := slog.LevelWarn
 		if isBestEffortDeleteSuccess(adsError) {
 			level = slog.LevelDebug // already gone PLC-side; the caller decides what it means
 		}
-		c.logger.Log(ctx, level, "error deleting handle", "handle", handle, "errorCode", uint32(adsError))
-		return fmt.Errorf("ADS error in DeleteDeviceNotification: %w", adsError)
+		logCode(ctx, c.logger, level, CodeNotifReleaseFailed, adsError, "error deleting handle", "handle", handle)
+		if adsError == ReturnCodeDeviceClientUnknown {
+			return newError(CodeNotifClientUnknown, "DeleteDeviceNotification", adsError)
+		}
+		return newError(CodeNotifReleaseFailed, "DeleteDeviceNotification", adsError)
 	}
 	// Debug, not Info: at this layer there is no symbol name to report, and
 	// teardown of an N-symbol subscription would print N unhelpful lines. The
@@ -141,143 +143,14 @@ func (c *Client) DeleteDeviceNotification(ctx context.Context, handle uint32) er
 	return nil
 }
 
-// DeleteDeviceNotification on Session wraps the raw Client RPC with
-// notifications.lock cleanup: removes the entry from activeNotifications, drops
-// the cached notificationConfig, and clears notificationChannel when the
-// last subscription dies. Callers that want raw delete behavior use
-// the Client method directly.
-func (sess *Session) DeleteDeviceNotification(ctx context.Context, handle uint32) error {
-	if err := sess.requireClient(); err != nil {
-		return err
+// sumDeleteDeviceNotification deletes handles the session no longer maps, for
+// cleanup outside the subs table; it keeps no bookkeeping of its own.
+func (sess *Session) sumDeleteDeviceNotification(ctx context.Context, handles []uint32) ([]ReturnCode, error) {
+	c := sess.client.Load()
+	if c == nil {
+		return nil, newError(CodeSessionNotConnected, "", nil)
 	}
-	// Snapshot symbol name BEFORE PLC RPC so a concurrent Reconnect clearing
-	// activeNotifications mid-flight doesn't strand notificationConfigs (which
-	// would cause resubscribeNotifications to re-subscribe a deleted symbol).
-	sess.notifications.lock.Lock()
-	var symbolName string
-	entry, ours := sess.notifications.activeNotifications[handle]
-	if ours && entry.Sym != nil {
-		symbolName = entry.Sym.FullName
-	}
-	sess.notifications.lock.Unlock()
-
-	err := sess.client.Load().DeleteDeviceNotification(ctx, handle)
-	// 0x714 NotifyHandleInvalid and 0x715 DeviceClientUnknown mean the PLC has no
-	// such registration — after a runtime restart or a dropped client identity that
-	// is the normal answer, and the batch path has always counted them as
-	// success-equivalent. Returning early on them stranded the entry forever (every
-	// retry gets the same code) and left the config on file, so the next reconnect
-	// re-subscribed a symbol the caller had deleted. Report the error, but clean up.
-	if err != nil && !isBestEffortDeleteSuccessErr(err) {
-		return err
-	}
-	sess.notifications.lock.Lock()
-	if symbolName != "" {
-		sess.removeNotificationConfig(symbolName)
-	}
-	delete(sess.notifications.activeNotifications, handle)
-	// The caller asked for this one to go, so a healthy session holds what is still
-	// wanted: not what is live, or subscriptions a recovery has yet to bring back
-	// would never be retried.
-	sess.notifications.registered.Store(int64(len(sess.notifications.pending)))
-	// Gated on the handle having actually been ours, not merely on the map being
-	// empty. A raw-handle caller — or one of AddSymbolNotification's own refusal
-	// paths releasing a handle it never committed — would otherwise clear the
-	// channel whenever the map happened to be empty, which is exactly the state a
-	// sweep leaves behind. resubscribeNotifications then returns early on the nil
-	// channel while the reconnect reports success, and every subscription is
-	// silently dropped.
-	if ours && len(sess.notifications.activeNotifications) == 0 {
-		sess.notifications.notificationChannel = nil
-	}
-	sess.notifications.lock.Unlock()
-	// Name the symbol: a handle alone cannot be tied back to a tag when
-	// reading a shutdown trace, and this layer is the only one that knows the
-	// mapping. Empty when the handle was not ours (raw-handle caller).
-	if err != nil {
-		// Cleaned up, but say what the PLC actually answered rather than reporting
-		// a clean delete.
-		sess.logger.Info("notification bookkeeping cleared; the PLC had already dropped the registration",
-			"handle", handle, "symbol", symbolName, "error", err)
-		return err
-	}
-	// Per handle; the aggregate "notifications deleted" line below carries the
-	// counts an operator actually needs.
-	sess.logger.Debug("notification deleted", "handle", handle, "symbol", symbolName)
-	return nil
-}
-
-// SumDeleteDeviceNotification wraps the raw RPC with activeNotifications cleanup,
-// returning the per-handle codes. On a partial result the codes processed so far
-// are still flushed and both the partial slice and the error are returned, so
-// in-memory state matches what the PLC saw rather than leaving phantom entries for
-// the next reconnect to re-clean.
-func (sess *Session) SumDeleteDeviceNotification(ctx context.Context, handles []uint32) ([]ReturnCode, error) {
-	if err := sess.requireClient(); err != nil {
-		return nil, err
-	}
-	return sess.sumDeleteDeviceNotification(ctx, handles, true)
-}
-
-// sumDeleteDeviceNotification is SumDeleteDeviceNotification with control over the
-// "last subscription died" bookkeeping. userTeardown=false is internal cleanup --
-// reconnect and reload, which wipe activeNotifications before deleting, so the
-// empty-map rule would fire every reconnect, clear notificationChannel and leave
-// resubscribe returning early on a nil channel with the FSM reporting Connected.
-func (sess *Session) sumDeleteDeviceNotification(ctx context.Context, handles []uint32, userTeardown bool) ([]ReturnCode, error) {
-	codes, rpcErr := sess.client.Load().SumDeleteDeviceNotification(ctx, handles)
-	if len(codes) == 0 {
-		return codes, rpcErr
-	}
-	sess.notifications.lock.Lock()
-	// Flush only handles for which we have a code. On partial-codes-plus-
-	// error, len(codes) < len(handles) — leave the untried handles in
-	// activeNotifications; the caller's retry / reconnect path picks them
-	// up. min() guards against any future signature change where codes
-	// might exceed handles.
-	limit := len(codes)
-	if len(handles) < limit {
-		limit = len(handles)
-	}
-	deleted := 0
-	for i := 0; i < limit; i++ {
-		if !isBestEffortDeleteSuccess(codes[i]) {
-			continue
-		}
-		h := handles[i]
-		// Resolve the name before dropping the entry — this is the only place
-		// it is still known, and a handle with no symbol is not traceable back
-		// to a tag by the consumer (NotifyResult carries no handle).
-		symbolName := ""
-		if entry, ok := sess.notifications.activeNotifications[h]; ok && entry.Sym != nil {
-			symbolName = entry.Sym.FullName
-			sess.removeNotificationConfig(symbolName)
-		}
-		delete(sess.notifications.activeNotifications, h)
-		// Only a caller teardown lowers the baseline. A release done by recovery
-		// leaves it where it was, so the gap it opens is visible as want > have.
-		if userTeardown {
-			sess.notifications.registered.Store(int64(len(sess.notifications.activeNotifications)))
-		}
-		deleted++
-		// Debug per handle: routine teardown of an N-symbol subscription is not
-		// worth N Info lines. The summary below is the Info-worthy event.
-		sess.logger.Debug("batch deleted notification handle",
-			"handle", h, "symbol", symbolName, "errorCode", uint32(codes[i]))
-	}
-	// Only a user deleting their last subscription releases the channel, so a
-	// later Add may bring a different one. Internal cleanup is mid-recovery: the
-	// same channel is about to be reused by the resubscribe.
-	if userTeardown && len(sess.notifications.activeNotifications) == 0 {
-		sess.notifications.notificationChannel = nil
-	}
-	remaining := len(sess.notifications.activeNotifications)
-	sess.notifications.lock.Unlock()
-	if deleted > 0 {
-		sess.logger.Info("notifications deleted",
-			"deleted", deleted, "requested", len(handles), "remaining", remaining)
-	}
-	return codes, rpcErr
+	return c.SumDeleteDeviceNotification(ctx, handles)
 }
 
 const (
@@ -360,14 +233,10 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 			// router accumulates entries until it crashes (Beckhoff #268). One Warn
 			// per interval with a count, the rest Debug: the PLC pushes one per
 			// cycle per handle, interleaved with healthy samples after a reconnect.
-			n := sess.notifications.orphanSamples.Add(1)
-			if reportNow(&sess.notifications.orphanWarnNs, orphanReportInterval) {
-				sess.logger.Warn("received notification for unknown handle", "handle", handle,
-					"sinceLastReport", n,
-					"detail", "a previous session's subscriptions are still registered on the PLC; deleting them")
-				sess.notifications.orphanSamples.Store(0)
+			if ok, held := sess.gate.every("orphanSample", orphanReportInterval, time.Now()); ok {
+				logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifOrphanHandle, nil, "received notification for unknown handle", "handle", handle, "sinceLastReport", held+1, "detail", "a previous session's subscriptions are still registered on the PLC; deleting them")
 			} else {
-				sess.logger.Debug("received notification for unknown handle", "handle", handle, "sinceLastReport", n)
+				sess.logger.Debug("received notification for unknown handle", "handle", handle)
 			}
 			sess.tryOrphanDelete(handle)
 		}
@@ -420,8 +289,7 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 	live := sess.cache.symbols[symbolKey(fullName)]
 	if live == nil {
 		sess.cache.lock.Unlock()
-		sess.logger.Warn("notification target symbol no longer in cache; skipping parse",
-			"handle", handle, "symbol", fullName)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "notification target symbol no longer in cache; skipping parse", "handle", handle, "symbol", fullName)
 		return
 	}
 	// R-CACHE-009 supplementary detection: 0-byte terminal sample =
@@ -449,8 +317,7 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 		if sess.onlineChangeChecking() {
 			level = slog.LevelDebug
 		}
-		sess.logger.Log(ctx, level, "error during parse of notification",
-			"handle", handle, "symbol", fullName, "dataType", live.DataType, "error", err)
+		logCode(ctx, sess.logger, level, CodeValueUnparsable, err, "error during parse of notification", "handle", handle, "symbol", fullName, "dataType", live.DataType)
 		return
 	}
 	sess.cache.lock.Unlock()
@@ -463,9 +330,9 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 	}
 	// One-shot Stale flag (R-NOT-017): consume on first delivered sample.
 	if reason, ok := sess.consumeStaleFlag(handle); ok {
-		updateStruct.Stale = &StaleInfo{Reason: reason}
+		updateStruct.Stale = staleInfo(reason)
 	} else if sess.onlineChangeChecking() {
-		updateStruct.Stale = &StaleInfo{Reason: ReasonOnlineChange}
+		updateStruct.Stale = staleInfo(ReasonOnlineChange)
 	}
 	sess.deliverNotification(ctx, notification, updateStruct, handle, fullName)
 }
@@ -480,10 +347,7 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 func (sess *Session) deliverNotification(ctx context.Context, ch chan<- *Update, update *Update, handle uint32, fullName string) {
 	defer func() {
 		if r := recover(); r != nil {
-			sess.logger.Error("notification send panicked — caller closed the update channel?",
-				"handle", handle,
-				"symbol", fullName,
-				"panic", r)
+			logCode(ctx, sess.logger, slog.LevelError, CodeNotifChannelClosed, nil, "notification send panicked — caller closed the update channel?", "handle", handle, "symbol", fullName, "panic", r)
 		}
 	}()
 	// Non-blocking send: deliver notification instantly or drop if channel full.
@@ -495,9 +359,10 @@ func (sess *Session) deliverNotification(ctx context.Context, ch chan<- *Update,
 	case ch <- update:
 		sess.logger.Debug("Successfully delivered notification", "handle", handle)
 	default:
-		sess.logger.Warn("notification dropped (channel full, receiver too slow)",
-			"handle", handle,
-			"symbol", fullName)
+		if ok, held := sess.gate.every("consumerDrop", orphanReportInterval, time.Now()); ok {
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifConsumerSlow, nil, "notifications dropped (channel full, receiver too slow)",
+				"handle", handle, "symbol", fullName, "sinceLastReport", held+1)
+		}
 	}
 }
 
@@ -532,7 +397,7 @@ const (
 // registers one symbol at a time and can take minutes under load.
 func (sess *Session) subscribeRaceActive() bool {
 	mgr := sess.notifications
-	now := time.Now().UnixNano()
+	now := monoNanos()
 	// Judged on the MOST RECENTLY opened subscribe still in flight: its handles are
 	// what the PLC may be streaming now, so the window stays open even if an older
 	// sibling wedged -- and a wedged one alone cannot hold it open, since nothing
@@ -543,14 +408,15 @@ func (sess *Session) subscribeRaceActive() bool {
 	}
 	// Nothing in flight: the short tail covers the gap between the last commit
 	// and the PLC's first sample for it.
-	return now-mgr.lastSubscribeNs.Load() < subscribeRaceWindow.Nanoseconds()
+	last := mgr.lastSubscribeNs.Load()
+	return last != 0 && now-last < subscribeRaceWindow.Nanoseconds()
 }
 
 // subscribeInProgress reports whether a subscribe is in flight and has made
 // progress within subscribeRaceMaxOpen, so a wedged one cannot block recovery.
 func (sess *Session) subscribeInProgress() bool {
 	newest, open := sess.notifications.newestOpenSubscribe()
-	return open && time.Now().UnixNano()-newest < subscribeRaceMaxOpen.Nanoseconds()
+	return open && monoNanos()-newest < subscribeRaceMaxOpen.Nanoseconds()
 }
 
 // newestOpenSubscribe returns the start time of the most recently opened
@@ -558,13 +424,14 @@ func (sess *Session) subscribeInProgress() bool {
 func (m *notificationManager) newestOpenSubscribe() (int64, bool) {
 	m.openMu.Lock()
 	defer m.openMu.Unlock()
-	newest := int64(0)
-	for _, start := range m.openSubscribes {
-		if start > newest {
-			newest = start
-		}
+	if len(m.openSubscribes) == 0 {
+		return 0, false
 	}
-	return newest, newest != 0
+	newest := int64(math.MinInt64)
+	for _, start := range m.openSubscribes {
+		newest = max(newest, start)
+	}
+	return newest, true
 }
 
 // subscribeProgress records that an open subscribe just completed an Add, which
@@ -574,7 +441,7 @@ func (sess *Session) subscribeProgress(tok subscribeToken) {
 	mgr.openMu.Lock()
 	defer mgr.openMu.Unlock()
 	if _, open := mgr.openSubscribes[tok]; open {
-		mgr.openSubscribes[tok] = time.Now().UnixNano()
+		mgr.openSubscribes[tok] = monoNanos()
 	}
 }
 
@@ -585,7 +452,7 @@ func (sess *Session) subscribeProgress(tok subscribeToken) {
 // suppressed the orphan reaper permanently.
 func (sess *Session) beginSubscribe() subscribeToken {
 	mgr := sess.notifications
-	now := time.Now().UnixNano()
+	now := monoNanos()
 
 	mgr.openMu.Lock()
 	mgr.nextSubscribeToken++
@@ -607,7 +474,7 @@ func (sess *Session) beginSubscribe() subscribeToken {
 // cache.lock; deferring it before the unlock defer gives that ordering for free.
 func (sess *Session) endSubscribe(ctx context.Context, tok subscribeToken, committed []uint32) {
 	mgr := sess.notifications
-	mgr.lastSubscribeNs.Store(time.Now().UnixNano())
+	mgr.lastSubscribeNs.Store(monoNanos())
 	sess.replayEarlySamples(ctx, committed)
 
 	// Closing this subscribe and deciding whether anything may be discarded is one
@@ -663,9 +530,10 @@ func (sess *Session) bufferEarlySample(ctx context.Context, handle uint32, times
 	mgr.earlyMu.Unlock()
 
 	if full {
-		sess.logger.Warn("early notification sample dropped (buffer full)",
-			"handle", handle, "max_handles", earlySampleMaxHandles,
-			"max_bytes", earlySampleMaxBytes, "held_bytes", held)
+		if ok, dropped := sess.gate.every("earlyDrop", orphanReportInterval, time.Now()); ok {
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifEarlyBufferFull, nil, "early notification samples dropped (buffer full)",
+				"handle", handle, "max_handles", earlySampleMaxHandles, "max_bytes", earlySampleMaxBytes, "held_bytes", held, "sinceLastReport", dropped+1)
+		}
 		return
 	}
 	sess.logger.Debug("buffered early notification sample (handle registration still in flight)", "handle", handle)
@@ -850,8 +718,7 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 		defer func() { <-mgr.orphanSem }()
 		defer func() {
 			if r := recover(); r != nil {
-				sess.logger.Error("orphan delete goroutine panic recovered",
-					"handle", handle, "panic", r)
+				logCode(context.Background(), sess.logger, slog.LevelError, CodeInternalPanicRecovered, nil, "orphan delete goroutine panic recovered", "handle", handle, "panic", r)
 			}
 		}()
 
@@ -895,8 +762,7 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 					"handle", handle, "error", err)
 				return
 			}
-			sess.logger.Warn("orphan delete RPC failed",
-				"handle", handle, "error", err)
+			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifOrphanDeleteFailed, err, "orphan delete RPC failed", "handle", handle)
 			return
 		}
 		// State the observation, not a guess at the cause. The old wording
@@ -906,15 +772,12 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 		// which sent the diagnosis in the wrong direction for months.
 		// Rate-limited with a count: a reconnect leaves one orphan per handle, so
 		// this arrives 40-odd at a time and one line per handle says nothing extra.
-		d := sess.notifications.orphanDeletes.Add(1)
-		if reportNow(&sess.notifications.orphanDeleteNs, orphanReportInterval) {
+		if ok, held := sess.gate.every("orphanDelete", orphanReportInterval, time.Now()); ok {
 			sess.logger.Info("deleted a PLC notification handle this session does not own",
-				"handle", handle, "deletedSinceLastReport", d,
+				"handle", handle, "deletedSinceLastReport", held+1,
 				"hint", "usually a subscription left behind by an earlier process sharing this source NetID and port")
-			sess.notifications.orphanDeletes.Store(0)
 		} else {
-			sess.logger.Debug("deleted a PLC notification handle this session does not own",
-				"handle", handle, "deletedSinceLastReport", d)
+			sess.logger.Debug("deleted a PLC notification handle this session does not own", "handle", handle)
 		}
 	})
 	if !started {
@@ -1077,20 +940,12 @@ func (sess *Session) heartbeatAllowedMisses() int {
 	return defaultHeartbeatMissed
 }
 
-// establishHeartbeat registers the internal cyclic notification, if enabled and not
-// already present. Failing is not fatal: the session works, it just loses the
-// ability to notice its subscriptions dying quietly. The error is returned so a
-// caller can tell a PLC that refused from one that did not answer; most callers
-// have nothing to do with it.
-func (sess *Session) establishHeartbeat(ctx context.Context) error {
-	// Same window as recoverDeadSubscriptions: registering a beat on a session that
-	// has already released its PLC resources strands it.
-	if sess.isClosed() || !sess.heartbeatEnabled() || sess.notifications.heartbeatHandle.Load() != 0 {
-		return nil
-	}
+// registerBeat adds the internal cyclic notification; only the subs table calls
+// it. A failure is not fatal: until a retry works, a quiet death goes unnoticed.
+func (sess *Session) registerBeat(ctx context.Context) (uint32, error) {
 	c := sess.client.Load()
 	if c == nil {
-		return nil
+		return 0, newError(CodeSessionDisconnected, "", ErrDisconnected)
 	}
 	// Cyclic, one byte, on the symbol-version group: runtime-served (so it dies
 	// with the runtime's notification table, which is the event being detected),
@@ -1098,57 +953,27 @@ func (sess *Session) establishHeartbeat(ctx context.Context) error {
 	handle, err := c.AddDeviceNotification(ctx, uint32(GroupSymbolVersion), 0, 1,
 		TransModeServerCycle, 0, sess.heartbeatCycle())
 	if err != nil {
-		// First failure is worth a Warn; the rest are Debug, because the watcher
-		// retries on a cadence and a device that refuses cyclic notifications
-		// altogether would otherwise produce one Warn per interval forever.
+		// First failure is worth a Warn; the rest are Debug, because a device that
+		// refuses cyclic notifications altogether would Warn on every retry.
 		msg := "could not establish the notification heartbeat; retrying, and until it succeeds a silent subscription death will go unnoticed"
-		if sess.notifications.heartbeatEstablishFailures.Add(1) == 1 {
-			sess.logger.Warn(msg, "error", err)
-		} else {
-			sess.logger.Debug(msg, "error", err)
-		}
-		// Start the watcher anyway. It used to run only after a SUCCESSFUL establish,
-		// so a session whose first attempt failed had no watchdog for its entire life
-		// — no retry, and a later silent death went unnoticed with one Warn as the
-		// only trace. The watcher re-attempts the beat itself (see heartbeatWatch).
-		sess.startHeartbeatWatch()
-		return err
+		logCode(ctx, sess.logger, sess.gate.once(0, "beatUnavailable", slog.LevelWarn), CodeNotifHeartbeatUnavailable, err, msg)
+		return 0, err
 	}
-	sess.notifications.heartbeatEstablishFailures.Store(0)
+	sess.gate.forget(0, "beatUnavailable")
 	// A handle that is already one of the caller's would make every sample for
-	// that subscription look like a beat and be swallowed. No real PLC issues
-	// duplicates, but the consequence is bad enough to check for.
+	// that subscription look like a beat and be swallowed.
 	sess.notifications.lock.Lock()
 	_, collides := sess.notifications.activeNotifications[handle]
 	sess.notifications.lock.Unlock()
 	if collides {
-		sess.logger.Warn("PLC returned a heartbeat handle that is already in use by a subscription; not using it",
-			"handle", handle)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifHeartbeatHandleCollision, nil, "PLC returned a heartbeat handle that is already in use by a subscription; not using it", "handle", handle)
 		if derr := c.DeleteDeviceNotification(ctx, handle); derr != nil {
 			sess.logger.Debug("releasing the colliding heartbeat handle failed", "error", derr)
 		}
-		// Same reason as the establish-failure path above: returning without a
-		// watcher leaves this session with no watchdog for its entire life, so
-		// nothing retries the beat and a later silent subscription death goes
-		// unnoticed. The collision itself is transient — the next attempt asks the
-		// PLC for a fresh handle.
-		sess.startHeartbeatWatch()
-		return nil
-	}
-	// CompareAndSwap, not Store: two concurrent first subscribes both see no
-	// heartbeat, both register one, and the second Store would orphan the first —
-	// a cyclic registration the PLC keeps pushing that belongs to nothing. The
-	// loser deletes what it just created.
-	if !sess.notifications.heartbeatHandle.CompareAndSwap(0, handle) {
-		sess.logger.Debug("another subscribe established the heartbeat first; releasing this one", "handle", handle)
-		if derr := c.DeleteDeviceNotification(ctx, handle); derr != nil {
-			sess.logger.Debug("releasing the redundant heartbeat handle failed", "handle", handle, "error", derr)
-		}
-		return nil
+		return 0, newError(CodeNotifHeartbeatHandleCollision, "", nil)
 	}
 	sess.logger.Debug("notification heartbeat established", "handle", handle, "cycle", sess.heartbeatCycle())
-	sess.startHeartbeatWatch()
-	return nil
+	return handle, nil
 }
 
 // consumeHeartbeat records a beat. Returns true when the sample was the heartbeat
@@ -1183,47 +1008,10 @@ func (sess *Session) symbolVersionSeen(v uint8) (known uint8, changed bool) {
 	defer sess.cache.lock.Unlock()
 	known = sess.cache.symbolVersion
 	changed = known != 0 && v != known
-	if changed {
-		sess.cache.symbolVersion = v
+	if changed || known == 0 {
+		sess.cache.symbolVersion = v // an unknown version is seeded (M4)
 	}
 	return known, changed
-}
-
-// startHeartbeatWatch runs the watcher once per session.
-func (sess *Session) startHeartbeatWatch() {
-	sess.heartbeatOnce.Do(func() {
-		// Through the admission gate, not a bare Add: Close now waits this group, so
-		// a raw Add is the same TOCTOU spawnMu exists to close. establishHeartbeat
-		// runs on a USER goroutine and does a full PLC round-trip between its
-		// isClosed() check and this call, which is plenty of room for Close to
-		// complete its own Wait — and an Add landing after that is documented
-		// WaitGroup misuse, i.e. a process-level panic.
-		if !sess.trackGoroutineOn(&sess.heartbeatWG, sess.heartbeatWatch) {
-			sess.logger.Debug("not starting the heartbeat watch: the session is closed")
-		}
-	})
-}
-
-// probeWithHeartbeat drops the subscriptions and registers only the heartbeat, so
-// a PLC that keeps losing them is checked with one Add instead of one per symbol.
-func (sess *Session) probeWithHeartbeat() recoveryOutcome {
-	if !sess.admitBackgroundWork() {
-		return recoveryFailed
-	}
-	if state, known := sess.knownRuntimeState(); known && runtimeDefinitelyNotServing(state) {
-		return recoveryDeferred
-	}
-	ctx := sess.currentLifecycleCtx()
-	sess.notifications.resubscribeMu.Lock()
-	defer sess.notifications.resubscribeMu.Unlock()
-	stale := sess.takeNotificationHandles(true)
-	sess.releaseNotificationHandles(ctx, stale, "dead subscriptions before checking with the heartbeat alone")
-	if err := sess.establishHeartbeat(ctx); err != nil {
-		sess.logger.Debug("heartbeat-only check could not register the beat", "error", err)
-		return recoveryFailed
-	}
-	sess.rewatchOnlineChanges(ctx)
-	return recoveryDone
 }
 
 // flappingAfter is how many recoveries in a row without a stable stretch mean the
@@ -1240,10 +1028,7 @@ func (sess *Session) warnIfFlapping(failures int) {
 	if sess.warnOncePerConnection("recoveryFlapping") {
 		level = slog.LevelError
 	}
-	sess.logger.Log(context.Background(), level,
-		"the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load",
-		"recoveries", failures, "maxRetryInterval", sess.recoveryBackoffCeiling(failures),
-		"detail", "subscribe to fewer symbols, to structs or arrays instead of their members, use a longer CycleTime, or poll with ReadMultipleSymbols")
+	logCode(context.Background(), sess.logger, level, CodeNotifRecoveryFlapping, nil, "the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load", "recoveries", failures, "maxRetryInterval", sess.recoveryBackoffCeiling(failures), "detail", "subscribe to fewer symbols, to structs or arrays instead of their members, use a longer CycleTime, or poll with ReadMultipleSymbols")
 }
 
 // recoveryStreak sets the recovery backoff. Every recovery counts as an attempt
@@ -1272,540 +1057,3 @@ func (r *recoveryStreak) healthyTick() {
 }
 
 func (r *recoveryStreak) unhealthyTick() { r.healthy = 0 }
-
-func (r *recoveryStreak) reset() { r.failures, r.healthy, r.stable = 0, 0, false }
-
-// recoveryMode chooses how recoverDeadSubscriptions brings subscriptions back.
-// Either way every wanted subscription is re-added: holding some back would
-// leave the caller missing data with nothing to say so.
-type recoveryMode int
-
-const (
-	// recoverAll releases every handle and re-adds every subscription.
-	recoverAll recoveryMode = iota + 1
-	// recoverMissing keeps the live subscriptions and re-adds every missing one.
-	recoverMissing
-)
-
-// recoveryModeFor re-adds only the missing ones when some still deliver and the
-// set has not held yet; otherwise it re-adds everything.
-func recoveryModeFor(r *recoveryStreak, someLive, runtimeRestarted bool) recoveryMode {
-	switch {
-	case r.stable || runtimeRestarted:
-		return recoverAll
-	case someLive:
-		return recoverMissing
-	default:
-		return recoverAll
-	}
-}
-
-// heartbeatWatch re-subscribes when the beats stop. Retrying matters as much as
-// detecting: in CONFIG the re-subscribe cannot succeed, and the watcher keeps
-// trying so the session recovers by itself once the runtime serves again.
-//
-// On a leash, though: uncapped it produced 1468 silence warnings in one run, 28%
-// of the log. A closed transport was treated like a PLC in CONFIG, failures slowed
-// nothing down, and each attempt re-queued every config.
-func (sess *Session) heartbeatWatch() {
-	// No Done here: trackGoroutineOn owns the Add and the Done.
-	cycle := sess.heartbeatCycle()
-	// lastBeats/quietTicks are the whole state of the detector: how many beats had
-	// arrived at the previous tick, and how many ticks have passed with none.
-	var lastBeats uint64
-	quietTicks := 0
-	// lastGen is the connected generation this detector state belongs to. A
-	// reconnect deletes and re-adds every subscription and registers a fresh beat,
-	// so a count carried across the gap is about handles that no longer exist.
-	lastGen := sess.connectedGen()
-	ticker := time.NewTicker(cycle)
-	defer ticker.Stop()
-
-	// streak backs the retry off and keeps the log to one line per episode.
-	// Goroutine-local: this is the only writer.
-	streak := recoveryStreak{stableTicks: 2 * sess.heartbeatAllowedMisses()}
-	// Frames seen when the last silent window opened, and how many windows have
-	// passed without that number moving. A PLC that answers -- even to refuse --
-	// moves it, which is the whole discriminator: anything arriving means the link
-	// works and the subscriptions are worth retrying. Nothing arriving is the only
-	// evidence about the transport, and it cannot be misread the way an error can.
-	framesAtWindow := uint64(0)
-	framelessWindows := 0
-	// Ticks since the subscription gap was last acted on. Separate from quietTicks,
-	// which a beat resets.
-	gapTicks := 0
-	// Delivery-rate check: samples per handle at the last check, every rateEvery ticks.
-	rateEvery := max(1, int(deliveryCheckWindow/cycle))
-	rateTicks := 0
-	var rateSnap map[*symbolRate]uint64
-	// Router watch while subscriptions run, every routerEvery ticks.
-	routerEvery := max(1, int(routerWatchEvery/cycle))
-	routerTicks := 0
-	var routerReadings routerWatch
-	// Opt-in task monitor: task statistics at the last check, every taskEvery ticks.
-	taskEvery := max(1, int(sess.taskMonitorInterval/cycle))
-	taskTicks := 0
-	var taskSnap map[int]taskStat
-	// silentWindows counts consecutive silent windows, for
-	// HeartbeatRecoveryConfirm. Reset whenever a beat arrives or a recovery runs,
-	// so "2" always means two in a row rather than two ever.
-	silentWindows := 0
-	// probing: only the heartbeat is registered until beats flow again.
-	probing := false
-	// pausedLogged: the silence of a runtime known to be out of RUN was reported;
-	// reset by a beat, so the next pause is reported again.
-	pausedLogged := false
-	var lastFull time.Duration // monoNow() of the last full re-subscribe
-	beatTries := 0             // failed attempts to register the heartbeat itself
-
-	for {
-		select {
-		case <-sess.lifecycle.closedCh:
-			return
-		case <-ticker.C:
-		}
-		// A completed reconnect restarts the detector: otherwise a session that
-		// dropped one tick short of the threshold fired recovery on its first
-		// Connected tick, re-adding every handle the reconnect had just registered.
-		// Strictly conservative -- it can only delay a recovery, and a frozen-but-
-		// alive PLC does not reconnect, so its generation never moves.
-		if gen := sess.connectedGen(); gen != lastGen {
-			lastGen = gen
-			// The beat counter is monotonic across reconnects, so re-read it rather
-			// than leaving a pre-drop value that would read as a fresh beat.
-			lastBeats = sess.notifications.heartbeatBeats.Load()
-			quietTicks = 0
-			// Also the backoff: the reconnect resubscribed everything, so how hard
-			// recovery was on the previous transport says nothing about this one, and
-			// an inflated window delays detection of a genuinely dead new set by up
-			// to maxHeartbeatRecoveryBackoff. A PLC that flaps faster than the window
-			// therefore regains the un-backed-off rate on each reconnect; that is
-			// bounded by reconnectSleep, not by this counter.
-			streak.reset()
-			probing, beatTries = false, 0
-			rateTicks, rateSnap = 0, nil
-			taskTicks, taskSnap = 0, nil
-		}
-		// Connected, not merely "not disconnected": dialAndStart clears the flag
-		// before the route, reload and resubscribe steps, so a reconnect's tail
-		// looks live and ticking through it churns handles it is still restoring.
-		// No reset here -- every path back to Connected bumps the generation above,
-		// and resetting per non-Connected tick is the masking bug from the other side.
-		if sess.lifecycle.state.load() != SessionStateConnected {
-			continue // a drop has its own recovery path; do not compete with it
-		}
-		// A transport that is gone cannot carry a re-subscribe, and getting it back
-		// is the reconnect path's job, not ours. Without this the watcher spun at
-		// the heartbeat interval for the life of the process on any session whose
-		// client died while the FSM still said Connected.
-		if c := sess.client.Load(); c == nil || (c.ctx != nil && c.ctx.Err() != nil) {
-			continue
-		}
-		sess.notifications.lock.Lock()
-		active := len(sess.notifications.activeNotifications)
-		wanted := len(sess.notifications.pending)
-		// Under the same lock as active, not re-read later: every writer updates
-		// the map and this counter together while holding it, so reading them a
-		// lock apart can pair a fresh registered with a stale active, and a reconnect
-		// committing a batch in between then looks like a full gap.
-		registered := int(sess.notifications.registered.Load())
-		sess.notifications.lock.Unlock()
-		if wanted == 0 && active == 0 {
-			continue // the caller has asked for nothing; nothing to protect
-		}
-		// A subscribe in flight owns the subscription set; recovering under it
-		// re-subscribed a half-registered batch. Restart the detector instead.
-		if sess.subscribeInProgress() {
-			lastBeats = sess.notifications.heartbeatBeats.Load()
-			quietTicks, gapTicks = 0, 0
-			continue
-		}
-		if rateTicks++; rateTicks >= rateEvery {
-			rateTicks = 0
-			rateSnap = sess.checkDeliveryRates(rateSnap, time.Duration(rateEvery)*cycle)
-		}
-		if routerTicks++; routerTicks >= routerEvery {
-			routerTicks = 0
-			sess.watchRouter(sess.currentLifecycleCtx(), &routerReadings)
-		}
-		// Subscriptions can die while the beat keeps arriving, and silence is the
-		// only other trigger for recovery. Read the beat once and share it with the
-		// silence check: the gap branch must not fire on a dead beat.
-		beats := sess.notifications.heartbeatBeats.Load()
-		beatArrived := beats != lastBeats
-		// Its reads would only time out on a silent PLC and hold up the silence
-		// check, so a due check waits for a tick that saw a beat.
-		if sess.taskMonitorInterval > 0 {
-			if taskTicks++; taskTicks >= taskEvery && beatArrived {
-				taskTicks = 0
-				taskSnap = sess.checkTasks(taskSnap)
-			}
-		}
-
-		gapTicks++
-		if registered > active && !probing {
-			// Count the gap regardless, act only on a tick that saw a beat: the
-			// ticker runs at the beat's period, so gating the count on beatArrived
-			// lets jitter reset it before it ever reaches allowed.
-			if beatArrived {
-				allowed := heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling(streak.failures))
-				if gapTicks >= allowed {
-					gapTicks = 0
-					sess.logger.Error("subscriptions are missing; recovering",
-						"want", registered, "have", active,
-						"detail", "the beat is arriving, so silence would never have revealed this")
-					// Runtime not serving yet (deferred): wait, exactly as the silence path does.
-					if sess.recoverDeadSubscriptions(recoveryModeFor(&streak, active > 0, sess.runtimeLeftRun.Load())) != recoveryDeferred {
-						streak.attempt()
-					}
-					// This tick saw a beat, so record it exactly as the silence check
-					// would have. Skipping it leaves lastBeats stale, and beatArrived
-					// then stays true for ever -- including after the beat dies.
-					lastBeats = beats
-					quietTicks = 0
-					continue
-				}
-			}
-		} else {
-			gapTicks = 0
-		}
-		// Silence measured in ticks of this ticker, not in wall-clock time: the
-		// ticker is monotonic, so a clock step cannot make a healthy session look
-		// dead (or a dead one look healthy). See notificationManager.heartbeatBeats.
-		if beatArrived {
-			lastBeats = beats
-			quietTicks = 0
-			// A beat is proof of life, so a previously-observed silent window no
-			// longer counts toward Confirm's two-in-a-row.
-			silentWindows = 0
-			beatTries = 0
-			pausedLogged = false
-			// The heartbeat alone is back: re-subscribe everything, once the backoff
-			// for re-subscribes that held only briefly has passed.
-			if probing {
-				gate := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling(streak.failures))) * cycle
-				if monoNow()-lastFull >= gate {
-					switch sess.recoverDeadSubscriptions(recoveryModeFor(&streak, false, sess.runtimeLeftRun.Load())) {
-					case recoveryDone:
-						probing = false
-						streak.attempt()
-						sess.warnIfFlapping(streak.failures)
-						lastFull = monoNow()
-					case recoveryDeferred:
-					default:
-						lastFull = monoNow() // refused although beats flow: wait a gate
-					}
-				}
-				continue
-			}
-			// The beat proves the table delivers, not that every subscription does:
-			// a cyclic one silent far past its cycle has died on its own.
-			floor := time.Duration(heartbeatAllowedTicks(sess.heartbeatAllowedMisses(), streak.failures, cycle, sess.recoveryBackoffCeiling(streak.failures))) * cycle
-			if stalled, example := sess.stalledSubscriptions(floor); len(stalled) > 0 {
-				streak.unhealthyTick()
-				sess.handleStalled(stalled, example, &streak)
-				continue
-			}
-			// The failure counter clears only after a stable stretch: a PLC that
-			// serves a beat or two after each re-subscribe and dies again is flapping.
-			if registered <= active {
-				streak.healthyTick()
-			} else {
-				streak.unhealthyTick()
-			}
-			continue
-		}
-		quietTicks++
-		streak.unhealthyTick()
-		// One decision for every path reaching a silent window: has any frame arrived
-		// since the last one? Attempts that keep failing are evidence about the link,
-		// not the subscriptions. Spawned, not inline: this runs on the heartbeat
-		// watcher and Close waits heartbeatWG.
-		escalate := func() {
-			frames := uint64(0)
-			if c := sess.client.Load(); c != nil {
-				frames = c.framesSeen()
-			}
-			if frames != framesAtWindow {
-				framesAtWindow = frames
-				framelessWindows = 0
-				return
-			}
-			framelessWindows++
-			if framelessWindows < heartbeatFailuresBeforeReconnect {
-				return
-			}
-			sess.logger.Error("no frame has arrived on either socket; treating the transport as dead and reconnecting",
-				"windows", framelessWindows, "framesSeen", frames,
-				"detail", "re-subscribing cannot fix a link that is gone, and retrying on it keeps TCP from noticing")
-			framelessWindows = 0
-			go sess.triggerReconnect()
-		}
-		// The base window: after a failed re-subscribe a silence costs one cheap check,
-		// so detection need not slow down; only registering the beat itself backs off.
-		allowed := sess.heartbeatAllowedMisses()
-		if sess.notifications.heartbeatHandle.Load() == 0 {
-			allowed = heartbeatAllowedTicks(allowed, beatTries, cycle, sess.recoveryBackoffCeiling(0))
-		}
-		if quietTicks < allowed {
-			continue
-		}
-		// No beat registered at all: re-attempt that first. It is the cheap
-		// explanation for silence — one Add, versus tearing down and re-subscribing
-		// everything — and it is the only way a session whose first attempt failed
-		// ever gets a watchdog. Only if the beat is in place does continued silence
-		// mean the subscriptions are dead.
-		if sess.notifications.heartbeatHandle.Load() == 0 {
-			quietTicks = 0
-			// Counted so the interval grows: a device that refuses cyclic notifications
-			// outright would otherwise get a round-trip every `allowed` ticks forever.
-			beatTries++
-			ctx, cancel := context.WithTimeout(sess.currentLifecycleCtx(), cycle)
-			_ = sess.establishHeartbeat(ctx)
-			cancel()
-			// Checked here too, not only after a recovery: recoverDeadSubscriptions
-			// releases the heartbeat handle, so once one attempt has failed the loop
-			// lives in this branch and never reaches the recovery path again.
-			escalate() // the watcher outlives any reconnect it starts
-			continue
-		}
-		quietTicks = 0
-
-		// One Error per episode, because nothing is being delivered and a
-		// notification session loses the samples in the window. Repeats go to Debug:
-		// the operator needs to know the subscriptions died, not to be told again
-		// every interval until they recover.
-		msg := "no notification heartbeat within the allowed window; treating this session's subscriptions as dead and re-subscribing"
-		args := []any{
-			"cycle", cycle, "missedTicks", allowed,
-			// Wall clock, so only ever informational — the decision above is made in
-			// ticks. A stepped clock makes this number odd, not the outcome wrong.
-			"silentForApprox", time.Duration(allowed) * cycle,
-			"detail", "a runtime restart or CONFIG toggle stops delivery without dropping the connection, " +
-				"changing the symbol version or reporting an error",
-		}
-		// Every collapse at Error, since each loses the caller's data. A runtime known
-		// to be out of RUN is no collapse: said once at Info.
-		if state, known := sess.knownRuntimeState(); known && runtimeDefinitelyNotServing(state) {
-			if !pausedLogged {
-				pausedLogged = true
-				sess.logger.Info("no notifications while the PLC runtime is out of RUN; the subscriptions are restored when it returns",
-					"state", uint16(state))
-			}
-		} else if streak.failures == 0 {
-			sess.logger.Error(msg, args...)
-		} else {
-			sess.logger.Error("the PLC dropped the subscriptions again soon after they were restored",
-				append(args, "retry", streak.failures, "nextRetryWithin", sess.recoveryBackoffCeiling(streak.failures))...)
-		}
-
-		switch mode := sess.heartbeatRecoveryMode(); mode {
-		case HeartbeatRecoveryConfirm:
-			// One silent window is not evidence enough for this caller: require a
-			// second consecutive one before churning every handle. silentWindows is
-			// reset by any beat arriving (quietTicks going back to zero above resets
-			// the tick count; this counter is reset on recovery and on a beat below),
-			// so two here means two in a row.
-			silentWindows++
-			if silentWindows < 2 {
-				sess.logger.Info("heartbeat silent, waiting for a second window before re-subscribing",
-					"mode", mode.String(), "window", 1)
-				continue
-			}
-			silentWindows = 0
-		case HeartbeatRecoveryObserve:
-			// Report and do nothing. The consumer owns the decision; churning 41
-			// handles under a caller that would rather rebuild the session is the
-			// thing this mode exists to avoid.
-			if streak.failures == 0 {
-				sess.logger.Error("heartbeat silent; not re-subscribing (WithHeartbeatRecovery(Observe))",
-					"detail", "this session's subscriptions are dead until the consumer rebuilds it")
-				// Spawned, never called inline: Close waits heartbeatWG, and this
-				// runs ON the heartbeat watcher, so a callback that rebuilds the
-				// session by calling Close would deadlock against the goroutine it
-				// is running in. Rebuilding is precisely what this mode is for.
-				// Matches every other versionCallback site.
-				if cb := sess.versionCallback; cb != nil {
-					go cb(ReasonHeartbeatSilent)
-				}
-			}
-			streak.attempt()
-			continue
-		default:
-			silentWindows = 0
-		}
-
-		// A re-subscribe that was refused or did not hold: check with the heartbeat
-		// alone, and re-subscribe everything once beats flow again (see probing).
-		if probing || streak.failures > 0 {
-			if sess.probeWithHeartbeat() != recoveryDeferred {
-				probing = true
-			}
-			escalate()
-			continue
-		}
-		switch sess.recoverDeadSubscriptions(recoveryModeFor(&streak, false, sess.runtimeLeftRun.Load())) {
-		case recoveryDone:
-			streak.attempt()
-			lastFull = monoNow()
-			sess.warnIfFlapping(streak.failures)
-		case recoveryDeferred:
-			// Nothing was attempted, so this says nothing about how hard recovery is.
-			// Counting it doubled the wait every window while a runtime sat in CONFIG,
-			// so by the time it returned to RUN the next attempt was minutes out —
-			// measured on 192.168.3.118, which never recovered inside a 2 minute grace.
-		default:
-			// Refused: the PLC is not serving, so wait for its beats before trying
-			// everything again. Not a flap, so it does not lengthen the backoff.
-			probing = true
-			escalate()
-		}
-	}
-}
-
-// recoverDeadSubscriptions releases what the PLC may still hold and re-subscribes
-// from the stored configs, then re-establishes the heartbeat.
-//
-// Reports the outcome so the watcher can tell the three cases apart: recovered,
-// failed (back off), and deferred because the runtime is not serving (do not back
-// off — nothing was attempted, and the state poll will say when to try again).
-type recoveryOutcome int
-
-const (
-	recoveryFailed recoveryOutcome = iota
-	recoveryDone
-	recoveryDeferred
-)
-
-func (sess *Session) recoverDeadSubscriptions(mode recoveryMode) recoveryOutcome {
-	// Atomic with markClosed, not a bare check, which heartbeatWatch's own is: Close
-	// releases the PLC resources BEFORE cancelling the context, so a recovery
-	// entering that window still has a live transport and registers handles after
-	// the release meant to be terminal -- nobody will ever delete them.
-	if !sess.admitBackgroundWork() {
-		sess.logger.Debug("skipping subscription recovery: the session is closed")
-		return recoveryFailed
-	}
-	// Before touching anything: a runtime that is not serving cannot accept a
-	// re-subscribe, so releasing the handles and attempting one only to fail is pure
-	// churn — and the attempt used to be counted as a failure, which doubled the
-	// backoff every window. On hardware that meant the session was minutes away from
-	// its next try by the time the runtime came back.
-	if state, known := sess.knownRuntimeState(); known && runtimeDefinitelyNotServing(state) {
-		sess.logger.Info("re-subscribe deferred: the PLC runtime is not in RUN",
-			"state", uint16(state))
-		return recoveryDeferred
-	}
-
-	ctx := sess.currentLifecycleCtx()
-
-	// Held across the whole sequence below — snapshot the intent, try, restore on
-	// failure — so no other re-subscribe can run between the snapshot and the
-	// restore. Serialising only the attempt would still let a reconnect's
-	// re-subscribe read the intent this one has already cleared.
-	sess.notifications.resubscribeMu.Lock()
-	defer sess.notifications.resubscribeMu.Unlock()
-
-	// The transport is alive here — only the PLC's notification table died — so
-	// quiesce dispatch. Takes the old heartbeat with it, so a stale handle cannot
-	// be mistaken for a beat once a new one is registered, and so
-	// establishHeartbeat below is not a no-op.
-	//
-	// bestEffortDeleteNotifications runs with userTeardown=false, so
-	// notificationChannel survives for the resubscribe that follows.
-	if mode == recoverAll {
-		stale := sess.takeNotificationHandles(true)
-		tally := sess.releaseNotificationHandles(ctx, stale, "dead subscriptions before re-subscribing")
-		// 0x715: the PLC dropped this client, as TwinCAT CE 2.10 does after a link
-		// stall; the heartbeat alone cannot tell this from a runtime restart.
-		if tally.clientGone > 0 {
-			sess.logger.Info("the PLC no longer knows this client (0x715): it dropped every subscription of this connection",
-				"clientUnknown", tally.clientGone, "requested", len(stale))
-		}
-	}
-
-	// Snapshot the caller's intent before trying. resubscribeNotifications treats
-	// a failed attempt as one of a bounded number of retries and drops the config
-	// after three — which is right for a reconnect, and wrong here: while the PLC
-	// is in CONFIG every attempt fails, and burning the budget threw away
-	// subscriptions the caller never cancelled. Measured on hardware: three
-	// refusals and the session was silent for good.
-	sess.notifications.lock.Lock()
-	intent := make([]pendingNotification, len(sess.notifications.pending))
-	copy(intent, sess.notifications.pending)
-	channel := sess.notifications.notificationChannel
-	sess.notifications.lock.Unlock()
-
-	restoreIntent := func() {
-		sess.notifications.lock.Lock()
-		// Merge, not overwrite: a subscribe that landed while this attempt was in
-		// flight must not be erased by a snapshot taken before it existed.
-		sess.notifications.restoreConfigs(intent)
-		if sess.notifications.notificationChannel == nil {
-			sess.notifications.notificationChannel = channel
-		}
-		sess.notifications.lock.Unlock()
-	}
-
-	var err error
-	if mode == recoverMissing {
-		err = sess.restoreMissingLocked(ctx)
-		restoreIntent()
-	} else {
-		err = sess.resubscribeNotificationsLocked()
-		if err != nil {
-			restoreIntent()
-		}
-	}
-	if err != nil {
-		if sess.runtimeStoppedServing(ctx, err) {
-			sess.logger.Info("re-subscribe deferred: the PLC runtime stopped serving", "error", err)
-			return recoveryDeferred
-		}
-		sess.logger.Error("re-subscribe after a heartbeat timeout failed; keeping the subscriptions on file and retrying in the next window",
-			"error", err, "configs", len(intent))
-		return recoveryFailed
-	}
-	// A "successful" resubscribe that bound nothing is the CONFIG case: the PLC
-	// refused every item. Same treatment — keep the intent, try again later.
-	sess.notifications.lock.Lock()
-	bound := len(sess.notifications.activeNotifications)
-	sess.notifications.lock.Unlock()
-	if bound == 0 && len(intent) > 0 {
-		restoreIntent()
-		if sess.runtimeStoppedServing(ctx, nil) {
-			sess.logger.Info("re-subscribe deferred: the PLC runtime stopped serving")
-			return recoveryDeferred
-		}
-		sess.logger.Error("re-subscribe bound nothing (PLC not serving yet); keeping the subscriptions on file and retrying in the next window",
-			"configs", len(intent))
-		return recoveryFailed
-	}
-	if bound < len(intent) {
-		sess.logger.Error("re-subscribe restored only part of the subscriptions; the rest stay wanted and are retried",
-			"live", bound, "wanted", len(intent),
-			"detail", "the PLC refused them or its router is below the reserve; the subscribe log names each one and why")
-	}
-	_ = sess.establishHeartbeat(ctx)
-	sess.rewatchOnlineChanges(ctx)
-	sess.notifications.lock.Lock()
-	sess.notifications.raiseRegistered()
-	sess.notifications.lock.Unlock()
-	sess.runtimeLeftRun.Store(false)
-	sess.logger.Info("subscriptions re-established after the heartbeat stopped", "live", bound, "wanted", len(intent))
-	return recoveryDone
-}
-
-// runtimeStoppedServing reports whether the runtime leaving RUN explains a failed
-// re-subscribe; the 5 s state poll can lag behind the heartbeat.
-func (sess *Session) runtimeStoppedServing(ctx context.Context, err error) bool {
-	if errors.Is(err, ErrRuntimeNotRunning) {
-		return true
-	}
-	portGone := errors.Is(err, ReturnCodeGlobalTargetPortNotFound)
-	state, serr := sess.readRuntimeState(ctx, true)
-	if serr != nil {
-		return portGone
-	}
-	return portGone || state != ADSStateRun
-}

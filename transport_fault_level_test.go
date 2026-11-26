@@ -24,16 +24,16 @@ import (
 // TestTransportFaultLevel covers the switch itself.
 func TestTransportFaultLevel(t *testing.T) {
 	c := &Client{tx: &transport{}, dropped: make(chan struct{}), logger: getDefaultLogger()}
-	if got := c.transportFaultLevel(); got != slog.LevelError {
-		t.Errorf("level outside a handshake = %v, want Error", got)
+	if got := c.transportFaultLevel(); got != slog.LevelWarn {
+		t.Errorf("level outside a handshake = %v, want Warn", got)
 	}
 	c.beginHandshake()
 	if got := c.transportFaultLevel(); got != slog.LevelDebug {
 		t.Errorf("level during a handshake = %v, want Debug", got)
 	}
 	c.endHandshake()
-	if got := c.transportFaultLevel(); got != slog.LevelError {
-		t.Errorf("level after the handshake = %v, want Error", got)
+	if got := c.transportFaultLevel(); got != slog.LevelWarn {
+		t.Errorf("level after the handshake = %v, want Warn", got)
 	}
 }
 
@@ -52,8 +52,8 @@ func TestTransportFaultLevel_Nests(t *testing.T) {
 		t.Errorf("level with the outer handshake still open = %v, want Debug", got)
 	}
 	c.endHandshake() // outer done
-	if got := c.transportFaultLevel(); got != slog.LevelError {
-		t.Errorf("level after both regions closed = %v, want Error", got)
+	if got := c.transportFaultLevel(); got != slog.LevelWarn {
+		t.Errorf("level after both regions closed = %v, want Warn", got)
 	}
 }
 
@@ -106,8 +106,8 @@ func TestHandshakeDropLogsBelowError(t *testing.T) {
 	logs.mu.Lock()
 	defer logs.mu.Unlock()
 	for _, r := range logs.records {
-		if r.Level >= slog.LevelError {
-			t.Errorf("ERROR logged during a handshake: %q — one such line trips a downstream health check", r.Message)
+		if r.Level >= slog.LevelWarn {
+			t.Errorf("%v logged during a handshake: %q — the cold start is expected to drop", r.Level, r.Message)
 		}
 	}
 }
@@ -160,7 +160,7 @@ func TestHandshakeGating_PerSite(t *testing.T) {
 	for _, tc := range cases {
 		for _, inHandshake := range []bool{true, false} {
 			name := tc.name + "/outside handshake"
-			wantLevel := slog.LevelError
+			wantLevel := slog.LevelWarn
 			if inHandshake {
 				name = tc.name + "/during handshake"
 				wantLevel = slog.LevelDebug
@@ -261,6 +261,14 @@ func TestNoUngatedTransportDownLogs(t *testing.T) {
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "logCode" {
+				// logCode(ctx, logger, level, code, err, msg, ...)
+				if mentionsTransportDown(call.Args) && (len(call.Args) < 3 || !isTransportFaultLevelCall(call.Args[2])) {
+					pos := fset.Position(call.Pos())
+					t.Errorf("%s:%d logs a transport fault without transportFaultLevel()", pos.Filename, pos.Line)
+				}
 				return true
 			}
 			sel, ok := call.Fun.(*ast.SelectorExpr)

@@ -68,13 +68,12 @@ func executeSumCommand[Req any, Res any](ctx context.Context, c *Client, spec su
 	resp, err := c.WriteRead(ctx, uint32(spec.group), uint32(n), readLen, writeData)
 	if err != nil {
 		if isSumCommandUnsupportedError(err) {
+			// Once per command and client: the fallback works, so this is not a fault.
 			level := slog.LevelDebug
 			if spec.stateCASToUnsupported() {
-				level = c.repeats.level(fmt.Sprintf("sumUnsupported:%X", uint32(spec.group)))
+				level = slog.LevelInfo
 			}
-			c.logger.Log(ctx, level, "sum command not supported by PLC, using fallback",
-				"group", uint32(spec.group),
-				"error", err)
+			logCode(ctx, c.logger, level, CodeCapabilitySumUnsupported, err, "sum command not supported by PLC, using fallback", "group", uint32(spec.group))
 			return spec.fallback(ctx, requests)
 		}
 		return nil, fmt.Errorf("sum command (group 0x%X) failed: %w", uint32(spec.group), err)
@@ -169,7 +168,7 @@ func (c *Client) sumReadProbe(ctx context.Context, count uint32, readLen uint32,
 		}
 		c.logger.Info("SumRead command not supported, trying the next", "group", fmt.Sprintf("0x%X", uint32(g)), "error", err)
 	}
-	c.logger.Warn("no sum read command supported, using individual reads")
+	logCode(ctx, c.logger, slog.LevelInfo, CodeCapabilitySumUnsupported, nil, "no sum read command supported, using individual reads")
 	c.capabilities.SumReadCmdStore(1)
 	return c.sumReadFallback(ctx, requests)
 }
@@ -245,11 +244,7 @@ func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequ
 		if results[i].Error != ReturnCodeNoErrors {
 			remaining := uint32(len(resp) - dataOffset)
 			if lengths[i] > remaining {
-				c.logger.Error("SumRead errored-item declared length exceeds remaining bytes — protocol drift",
-					"item_index", i,
-					"declared_length", lengths[i],
-					"bytes_remaining", remaining,
-					"items_lost", n-i)
+				logCode(context.Background(), c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "SumRead errored-item declared length exceeds remaining bytes — protocol drift", "item_index", i, "declared_length", lengths[i], "bytes_remaining", remaining, "items_lost", n-i)
 				for j := i; j < n; j++ {
 					results[j].Error = ReturnCodeDeviceInvalidSize
 				}
@@ -262,10 +257,7 @@ func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequ
 		// returns exactly requests[i].Length bytes. Anything shorter shifts
 		// subsequent offsets in the data section.
 		if lengths[i] < requests[i].Length {
-			c.logger.Error("SumRead per-item undersize — protocol drift",
-				"item_index", i,
-				"declared_length", lengths[i],
-				"requested_length", requests[i].Length)
+			logCode(context.Background(), c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "SumRead per-item undersize — protocol drift", "item_index", i, "declared_length", lengths[i], "requested_length", requests[i].Length)
 			for j := i; j < n; j++ {
 				results[j].Error = ReturnCodeDeviceInvalidSize
 			}
@@ -275,10 +267,7 @@ func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequ
 		// requested would shift all subsequent items' offsets even if total
 		// bytes fit in the response. Reject and break (cascade marks remaining).
 		if lengths[i] > requests[i].Length {
-			c.logger.Error("SumRead per-item oversize — protocol drift or wire corruption",
-				"item_index", i,
-				"declared_length", lengths[i],
-				"requested_length", requests[i].Length)
+			logCode(context.Background(), c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "SumRead per-item oversize — protocol drift or wire corruption", "item_index", i, "declared_length", lengths[i], "requested_length", requests[i].Length)
 			for j := i; j < n; j++ {
 				results[j].Error = ReturnCodeDeviceInvalidSize
 			}
@@ -292,11 +281,7 @@ func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequ
 			// Data section is position-dependent: each item's offset depends on
 			// the cumulative lengths of all preceding items. Once one item is
 			// truncated, all subsequent offsets are wrong and unrecoverable.
-			c.logger.Error("SumRead truncated — likely protocol corruption",
-				"items_lost", n-i,
-				"declared_length", lengths[i],
-				"bytes_remaining", remaining,
-				"item_index", i)
+			logCode(context.Background(), c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "SumRead truncated — likely protocol corruption", "items_lost", n-i, "declared_length", lengths[i], "bytes_remaining", remaining, "item_index", i)
 			for j := i; j < n; j++ {
 				results[j].Error = ReturnCodeDeviceInvalidSize
 			}
@@ -316,18 +301,17 @@ func (c *Client) sumReadFallback(ctx context.Context, requests []SumReadRequest)
 	results := make([]SumReadResult, len(requests))
 	for i, req := range requests {
 		data, err := c.Read(ctx, req.Group, req.Offset, req.Length)
-		if err != nil {
-			var rc ReturnCode
-			if errors.As(err, &rc) {
-				results[i].Error = rc
-			} else {
-				results[i].Error = ReturnCodeDeviceError
-			}
-			c.logger.Warn("individual read failed in SumRead fallback", "error", err, "index", i)
-		} else {
-			results[i].Error = ReturnCodeNoErrors
+		if err == nil {
 			results[i].Data = data
+			continue
 		}
+		var rc ReturnCode
+		if !errors.As(err, &rc) {
+			// Not the PLC's answer: the link failed, and every further item would cost a timeout.
+			return results[:i], fmt.Errorf("SumRead fallback stopped at item %d of %d: %w", i, len(requests), err)
+		}
+		results[i].Error = rc
+		logCode(ctx, c.logger, slog.LevelWarn, CodeReadItemFailed, err, "individual read failed in SumRead fallback", "index", i)
 	}
 	return results, nil
 }
@@ -400,7 +384,7 @@ func (c *Client) sumWriteBatch(ctx context.Context, requests []SumWriteRequest) 
 	if err != nil {
 		if isSumCommandUnsupportedError(err) {
 			c.capabilities.SumWriteStateCAS(0, 2) // atomic: only first prober sets
-			c.logger.Warn("SumWrite not supported by PLC, using individual writes", "error", err)
+			logCode(ctx, c.logger, slog.LevelInfo, CodeCapabilitySumUnsupported, err, "SumWrite not supported by PLC, using individual writes")
 			return nil, errSumWriteUnsupported
 		}
 		// Don't fall back for transient errors — writes are not idempotent
@@ -427,17 +411,16 @@ func (c *Client) sumWriteFallback(ctx context.Context, requests []SumWriteReques
 	results := make([]SumWriteResult, len(requests))
 	for i, req := range requests {
 		err := c.Write(ctx, req.Group, req.Offset, req.Data)
-		if err != nil {
-			var rc ReturnCode
-			if errors.As(err, &rc) {
-				results[i].Error = rc
-			} else {
-				results[i].Error = ReturnCodeDeviceError
-			}
-			c.logger.Warn("individual write failed in SumWrite fallback", "error", err, "index", i)
-		} else {
-			results[i].Error = ReturnCodeNoErrors
+		if err == nil {
+			continue
 		}
+		var rc ReturnCode
+		if !errors.As(err, &rc) {
+			// Not the PLC's answer: item i's outcome is unknown, and the rest are not sent.
+			return results[:i], fmt.Errorf("SumWrite fallback stopped at item %d of %d: %w", i, len(requests), err)
+		}
+		results[i].Error = rc
+		logCode(ctx, c.logger, slog.LevelWarn, CodeWriteItemFailed, err, "individual write failed in SumWrite fallback", "index", i)
 	}
 	return results, nil
 }
@@ -637,7 +620,7 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 			return true
 		}
 		results[i].Error = rc
-		c.logger.Warn("individual AddDeviceNotification failed in fallback", "error", err, "index", i)
+		logCode(ctx, c.logger, slog.LevelWarn, CodeNotifAddRefused, err, "individual AddDeviceNotification failed in fallback", "index", i)
 		return false
 	}, report)
 	failedAt := slices.IndexFunc(transport[:started], func(err error) bool { return err != nil })
@@ -650,8 +633,7 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 		results[j].Skipped = fmt.Errorf("%w: batch aborted at item %d", ErrNotificationTransportFailure, failedAt)
 		report(j)
 	}
-	c.logger.Warn("AddDeviceNotification fallback aborted: transport failed mid-batch",
-		"error", transport[failedAt], "index", failedAt, "abandoned", len(requests)-started)
+	logCode(ctx, c.logger, slog.LevelWarn, CodeNotifAddTransportFailed, transport[failedAt], "AddDeviceNotification fallback aborted: transport failed mid-batch", "index", failedAt, "abandoned", len(requests)-started)
 	return results, transport[failedAt]
 }
 
@@ -694,29 +676,21 @@ func (sess *Session) bestEffortDeleteReporting(ctx context.Context, handles []ui
 	if len(handles) == 0 {
 		return tally, nil
 	}
-	// userTeardown=false: this is recovery cleanup, not a user releasing their
-	// last subscription, so it must not clear notificationChannel — the
-	// resubscribe that follows needs it. See sumDeleteDeviceNotification.
-	codes, err := sess.sumDeleteDeviceNotification(ctx, handles, false)
+	codes, err := sess.sumDeleteDeviceNotification(ctx, handles)
 	// The fallback returns partial codes with an error on a transport failure;
 	// handles deleted before it still count.
 	for _, code := range codes {
 		tally.add(code)
 	}
 	if err != nil {
-		sess.logger.Warn("bestEffortDelete: SumDeleteDeviceNotification failed",
-			"error", err,
-			"partial_gone", tally.gone(),
-			"handles", len(handles))
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, err, "bestEffortDelete: SumDeleteDeviceNotification failed", "partial_gone", tally.gone(), "handles", len(handles))
 		if isDeviceAnswer(err) || len(codes) >= len(handles) {
 			return tally, nil // the PLC answered: asking again gets the same answer
 		}
 		return tally, slices.Clone(handles[len(codes):])
 	}
 	if tally.gone() < len(handles) {
-		sess.logger.Warn("bestEffortDelete: some handles not cleaned up",
-			"gone", tally.gone(),
-			"requested", len(handles))
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, nil, "bestEffortDelete: some handles not cleaned up", "gone", tally.gone(), "requested", len(handles))
 	}
 	return tally, nil
 }
@@ -743,8 +717,7 @@ func (c *Client) sumDeleteNotificationFallback(ctx context.Context, handles []ui
 	}, func(int) {})
 	if i := slices.IndexFunc(transport[:started], func(err error) bool { return err != nil }); i >= 0 {
 		// Don't synthesize codes that would lie about the cause downstream.
-		c.logger.Warn("individual DeleteDeviceNotification: transport-level failure, aborting fallback",
-			"error", transport[i], "handle", handles[i], "processed", i, "remaining", len(handles)-i)
+		logCode(ctx, c.logger, slog.LevelWarn, CodeNotifReleaseFailed, transport[i], "individual DeleteDeviceNotification: transport-level failure, aborting fallback", "handle", handles[i], "processed", i, "remaining", len(handles)-i)
 		return codes[:i], fmt.Errorf("sumDeleteNotificationFallback aborted at handle index %d: %w", i, transport[i])
 	}
 	if started < len(handles) {
@@ -759,9 +732,9 @@ func (c *Client) sumDeleteNotificationFallback(ctx context.Context, handles []ui
 		case code == ReturnCodeNoErrors:
 		case isBestEffortDeleteSuccess(code):
 			// 0x714 / 0x715: already gone PLC-side, typical after a reconnect.
-			c.logger.Debug("individual DeleteDeviceNotification: handle already gone PLC-side", "handle", handles[i], "code", code)
+			c.logger.Debug("individual DeleteDeviceNotification: handle already gone PLC-side", "handle", handles[i], "ads_code", code)
 		default:
-			c.logger.Warn("individual DeleteDeviceNotification failed in fallback", "handle", handles[i], "code", code)
+			logCode(ctx, c.logger, slog.LevelWarn, CodeNotifReleaseFailed, code, "individual DeleteDeviceNotification failed in fallback", "handle", handles[i])
 		}
 	}
 	return codes, nil

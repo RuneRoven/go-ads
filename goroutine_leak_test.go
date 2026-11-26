@@ -230,9 +230,13 @@ func TestGoroutines_SessionLifecycleUnderLoadLeavesNone(t *testing.T) {
 }
 
 // watcherRunning reports whether the session's heartbeat watcher goroutine exists.
-func watcherRunning() bool {
-	_, stacks := libraryGoroutines()
-	return strings.Contains(stacks, "(*Session).heartbeatWatch(")
+// watcherRunning reports whether the subs table's beat detector is armed.
+func watcherRunning(sess *Session) bool {
+	armed := false
+	if sh := sess.sh.Load(); sh != nil {
+		sh.postWait(shellMsg{do: func(sh *shell) { _, armed = sh.subs.timers[subsTimerBeat] }})
+	}
+	return armed
 }
 
 // When the watcher declares the transport dead it hands over to the reconnect;
@@ -243,7 +247,7 @@ func TestHeartbeat_WatcherSurvivesTransportEscalation(t *testing.T) {
 	newLeakTestPLC(srv)
 	logs := &testLogHandler{}
 	sess := newDialableTestSession(t, srv.host, srv.port, 50)
-	sess.logger = slog.New(logs)
+	sess.logger = slog.New(logs) // before the reconnect starts the shell, which logs
 	sess.heartbeatInterval = 100 * time.Millisecond
 	sess.lifecycle.autoReconnect = true // as NewSession sets it
 	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
@@ -264,7 +268,7 @@ func TestHeartbeat_WatcherSurvivesTransportEscalation(t *testing.T) {
 		return sess.lifecycle.state.load() == SessionStateConnected
 	})
 	time.Sleep(500 * time.Millisecond)
-	if !watcherRunning() {
+	if !watcherRunning(sess) {
 		t.Error("the heartbeat watcher is gone after the reconnect it triggered; silence is no longer detected")
 	}
 }

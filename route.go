@@ -44,10 +44,10 @@ func splitHostRouterPort(host string) (string, int, error) {
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil {
-		return "", 0, fmt.Errorf("host %q: router port %q is not a number", host, portStr)
+		return "", 0, invalidArg("host %q: router port %q is not a number", host, portStr)
 	}
 	if port <= 0 || port > 65535 {
-		return "", 0, fmt.Errorf("host %q: router port %d is out of range", host, port)
+		return "", 0, invalidArg("host %q: router port %d is out of range", host, port)
 	}
 	return h, port, nil
 }
@@ -67,7 +67,7 @@ func AddRemoteRoute(remoteHost string, localNetID [6]byte, routeName string, com
 func AddRemoteRouteWithLogger(logger *slog.Logger, remoteHost string, localNetID [6]byte, routeName string, computerName string, username string, password string) error {
 	host, port, err := splitHostRouterPort(remoteHost)
 	if err != nil {
-		return fmt.Errorf("add route: %w", err)
+		return newError(CodeRouteRegisterFailed, "AddRemoteRoute", err)
 	}
 	return addRemoteRouteFrom(logger, nil, host, port, localNetID, routeName, computerName, username, password)
 }
@@ -77,7 +77,12 @@ func AddRemoteRouteWithLogger(logger *slog.Logger, remoteHost string, localNetID
 // not the computerName tag, so letting the OS choose registers whichever NIC wins
 // the metric and a session on the other one is reset despite a successful
 // registration. nil keeps OS-default routing.
-func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, port int, localNetID [6]byte, routeName string, computerName string, username string, password string) error {
+func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, port int, localNetID [6]byte, routeName string, computerName string, username string, password string) (err error) {
+	defer func() {
+		if err != nil {
+			err = newError(CodeRouteRegisterFailed, "AddRemoteRoute", err)
+		}
+	}()
 	if logger == nil {
 		logger = getDefaultLogger()
 	}

@@ -1,6 +1,8 @@
 package ads
 
 import (
+	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -73,10 +75,38 @@ type amsReply struct {
 // them apart by type.
 func (r amsReply) payload() ([]byte, error) {
 	if r.amsErr != 0 {
-		return nil, AMSError{Code: r.amsErr}
+		return nil, routerError(r.amsErr)
 	}
 	return r.data, nil
 }
+
+// routerCodes names the router rejections a caller acts on differently.
+var routerCodes = map[ReturnCode]Code{
+	ReturnCodeGlobalInsertMailboxError: CodeRouterMailboxFull,
+	ReturnCodeRouterMailboxFull:        CodeRouterMailboxFull,
+	ReturnCodeGlobalTargetPortNotFound: CodeTargetPortNotFound,
+	ReturnCodeGlobalTargetNotFound:     CodeTargetUnreachable,
+}
+
+// routerError is the router's rejection, under its code when it has one.
+func routerError(rc ReturnCode) error {
+	code, ok := routerCodes[rc]
+	if !ok {
+		return AMSError{Code: rc}
+	}
+	return newError(code, "", AMSError{Code: rc})
+}
+
+// requestAborted is the error for a request whose context ended first.
+func requestAborted(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return newError(CodeRequestTimeout, "", err)
+	}
+	return newError(CodeRequestCancelled, "", err)
+}
+
+// transportClosed is the error for a request on a connection that is gone.
+func transportClosed() error { return newError(CodeTCPClosed, "", nil) }
 
 // AMSError is a rejection from the AMS router, not a verdict about any ADS item:
 // the request never reached a service that could answer. A system in CONFIG

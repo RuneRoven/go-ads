@@ -297,3 +297,16 @@ func TestRouterWatch(t *testing.T) {
 		})
 	}
 }
+
+// userAdds counts the fake's adds that are not the heartbeat.
+func userAdds(f *fakeCounterPLC) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, a := range f.adds {
+		if Group(a.Group) != GroupSymbolVersion {
+			n++
+		}
+	}
+	return n
+}

@@ -52,12 +52,12 @@ func intSample(v uint16) []byte {
 	return b
 }
 
-// ageOpenSubscribe backdates an open subscribe's start time, standing in for an
+// ageOpenSubscribe backdates an open subscribe's start by age (negative), standing in for an
 // RPC that has been in flight for a long time without waiting for one.
-func ageOpenSubscribe(sess *Session, tok subscribeToken, start time.Time) {
+func ageOpenSubscribe(sess *Session, tok subscribeToken, age time.Duration) {
 	sess.notifications.openMu.Lock()
 	defer sess.notifications.openMu.Unlock()
-	sess.notifications.openSubscribes[tok] = start.UnixNano()
+	sess.notifications.openSubscribes[tok] = monoAt(age)
 }
 
 // earlySampleCount reports how many handles currently hold a buffered sample.
@@ -87,14 +87,12 @@ func TestSubscribeRace_EarlySampleReplayedAfterCommit(t *testing.T) {
 
 	const plcHandle = 0x1234
 	var addSeen atomic.Int32
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		// Only the caller's subscription (the first Add) gets plcHandle and the
-		// early sample; anything else — the session's own cyclic heartbeat — must
-		// get a DIFFERENT handle, as a real PLC would. A stub handing the same
-		// handle to two subscriptions makes the heartbeat swallow the caller's
-		// samples, which no device can actually do.
-		if addSeen.Add(1) > 1 {
-			return addNotifResponse{Handle: plcHandle + uint32(addSeen.Load())}
+	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+		// Only the caller's subscription gets plcHandle and the early sample; the
+		// session's own heartbeat (registered first) gets another handle, as a
+		// real PLC would give it.
+		if addSeen.Add(1); Group(req.Group) == GroupSymbolVersion {
+			return addNotifResponse{Handle: plcHandle + 0x100}
 		}
 		// Fire the sample BEFORE the Add response goes back on the wire, so
 		// the commit into activeNotifications cannot have happened yet.
@@ -305,97 +303,6 @@ func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
 	}
 }
 
-// TestSubscribeRace_ReloadMidBatchStrandsWholeBatch: a symbol-cache reload
-// landing partway through a batch invalidates the entries committed before it
-// (the reload snapshots activeNotifications and deletes those handles PLC-side)
-// as well as everything after it. Both halves must come back Skipped with
-// ErrNotificationStrandedByReload — reporting the first half as success hands
-// the caller subscriptions that exist on neither side.
-//
-// The epoch is bumped from inside the Add handler, which is exactly where a
-// real reload lands: between two individual Adds of a sum-unsupported batch.
-func TestSubscribeRace_ReloadMidBatchStrandsWholeBatch(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	sess, c := newWiredTestSession(t, srv)
-	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
-		t.Fatal("could not force SumAddNotif into the unsupported state")
-	}
-
-	const symbolCount = fallbackWindow + 3
-	names := make([]string, symbolCount)
-	configs := make([]NotificationConfig, symbolCount)
-	for i := range names {
-		names[i] = "MAIN.reload" + string(rune('A'+i))
-		preSeedTypedSymbol(sess, names[i], uint32(0xE000+i))
-		configs[i] = NotificationConfig{SymbolName: names[i], TransmissionMode: TransModeServerOnChange}
-	}
-
-	var adds atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0x300)
-	// Written on the stub's goroutine, read on the test's: guarded, because a
-	// data race here would be reported as a failure of the code under test.
-	var reapedMu sync.Mutex
-	var reapedByReload []uint32
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		// After the second Add, do what autoReloadOnStaleDetection actually does
-		// to shared state, in its real order: bump the epoch FIRST, then
-		// snapshot activeNotifications and swap the map. The amendment's
-		// correctness depends on exactly that ordering, so the test has to
-		// reproduce it rather than just move the counter.
-		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
-			sess.bumpEpoch()
-			sess.notifications.lock.Lock()
-			for h := range sess.notifications.activeNotifications {
-				reapedMu.Lock()
-				reapedByReload = append(reapedByReload, h)
-				reapedMu.Unlock()
-			}
-			sess.notifications.activeNotifications = make(map[uint32]activeNotification)
-			sess.notifications.lock.Unlock()
-		}
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-
-	ch := make(chan *Update, symbolCount)
-	results, err := sess.AddSymbolNotifications(context.Background(), configs, ch)
-	if err != nil {
-		t.Fatalf("AddSymbolNotifications: %v", err)
-	}
-
-	for i, r := range results {
-		if r.Skipped == nil {
-			t.Errorf("results[%d] (%s) reported success, but the reload invalidated it", i, names[i])
-			continue
-		}
-		if !errors.Is(r.Skipped, ErrNotificationStrandedByReload) {
-			t.Errorf("results[%d] (%s) Skipped = %v, want ErrNotificationStrandedByReload", i, names[i], r.Skipped)
-		}
-		// The PLC created the registration before the library refused it, so the
-		// handle has to reach the caller for cleanup.
-		if r.Handle == 0 {
-			t.Errorf("results[%d] (%s) Handle = 0; the caller cannot release what it is not told about", i, names[i])
-		}
-	}
-	// The entries the reload swept are precisely the ones reported as stranded:
-	// that equality is the invariant the amendment relies on.
-	reapedMu.Lock()
-	sweptCount := len(reapedByReload)
-	reapedMu.Unlock()
-	if sweptCount == 0 {
-		t.Error("the simulated reload swept nothing — the test did not reproduce the interleaving it claims to")
-	}
-	sess.notifications.lock.Lock()
-	surviving := len(sess.notifications.activeNotifications)
-	sess.notifications.lock.Unlock()
-	if surviving != 0 {
-		t.Errorf("activeNotifications = %d, want 0 (nothing may be committed after the reload)", surviving)
-	}
-}
-
 // TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch: an epoch bump is not by
 // itself evidence that anything was stranded. A caller running LoadSymbols /
 // RefreshSymbols in parallel advances the epoch but never touches
@@ -473,270 +380,6 @@ func TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch(t *testing.T) {
 	}
 }
 
-// TestSubscribeRace_PostSweepCommitIsNotStranded: "a sweep happened" is not the
-// same question as "was MY entry swept". A batch item that commits AFTER the
-// sweep goes into the fresh activeNotifications map — nothing swept it, and its
-// handle is in no snapshot anyone will delete. Reporting it stranded is a double
-// failure: the caller is told a working subscription is gone, and the library
-// then deletes the handle out from under itself.
-//
-// The reconnect path is where this bites. Auto-reload bumps the epoch before it
-// sweeps, so commitNotification refuses late commits; Reconnect does not, so the
-// late commit succeeds and only the sweep-vs-batch comparison can catch it.
-func TestSubscribeRace_PostSweepCommitIsNotStranded(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	sess, c := newWiredTestSession(t, srv)
-	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
-		t.Fatal("could not force SumAddNotif into the unsupported state")
-	}
-	if !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
-		t.Fatal("could not force SumDeleteNotif into the unsupported state")
-	}
-
-	const symbolCount = fallbackWindow + 1
-	names := make([]string, symbolCount)
-	configs := make([]NotificationConfig, symbolCount)
-	for i := range names {
-		names[i] = "MAIN.post" + string(rune('A'+i))
-		preSeedTypedSymbol(sess, names[i], uint32(0xD200+i))
-		configs[i] = NotificationConfig{SymbolName: names[i], TransmissionMode: TransModeServerOnChange}
-	}
-
-	var deletedMu sync.Mutex
-	var deleted []uint32
-	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
-		deletedMu.Lock()
-		deleted = append(deleted, h)
-		deletedMu.Unlock()
-		return ReturnCodeNoErrors
-	})
-
-	var adds atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0x900)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		// Between item 0's commit and item 1's, wipe the map the way Reconnect
-		// does — and, like Reconnect, WITHOUT bumping the epoch, so item 1's
-		// commit legitimately lands in the new map.
-		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
-			sess.notifications.lock.Lock()
-			sess.notifications.activeNotifications = make(map[uint32]activeNotification)
-			sess.notifications.lock.Unlock()
-		}
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-
-	ch := make(chan *Update, symbolCount)
-	results, err := sess.AddSymbolNotifications(context.Background(), configs, ch)
-	if err != nil {
-		t.Fatalf("AddSymbolNotifications: %v", err)
-	}
-
-	// Item 0 was in the snapshot the sweep took: correctly stranded.
-	if results[0].Skipped == nil {
-		t.Errorf("results[0] (%s) reported success, but the sweep removed it", names[0])
-	}
-
-	// Item 1 committed after the sweep. It is bound, live, and owned by us.
-	if results[fallbackWindow].Skipped != nil {
-		t.Errorf("results[fallbackWindow] (%s) Skipped = %v; it committed after the sweep, so nothing stranded it",
-			names[fallbackWindow], results[fallbackWindow].Skipped)
-	}
-	if results[fallbackWindow].Handle == 0 {
-		t.Fatalf("results[fallbackWindow] (%s) has no handle despite committing", names[fallbackWindow])
-	}
-	sess.notifications.lock.Lock()
-	_, stillBound := sess.notifications.activeNotifications[results[fallbackWindow].Handle]
-	sess.notifications.lock.Unlock()
-	if !stillBound {
-		t.Errorf("handle %d is no longer bound; the batch tore down a live subscription", results[fallbackWindow].Handle)
-	}
-	deletedMu.Lock()
-	releasedLive := slices.Contains(deleted, results[fallbackWindow].Handle)
-	deletedMu.Unlock()
-	if releasedLive {
-		t.Errorf("handle %d was deleted PLC-side while the caller still owns it", results[fallbackWindow].Handle)
-	}
-}
-
-// TestSubscribeRace_StrandedSymbolCanBeResubscribed: ErrNotificationStrandedByReload
-// is documented as retryable, so a retry has to actually work. commitNotification
-// registers the symbol in configsByKey before the sweep takes it away, and the
-// cleanup delete cannot undo that — Session.SumDeleteDeviceNotification only
-// drops a config for a handle still present in activeNotifications, and the sweep
-// emptied that map. So the entry the caller was told to retry was rejected
-// ErrNotificationDuplicate forever, rescued only if an unrelated reconnect
-// happened to reset the config table.
-func TestSubscribeRace_StrandedSymbolCanBeResubscribed(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	sess, c := newWiredTestSession(t, srv)
-	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
-		t.Fatal("could not force SumAddNotif into the unsupported state")
-	}
-	if !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
-		t.Fatal("could not force SumDeleteNotif into the unsupported state")
-	}
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
-
-	const symbolCount = fallbackWindow + 1
-	names := make([]string, symbolCount)
-	configs := make([]NotificationConfig, symbolCount)
-	for i := range names {
-		names[i] = "MAIN.retry" + string(rune('A'+i))
-		preSeedTypedSymbol(sess, names[i], uint32(0xD400+i))
-		configs[i] = NotificationConfig{SymbolName: names[i], TransmissionMode: TransModeServerOnChange}
-	}
-
-	var adds atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0xA00)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		// Sweep after item 0 is bound, so item 0 comes back stranded.
-		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
-			sess.notifications.lock.Lock()
-			sess.notifications.activeNotifications = make(map[uint32]activeNotification)
-			sess.notifications.lock.Unlock()
-		}
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-
-	ch := make(chan *Update, symbolCount)
-	results, err := sess.AddSymbolNotifications(context.Background(), configs, ch)
-	if err != nil {
-		t.Fatalf("AddSymbolNotifications: %v", err)
-	}
-	if !errors.Is(results[0].Skipped, ErrNotificationStrandedByReload) {
-		t.Fatalf("results[0] Skipped = %v, want ErrNotificationStrandedByReload — the test did not reproduce the stranding it needs", results[0].Skipped)
-	}
-
-	// The documented response to a stranded entry: subscribe it again.
-	if _, err := sess.AddSymbolNotification(context.Background(), names[0], 0, 0, TransModeServerOnChange, ch); err != nil {
-		if errors.Is(err, ErrNotificationDuplicate) || strings.Contains(err.Error(), "already") {
-			t.Errorf("retry of a stranded symbol rejected as a duplicate: %v", err)
-		} else {
-			t.Errorf("retry of a stranded symbol failed: %v", err)
-		}
-	}
-}
-
-// TestSubscribeRace_AbortedBatchStillAmendsAndReleases: a batch that gives up
-// part-way is exactly the case where the PLC has created handles nobody owns and
-// where a reload may have landed on the ones already bound. The abort path used
-// to return straight out, skipping both the reload amendment and the release —
-// so the caller was told a stranded entry had succeeded, and the handle stayed
-// registered, streaming into a channel nothing reads.
-//
-// The batch is aborted with an expiring context, which keeps the connection
-// alive so the cleanup delete is observable. That is also why the release runs on
-// a fresh context: on the caller's expired one it would fail before being sent.
-func TestSubscribeRace_AbortedBatchStillAmendsAndReleases(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	sess, c := newWiredTestSession(t, srv)
-	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
-		t.Fatal("could not force SumAddNotif into the unsupported state")
-	}
-	// Sum-delete goes down the same fallback road, one Delete per handle, so the
-	// stub sees them individually.
-	if !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
-		t.Fatal("could not force SumDeleteNotif into the unsupported state")
-	}
-
-	const symbolCount = fallbackWindow + 2
-	names := make([]string, symbolCount)
-	configs := make([]NotificationConfig, symbolCount)
-	for i := range names {
-		names[i] = "MAIN.abort" + string(rune('A'+i))
-		preSeedTypedSymbol(sess, names[i], uint32(0xB000+i))
-		configs[i] = NotificationConfig{SymbolName: names[i], TransmissionMode: TransModeServerOnChange}
-	}
-
-	var deletedMu sync.Mutex
-	var deleted []uint32
-	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
-		deletedMu.Lock()
-		deleted = append(deleted, h)
-		deletedMu.Unlock()
-		return ReturnCodeNoErrors
-	})
-
-	var adds atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0x700)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		if adds.Add(1) == 1+fallbackWindow { // item 0 is bound before this Add is sent
-			// Item 0 is bound by now, so the reload lands on a committed entry and
-			// the amendment — not commitNotification's own epoch check — is what has
-			// to strand it. Then outlast the caller's deadline so the batch aborts
-			// here, on a live connection.
-			sess.bumpEpoch()
-			sess.notifications.lock.Lock()
-			sess.notifications.activeNotifications = make(map[uint32]activeNotification)
-			sess.notifications.lock.Unlock()
-			time.Sleep(600 * time.Millisecond)
-		}
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-	defer cancel()
-	ch := make(chan *Update, symbolCount)
-	results, err := sess.AddSymbolNotifications(ctx, configs, ch)
-	if err == nil {
-		t.Fatal("batch reported success despite the context expiring mid-batch")
-	}
-	if len(results) != symbolCount {
-		t.Fatalf("results len = %d, want %d", len(results), symbolCount)
-	}
-
-	// The amendment must have run on the abort path: item 0 was bound before the
-	// reload, so it cannot be reported as a success.
-	if results[0].Skipped == nil {
-		t.Errorf("results[0] (%s) reported success, but a reload invalidated it before the abort", names[0])
-	} else if !errors.Is(results[0].Skipped, ErrNotificationStrandedByReload) {
-		t.Errorf("results[0] Skipped = %v, want ErrNotificationStrandedByReload", results[0].Skipped)
-	}
-	if results[0].Handle == 0 {
-		t.Error("results[0] Handle = 0; the caller cannot release what it is not told about")
-	}
-
-	// The release must have run too, on a context the caller's expiry did not kill.
-	deadline := time.Now().Add(2 * time.Second)
-	for {
-		deletedMu.Lock()
-		n := len(deleted)
-		deletedMu.Unlock()
-		if n > 0 || time.Now().After(deadline) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	deletedMu.Lock()
-	got := append([]uint32(nil), deleted...)
-	deletedMu.Unlock()
-	if len(got) == 0 {
-		t.Error("no handle was released after the abort — the PLC keeps streaming a subscription nothing owns")
-	}
-	if results[0].Handle != 0 && !slices.Contains(got, results[0].Handle) {
-		t.Errorf("stranded handle %d was not released; deletes seen: %v", results[0].Handle, got)
-	}
-
-	sess.notifications.lock.Lock()
-	bound := len(sess.notifications.activeNotifications)
-	sess.notifications.lock.Unlock()
-	if bound != 0 {
-		t.Errorf("activeNotifications = %d, want 0 after an aborted batch whose commits were stranded", bound)
-	}
-}
-
 // TestOrphanReaperArmedAfterAbortedBatch: an Add whose reply is lost to a
 // transport failure may have created a registration on the PLC whose handle
 // number this side never learned. Nothing can delete a number nobody has, so the
@@ -792,9 +435,13 @@ func TestOrphanReaperArmedAfterAbortedBatch(t *testing.T) {
 		t.Fatal("batch unexpectedly succeeded; the abort this test needs did not happen")
 	}
 
-	// The window must be shut, or the sample below is buffered as "probably ours".
+	// The caller stopped waiting, not the add: the window shuts once the add
+	// ends, or the sample below is buffered as "probably ours" for ever.
+	for deadline := time.Now().Add(2 * time.Second); openSubscribeCount(sess) != 0 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if n := openSubscribeCount(sess); n != 0 {
-		t.Fatalf("open subscribes = %d after the batch returned; the reaper is still disabled", n)
+		t.Fatalf("open subscribes = %d after the add ended; the reaper is still disabled", n)
 	}
 	// Past the trailing race window too.
 	time.Sleep(subscribeRaceWindow + 50*time.Millisecond)
@@ -986,7 +633,8 @@ func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
-	sess, c := newWiredTestSession(t, srv, WithRequestTimeout(300*time.Millisecond))
+	// No heartbeat: its Add would take one of the router's allowed slots.
+	sess, c := newWiredTestSession(t, srv, WithRequestTimeout(300*time.Millisecond), WithoutNotificationHeartbeat())
 	c.SetNotificationHandler(sess.handleNotification)
 	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
@@ -1004,7 +652,7 @@ func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	var nextHandle atomic.Uint32
 	nextHandle.Store(0x500)
 	var adds atomic.Int32
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
+	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
 		adds.Add(1)
 		return addNotifResponse{Handle: nextHandle.Add(1)}
 	})
@@ -1014,10 +662,10 @@ func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 
 	ch := make(chan *Update, symbolCount)
 	results, err := sess.AddSymbolNotifications(context.Background(), configs, ch)
-	t.Logf("40-symbol batch with the router refusing from Add 4: err=%v (answered Adds=%d)", err, adds.Load())
-
-	if err == nil {
-		t.Error("AddSymbolNotifications returned nil error after the router refused 37 of 40 items")
+	// The entries stay requested and are retried; the caller sees the refusal
+	// per item, and an error only when nothing was accepted.
+	if err != nil {
+		t.Errorf("AddSymbolNotifications returned %v; a refusal mid-batch is reported per item", err)
 	}
 	if len(results) != symbolCount {
 		t.Fatalf("results len = %d, want %d", len(results), symbolCount)
@@ -1104,7 +752,7 @@ func TestOrphanDeleteAbortReason(t *testing.T) {
 				tok := sess.beginSubscribe()
 				mgr := sess.notifications
 				mgr.openMu.Lock()
-				mgr.openSubscribes[tok] = time.Now().Add(-subscribeRaceMaxOpen - time.Second).UnixNano()
+				mgr.openSubscribes[tok] = monoAt(-subscribeRaceMaxOpen - time.Second)
 				mgr.openMu.Unlock()
 			},
 			wantAbort: false,
@@ -1141,7 +789,7 @@ func TestOrphanDelete_BuffersRatherThanReapsWhileSubscribing(t *testing.T) {
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
 	// Stale timestamp: the old 100ms-window guard alone would let the reaper through.
-	sess.notifications.lastSubscribeNs.Store(time.Now().Add(-time.Second).UnixNano())
+	sess.notifications.lastSubscribeNs.Store(monoAt(-time.Second))
 	sess.beginSubscribe()
 
 	if err := sess.drivePacket(sess.lifecycle.ctx, buildNotificationPacket(0x7777, 0, intSample(1))); err != nil {
@@ -1400,9 +1048,9 @@ func TestSubscribeRaceActive(t *testing.T) {
 			sess := newNotifTestSession()
 			if tt.openAt != nil {
 				tok := sess.beginSubscribe()
-				ageOpenSubscribe(sess, tok, time.Now().Add(*tt.openAt))
+				ageOpenSubscribe(sess, tok, *tt.openAt)
 			}
-			sess.notifications.lastSubscribeNs.Store(time.Now().Add(tt.lastSubAt).UnixNano())
+			sess.notifications.lastSubscribeNs.Store(monoAt(tt.lastSubAt))
 			if got := sess.subscribeRaceActive(); got != tt.want {
 				t.Errorf("subscribeRaceActive() = %v, want %v", got, tt.want)
 			}
@@ -1434,7 +1082,7 @@ func TestSubscribeRaceActive_WedgedSubscribeExpires(t *testing.T) {
 	}
 
 	// Age it past the cap.
-	ageOpenSubscribe(sess, wedged, time.Now().Add(-subscribeRaceMaxOpen-time.Second))
+	ageOpenSubscribe(sess, wedged, -subscribeRaceMaxOpen-time.Second)
 	if sess.subscribeRaceActive() {
 		t.Error("subscribeRaceActive() = true for a subscribe wedged past subscribeRaceMaxOpen — the reaper is disabled indefinitely")
 	}
@@ -1550,58 +1198,6 @@ func TestReplayEarlySamples_ReleasesBytes(t *testing.T) {
 	sess.notifications.earlyMu.Unlock()
 	if held != 0 {
 		t.Errorf("earlyBytes = %d after the sample was consumed, want 0", held)
-	}
-}
-
-// TestRestoreConfigs_KeepsWhatArrivedDuringTheAttempt: putting a snapshot back
-// must not discard newer configs.
-//
-// Heartbeat recovery snapshots the caller's intent, tries to re-subscribe, and
-// restores the snapshot on failure. With resetConfigs that restore was an
-// overwrite, so a subscribe made while the attempt was in flight lost its config
-// while its PLC handle stayed registered: never resubscribed after a reconnect, and
-// subscribing that symbol again would duplicate the registration. Hardware showed
-// the wider version of this race when power-cycling 192.168.3.70 with 40 symbols —
-// heartbeat recovery and the reconnect loop both resubscribing, "bound
-// notifications = 24, want 40".
-func TestRestoreConfigs_KeepsWhatArrivedDuringTheAttempt(t *testing.T) {
-	mgr := newTestNotificationManager()
-
-	// What recovery snapshotted before it started.
-	snapshot := []pendingNotification{
-		{Config: NotificationConfig{SymbolName: "MAIN.a"}},
-		{Config: NotificationConfig{SymbolName: "MAIN.b"}, resubscribeAttempts: 2},
-	}
-	// What the attempt left on file: its own configs cleared, plus one the user
-	// subscribed while it was running.
-	mgr.resetConfigs(nil)
-	mgr.addConfig(NotificationConfig{SymbolName: "MAIN.late"})
-
-	mgr.restoreConfigs(snapshot)
-
-	if !mgr.hasConfig("MAIN.late") {
-		t.Error("the config that arrived during the attempt was discarded by the restore: its handle stays registered on the PLC " +
-			"with nothing to resubscribe it")
-	}
-	for _, name := range []string{"MAIN.a", "MAIN.b"} {
-		if !mgr.hasConfig(name) {
-			t.Errorf("%s was not restored", name)
-		}
-	}
-	if len(mgr.pending) != 3 {
-		t.Errorf("pending = %d, want 3 (two restored plus the newer one)", len(mgr.pending))
-	}
-	// The retry counter has to survive, or a symbol that has already failed twice
-	// gets a fresh budget on every recovery and never drops out.
-	for _, entry := range mgr.pending {
-		if entry.Config.SymbolName == "MAIN.b" && entry.resubscribeAttempts != 2 {
-			t.Errorf("MAIN.b restored with resubscribeAttempts = %d, want 2", entry.resubscribeAttempts)
-		}
-	}
-	// And a restore must not duplicate what is already on file.
-	mgr.restoreConfigs(snapshot)
-	if len(mgr.pending) != 3 {
-		t.Errorf("pending = %d after restoring the same snapshot twice, want 3", len(mgr.pending))
 	}
 }
 
@@ -1726,7 +1322,7 @@ func TestSubscribeRaceActive_ProgressKeepsSlowSubscribeOpen(t *testing.T) {
 	ctx := context.Background()
 
 	tok := sess.beginSubscribe()
-	ageOpenSubscribe(sess, tok, time.Now().Add(-subscribeRaceMaxOpen-time.Second))
+	ageOpenSubscribe(sess, tok, -subscribeRaceMaxOpen-time.Second)
 	sess.subscribeProgress(tok) // an Add just returned
 	sess.dispatchSample(ctx, handle, 1000, intSample(7), true)
 

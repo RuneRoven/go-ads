@@ -17,7 +17,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "integration tests not run:", err)
 		os.Exit(2)
 	}
-	os.Exit(m.Run())
+	os.Exit(runWithLogCheck(m))
 }
 
 // checkOutboundIP compares the source address the OS picks for ADS_PLC_IP with

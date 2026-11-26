@@ -3,6 +3,7 @@ package ads
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"testing"
 	"time"
 )
@@ -111,6 +112,36 @@ func TestAutoReload_FallbackKeepsOnDemandDiscovery(t *testing.T) {
 	}
 }
 
+// A full reload releases the old handles on the PLC before it adds again, so
+// no subscription is carried twice.
+func TestAutoReload_DeletesOldHandlesBeforeResubscribe(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.a", "MAIN.b")
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat(), WithSymbolVersionStrategy(SymbolVersionAutoReload))
+	ch := make(chan *Update, 8)
+	old := make([]uint32, 0, 2)
+	for _, n := range []string{"MAIN.a", "MAIN.b"} {
+		h, err := sess.AddSymbolNotification(context.Background(), n, 0, 10*time.Millisecond, TransModeServerCycle, ch)
+		if err != nil {
+			t.Fatalf("subscribe %s: %v", n, err)
+		}
+		old = append(old, h)
+	}
+
+	if err := sess.reloadSymbolsAndResubscribe(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+
+	f.mu.Lock()
+	dels := slices.Clone(f.dels)
+	f.mu.Unlock()
+	slices.Sort(dels)
+	if !slices.Equal(dels, old) {
+		t.Errorf("deleted %v, want the old handles %v", dels, old)
+	}
+}
+
 // subscribeAB subscribes MAIN.a, changed on the PLC, and MAIN.b, unchanged,
 // and forgets those adds.
 func subscribeAB(t *testing.T, sess *Session, f *fakeCounterPLC) {
@@ -163,8 +194,11 @@ func TestAutoReload_WaitsForRun(t *testing.T) {
 	sess.recordRuntimeState(ADSStateRun)
 	time.Sleep(50 * time.Millisecond)
 	waitReloadDone(t, sess)
-	if l := readdedLengths(f); len(l) != 1 || l[0] != 4 {
-		t.Errorf("re-added lengths %v after RUN, want a once with 4 bytes", l)
+	// Back in RUN every subscription is suspect, so b is added again too; a
+	// must arrive with its new length.
+	l := readdedLengths(f)
+	if len(l) == 0 || slices.Contains(l, 2) {
+		t.Errorf("re-added lengths %v after RUN, want a with its new 4 bytes", l)
 	}
 }
 
@@ -268,5 +302,98 @@ func TestRefreshSymbols_KeepsSubscribedHandles(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 	if r := f.plc.releasedHandles(); len(r) != 0 {
 		t.Errorf("released %x, want none: both are subscribed", r)
+	}
+}
+
+// Each full reload reports itself; a failed one carries the error.
+func TestEvent_SymbolsReloaded(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.a")
+	got := &eventLog{}
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat(), WithOnEvent(got.add))
+	subscribeOnCounter(t, sess, f, "MAIN.a")
+
+	if err := sess.reloadSymbolsAndResubscribe(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	sess.cache.lock.Lock()
+	sess.cache.symbolsFullyLoaded = true // a full upload, which the fake does not serve
+	sess.cache.lock.Unlock()
+	if err := sess.reloadSymbolsAndResubscribe(); err == nil {
+		t.Fatal("a full reload the fake cannot serve succeeded")
+	}
+	waitUntil(t, 2*time.Second, "two reload events", func() bool { return countEvents(got, EventSymbolsReloaded) == 2 })
+	if ev := firstEvent(got, EventSymbolsReloaded); ev.Err != nil {
+		t.Errorf("successful reload reported %v", ev.Err)
+	}
+	if ev := lastEvent(got, EventSymbolsReloaded); ev.Err == nil {
+		t.Error("failed reload reported no error")
+	}
+}
+
+// A reload that arrives while a pass is adding runs once after it, so no
+// subscription is added twice (R-CACHE-024).
+func TestAutoReload_DuringPassRunsOnceAfter(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.a", "MAIN.b", "MAIN.c")
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
+	ch := subscribeOnCounter(t, sess, f, "MAIN.a", "MAIN.b")
+	srv.delayBefore(CommandIDAddDeviceNotification, 0, 200*time.Millisecond)
+
+	added := make(chan error, 1)
+	go func() {
+		_, err := sess.AddSymbolNotification(context.Background(), "MAIN.c", 0, 10*time.Millisecond, TransModeServerCycle, ch)
+		added <- err
+	}()
+	time.Sleep(50 * time.Millisecond) // c's add is on the wire
+	if err := sess.reloadSymbolsAndResubscribe(); err != nil {
+		t.Fatalf("reload: %v", err)
+	}
+	if err := <-added; err != nil {
+		t.Errorf("add of c during the reload: %v", err)
+	}
+	time.Sleep(300 * time.Millisecond)
+
+	// c was added with a symbol from before the reload, so it may be added again.
+	for _, n := range []string{"MAIN.a", "MAIN.b"} {
+		if got := f.addsAt(f.plc.handleFor(n)); got != 1 {
+			t.Errorf("%s added %d times, want once", n, got)
+		}
+	}
+	sess.notifications.lock.Lock()
+	live := len(sess.notifications.activeNotifications)
+	sess.notifications.lock.Unlock()
+	if live != 3 || sess.subsRequested.Load() != 3 {
+		t.Errorf("live %d, requested %d after the reload, want 3 each", live, sess.subsRequested.Load())
+	}
+}
+
+// A symbol handle replaced by a cache swap is not released while a pass in
+// flight may still subscribe with it: releasing it would end that subscription.
+func TestRetiredHandles_WaitForAPassInFlight(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.a")
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
+	f.seedAt(sess, "MAIN.a", "DINT", 4)
+	sess.cache.lock.Lock()
+	old := sess.cache.symbols[symbolKey("MAIN.a")]
+	sess.cache.lock.Unlock()
+	srv.delayBefore(CommandIDAddDeviceNotification, 0, 300*time.Millisecond)
+
+	added := make(chan struct{})
+	go func() {
+		defer close(added)
+		_, _ = sess.AddSymbolNotification(context.Background(), "MAIN.a", 0, 10*time.Millisecond, TransModeServerCycle, make(chan *Update, 8))
+	}()
+	time.Sleep(50 * time.Millisecond)
+	sess.releaseRetiredHandles(sess.client.Load(), []retiredHandle{{handle: old.Handle, sym: old}})
+	<-added
+	time.Sleep(100 * time.Millisecond)
+
+	if slices.Contains(f.plc.releasedHandles(), old.Handle) {
+		t.Errorf("handle %d of a symbol being subscribed was released", old.Handle)
 	}
 }

@@ -955,7 +955,7 @@ func newWiredTestSession(t *testing.T, srv *scriptableServer, opts ...SessionOpt
 	sess := &Session{
 		tx:            c.tx,
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), configsByKey: make(map[string]struct{}), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 		lifecycle:     &sessionLifecycle{closedCh: make(chan struct{})},
 		logger:        getDefaultLogger(),
 	}
@@ -980,7 +980,14 @@ func newWiredTestSession(t *testing.T, srv *scriptableServer, opts ...SessionOpt
 	}
 	t.Cleanup(func() {
 		sess.markClosed() // see the note above the Client cleanup
+		sess.lifecycle.shutdown()
 		sess.heartbeatWG.Wait()
+		sess.shellWG.Wait()
 	})
+	// As Connect does: subscriptions are accepted once a restore ran. A test that
+	// changes heartbeat fields afterwards restores again to apply them.
+	if err := sess.restoreSubscriptions(); err != nil {
+		t.Fatalf("restore subscriptions: %v", err)
+	}
 	return sess, c
 }

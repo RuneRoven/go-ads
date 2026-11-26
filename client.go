@@ -126,7 +126,6 @@ func (c *Client) localPort() int {
 // expected RST during a cold-start probe is not an ERROR; tests pin both.
 func (c *Client) logDropVerdict(err error) {
 	attrs := []any{
-		"error", err,
 		"localPort", c.localPort(),
 		"framesPrimary", c.framesPrimary.Load(),
 		"framesPeer", c.framesPeer.Load(),
@@ -135,7 +134,7 @@ func (c *Client) logDropVerdict(err error) {
 		attrs = append(attrs, up)
 	}
 	if c.wasEstablished() {
-		c.logger.Log(c.ctx, c.transportFaultLevel(),
+		logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPDroppedEstablished, err,
 			"PLC dropped an established connection, transport down",
 			append(attrs,
 				"hint", establishedDropHint(),
@@ -145,7 +144,7 @@ func (c *Client) logDropVerdict(err error) {
 		return
 	}
 	if isLikelyMissingRoute(err) {
-		c.logger.Log(c.ctx, c.transportFaultLevel(), "PLC closed connection, transport down",
+		logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeRouteNotServed, err, "PLC closed connection, transport down",
 			append(attrs,
 				"hint", resetAfterConnectHint(c.sourceAddr(), c.target),
 				"sourceNetID", c.sourceAddr().NetIDString(),
@@ -153,7 +152,7 @@ func (c *Client) logDropVerdict(err error) {
 				"targetPort", c.target.Port)...)
 		return
 	}
-	c.logger.Log(c.ctx, c.transportFaultLevel(), "listen read error, transport down", attrs...)
+	logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, "listen read error, transport down", attrs...)
 }
 
 // establishedDropHint explains a reset that arrives on a connection which had
@@ -212,7 +211,6 @@ type Client struct {
 
 	requestTimeout time.Duration
 	logger         *slog.Logger
-	repeats        *repeatLog // shared with the Session; nil on a raw Client
 
 	tx *transport
 
@@ -249,8 +247,9 @@ type Client struct {
 	framesPrimary atomic.Uint64
 	framesPeer    atomic.Uint64
 
-	// Last "router mailbox full" warning, so an overloaded PLC logs once per interval.
-	mailboxWarnNs atomic.Int64
+	// gate spaces the mailbox-full and queue-overflow warnings: an overloaded PLC
+	// logs once per interval.
+	gate logGate
 
 	// When this connection was established, for the uptime on a drop. Set in the
 	// literal before publishing and never written again -- readFrames reads it from
@@ -334,7 +333,7 @@ func Dial(
 		target:         target,
 		source:         source,
 		requestTimeout: requestTimeout,
-		logger:         slog.Default(),
+		logger:         getDefaultLogger(),
 		dropped:        make(chan struct{}),
 		tx: &transport{
 			sendChannel:    make(chan []byte),
@@ -356,7 +355,7 @@ func Dial(
 	)
 	if err != nil {
 		c.cancel()
-		return nil, fmt.Errorf("ads: dial %s:%d: %w", ip, port, err)
+		return nil, newError(CodeTCPDialFailed, "Dial", fmt.Errorf("%s:%d: %w", ip, port, err))
 	}
 	c.tx.connection = tcpConn
 	configureKeepAlive(tcpConn)
@@ -468,8 +467,8 @@ func (c *Client) endHandshake() {
 	// folded into it by the Add, and this cannot recover that. The branch is only
 	// reachable via a begin/end imbalance, which is a programming error, so say so
 	// once instead of silently repairing it forever.
-	c.logger.Warn("endHandshake without a matching beginHandshake; clamping",
-		"count", c.handshaking.Load())
+	logCode(c.ctx, c.logger, slog.LevelWarn, CodeSessionHandshakeUnbalanced, nil,
+		"endHandshake without a matching beginHandshake; clamping", "count", c.handshaking.Load())
 	for {
 		n := c.handshaking.Load()
 		if n >= 0 {
@@ -482,7 +481,7 @@ func (c *Client) endHandshake() {
 }
 
 // transportFaultLevel returns the level for a transport fault: Debug during a
-// handshake, Error otherwise. Use it for every TRANSPORT fault, all of which are
+// handshake, Warn otherwise (a reconnect handles it). Use it for every TRANSPORT fault, all of which are
 // expected states of the probe -> register -> redial cold start. Do NOT use it for
 // protocol or programming faults -- a handshake never produces those, and demoting
 // them would hide corruption.
@@ -490,7 +489,7 @@ func (c *Client) transportFaultLevel() slog.Level {
 	if c.handshaking.Load() > 0 {
 		return slog.LevelDebug
 	}
-	return slog.LevelError
+	return slog.LevelWarn
 }
 
 func (c *Client) callOnDrop() {
@@ -641,14 +640,14 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 		}
 		var tcpHeader amsTCPHeader
 		if err := binary.Read(bytes.NewReader(hdrBytes[:]), binary.LittleEndian, &tcpHeader); err != nil {
-			c.logger.Error("listen header decode error, transport down", "error", err, "primary", primary)
+			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, err, "listen header decode error, transport down", "primary", primary)
 			if primary {
 				c.callOnDrop()
 			}
 			return
 		}
 		if tcpHeader.Length > maxAMSPacket {
-			c.logger.Error("AMS packet length exceeds sanity limit, transport down",
+			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "AMS packet length exceeds sanity limit, transport down",
 				"length", tcpHeader.Length, "primary", primary)
 			if primary {
 				c.callOnDrop()
@@ -671,7 +670,7 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 				c.logger.Debug("inbound PLC connection failed mid-frame", "error", err)
 				return
 			}
-			c.logger.Log(c.ctx, c.transportFaultLevel(), "listen body read error, transport down", "error", err)
+			logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, "listen body read error, transport down")
 			c.callOnDrop()
 			return
 		}
@@ -696,8 +695,8 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 			case <-c.ctx.Done():
 				return
 			default:
-				c.logger.Warn("notification queue full, dropping inbound notification frame (PLC overrun or slow handler)",
-					"queue_size", notifQueueSize, "packet_bytes", len(data))
+				c.queueOverflow(CodeQueueNotifOverflow, "notification queue full, dropping inbound notification frames (PLC overrun or slow handler)",
+					"queue_size", notifQueueSize)
 			}
 		default:
 			select {
@@ -705,10 +704,8 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 			case <-c.ctx.Done():
 				return
 			default:
-				c.logger.Warn("recvQueue full, dropping inbound packet (PLC overrun or slow handler)",
-					"queue_size", recvQueueSize,
-					"workers", recvWorkerCount,
-					"packet_bytes", len(data))
+				c.queueOverflow(CodeQueueRecvOverflow, "recvQueue full, dropping inbound packets (PLC overrun or slow handler)",
+					"queue_size", recvQueueSize, "workers", recvWorkerCount)
 			}
 		}
 	}
@@ -761,11 +758,11 @@ func (c *Client) notifWorker() {
 			return
 		case data := <-c.tx.notifQueue:
 			if len(data) < 32 || int(binary.LittleEndian.Uint32(data[20:24])) != len(data)-32 {
-				c.logger.Error("malformed notification frame", "bytes", len(data))
+				logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "malformed notification frame", "bytes", len(data))
 				continue
 			}
 			if err := decodeNotification(data[32:], route); err != nil {
-				c.logger.Error("device notification decode failed", "error", err)
+				logCode(c.ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "device notification decode failed")
 			}
 		}
 	}
@@ -789,25 +786,26 @@ func (c *Client) recvWorker() {
 func (c *Client) handleReceive(ctx context.Context, data []byte) {
 	c.logger.Log(context.Background(), LevelTrace, "in read")
 	if len(data) < 32 {
-		c.logger.Error("header too short")
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "header too short", "bytes", len(data))
 		return
 	}
 	buff := bytes.NewBuffer(data)
 	header := AMSHeader{}
 	if err := binary.Read(buff, binary.LittleEndian, &header); err != nil {
-		c.logger.Error("Error parsing header", "error", err)
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, err, "Error parsing header")
 		return
 	}
 	c.logger.Log(context.Background(), LevelTrace, "header info", "header", header)
 	adsData := data[32:]
 	if len(adsData) != int(header.Length) {
-		c.logger.Error("Error parsing body")
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "Error parsing body",
+			"declared", header.Length, "bytes", len(adsData))
 		return
 	}
 	switch header.Command {
 	case CommandIDDeviceNotification:
 		if err := c.deviceNotification(ctx, adsData); err != nil {
-			c.logger.Error("device notification decode failed", "error", err)
+			logCode(ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "device notification decode failed")
 		}
 	default:
 		c.logger.Log(context.Background(), LevelTrace, "default receive")
@@ -862,24 +860,24 @@ func (c *Client) transmitWorker() {
 			// write that cannot drain in the time a caller waits for its reply is
 			// not going to.
 			if err := conn.SetWriteDeadline(time.Now().Add(c.requestTimeout)); err != nil {
-				c.logger.Log(c.ctx, c.transportFaultLevel(), "error setting the write deadline, transport down", "error", err)
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error setting the write deadline, transport down")
 				c.callOnDrop()
 				return
 			}
 			if _, err := writer.Write(data); err != nil {
-				c.logger.Log(c.ctx, c.transportFaultLevel(), "error sending data on conn, transport down", "error", err)
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error sending data on conn, transport down")
 				c.callOnDrop()
 				return
 			}
 			if err := writer.Flush(); err != nil {
-				c.logger.Log(c.ctx, c.transportFaultLevel(), "error flushing data on conn, transport down", "error", err)
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error flushing data on conn, transport down")
 				c.callOnDrop()
 				return
 			}
 			// Cleared so an idle socket is never judged by a stale deadline: the
 			// next write sets its own.
 			if err := conn.SetWriteDeadline(time.Time{}); err != nil {
-				c.logger.Log(c.ctx, c.transportFaultLevel(), "error clearing the write deadline, transport down", "error", err)
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error clearing the write deadline, transport down")
 				c.callOnDrop()
 				return
 			}
@@ -954,20 +952,19 @@ func (c *Client) send(data []byte) ([]byte, error) {
 	defer cancel()
 	select {
 	case <-ctx.Done():
-		return nil, fmt.Errorf("send aborted, context canceled: %w", ctx.Err())
+		return nil, requestAborted(ctx.Err())
 	case <-dropped:
-		return nil, ErrTransportClosed
+		return nil, transportClosed()
 	case sendCh <- data:
 	}
 	select {
 	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			err := fmt.Errorf("request aborted, deadline exceeded: %w", ctx.Err())
-			c.logger.Log(ctx, c.transportFaultLevel(), "send aborted due to timeout", "error", err)
+		err := requestAborted(ctx.Err())
+		if errors.Is(err, CodeRequestTimeout) {
+			logCode(ctx, c.logger, c.transportFaultLevel(), CodeRequestTimeout, ctx.Err(), "send aborted due to timeout")
 			return nil, err
 		}
-		err := fmt.Errorf("request aborted, shutdown initiated: %w", ctx.Err())
-		c.logger.Log(ctx, c.transportFaultLevel(), "send aborted due to shutdown", "error", err)
+		c.logger.Debug("send aborted due to shutdown", "error", err)
 		return nil, err
 	case <-dropped:
 		grace := time.NewTimer(droppedResponseGrace)
@@ -976,9 +973,9 @@ func (c *Client) send(data []byte) ([]byte, error) {
 		case response := <-sysCh:
 			return response, nil
 		case <-grace.C:
-			return nil, ErrTransportClosed
+			return nil, transportClosed()
 		case <-ctx.Done():
-			return nil, ErrTransportClosed
+			return nil, transportClosed()
 		}
 	case response := <-sysCh:
 		return response, nil
@@ -998,7 +995,7 @@ func (c *Client) sendRequest(ctx context.Context, command CommandID, data []byte
 // another port on the same device (the system service) over this one connection.
 func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command CommandID, data []byte) ([]byte, error) {
 	if c.tx.disconnected.Load() {
-		return nil, ErrTransportClosed
+		return nil, transportClosed()
 	}
 	c.tx.activeRequestLock.Lock()
 	id := c.tx.currentRequest.Add(1)
@@ -1015,7 +1012,8 @@ func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command C
 
 	pack, err := c.encodeTo(target, command, data, id)
 	if err != nil {
-		c.logger.Error("Error during sendRequest encode", "error", err)
+		err = newError(CodeFrameEncodeFailed, "", err)
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameEncodeFailed, err, "Error during sendRequest encode")
 		return nil, err
 	}
 	c.tx.chanMu.RLock()
@@ -1032,24 +1030,14 @@ func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command C
 	defer cancel()
 	select {
 	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			c.logger.Log(ctx, c.transportFaultLevel(), "sendRequest aborted due to timeout")
-		} else {
-			c.logger.Info("sendRequest aborted due to shutdown")
-		}
-		return nil, ctx.Err()
+		return nil, c.requestAbortedLog(ctx)
 	case <-dropped:
-		return nil, ErrTransportClosed
+		return nil, transportClosed()
 	case sendCh <- pack:
 	}
 	select {
 	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			c.logger.Log(ctx, c.transportFaultLevel(), "sendRequest aborted due to timeout")
-		} else {
-			c.logger.Info("sendRequest aborted due to shutdown")
-		}
-		return nil, ctx.Err()
+		return nil, c.requestAbortedLog(ctx)
 	case <-dropped:
 		// The transport died while this request was in flight. Give a reply that
 		// is already in the receive pipeline a bounded moment to land before
@@ -1060,9 +1048,9 @@ func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command C
 		case reply := <-responseCh:
 			return reply.payload()
 		case <-grace.C:
-			return nil, ErrTransportClosed
+			return nil, transportClosed()
 		case <-ctx.Done():
-			return nil, ErrTransportClosed
+			return nil, transportClosed()
 		}
 	case reply := <-responseCh:
 		c.noteRouterReply(reply.amsErr)
@@ -1079,13 +1067,35 @@ func (c *Client) noteRouterReply(code ReturnCode) {
 	if code != ReturnCodeGlobalInsertMailboxError && code != ReturnCodeRouterMailboxFull {
 		return
 	}
-	if !reportNow(&c.mailboxWarnNs, mailboxWarnInterval) {
+	if ok, _ := c.gate.every("mailbox", mailboxWarnInterval, time.Now()); !ok {
 		return
 	}
-	c.logger.Warn("the PLC's AMS router mailbox is full and refused a request; the PLC is not keeping up",
-		"code", code,
+	logCode(c.ctx, c.logger, slog.LevelWarn, CodeRouterMailboxFull, code,
+		"the PLC's AMS router mailbox is full and refused a request; the PLC is not keeping up",
 		"detail", "usually too many notifications or too short cycle times for this CPU; "+
 			"on small PLCs the router may stay full until the runtime restarts")
+}
+
+// requestAbortedLog is requestAborted for a request in flight: a timeout is a
+// transport fault, a cancel is the caller's or Close's and logs at Info.
+func (c *Client) requestAbortedLog(ctx context.Context) error {
+	err := requestAborted(ctx.Err())
+	if errors.Is(err, CodeRequestTimeout) {
+		logCode(ctx, c.logger, c.transportFaultLevel(), CodeRequestTimeout, ctx.Err(), "sendRequest aborted due to timeout")
+		return err
+	}
+	c.logger.Info("sendRequest aborted due to shutdown")
+	return err
+}
+
+// queueOverflow warns about a full inbound queue at most once per interval:
+// the frames it reports can arrive thousands a second.
+func (c *Client) queueOverflow(code Code, msg string, args ...any) {
+	ok, held := c.gate.every(string(code), mailboxWarnInterval, time.Now())
+	if !ok {
+		return
+	}
+	logCode(c.ctx, c.logger, slog.LevelWarn, code, nil, msg, append(args, "heldBack", held)...)
 }
 
 func (c *Client) dispatchNotification(ctx context.Context, handle uint32, ts uint64, content []byte) {

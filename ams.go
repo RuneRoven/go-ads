@@ -87,12 +87,12 @@ func EncodeAMSHeader(h AMSHeader) []byte {
 func ParseNetID(source string) (result [6]byte, err error) {
 	parts := strings.Split(source, ".")
 	if len(parts) != 6 {
-		return result, fmt.Errorf("invalid NetID %q: expected 6 dot-separated parts, got %d", source, len(parts))
+		return result, invalidArg("invalid NetID %q: expected 6 dot-separated parts, got %d", source, len(parts))
 	}
 	for i, a := range parts {
 		value, e := strconv.ParseUint(a, 10, 8)
 		if e != nil {
-			return result, fmt.Errorf("invalid NetID %q: part %d (%q): %w", source, i, a, e)
+			return result, invalidArg("invalid NetID %q: part %d (%q): %w", source, i, a, e)
 		}
 		result[i] = byte(value)
 	}
@@ -172,7 +172,6 @@ func (c *Client) encodeTo(target AMSAddress, command CommandID, data []byte, inv
 		return nil, err
 	}
 	if err := binary.Write(buff, binary.LittleEndian, data); err != nil {
-		c.logger.Error("binary.Write failed", "error", err)
 		return nil, err
 	}
 	c.logger.Log(context.Background(), LevelTrace, "data to transmit", "data", data)

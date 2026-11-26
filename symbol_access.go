@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -16,12 +17,12 @@ func (sess *Session) WriteToSymbol(ctx context.Context, symbolName string, value
 	if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
 		return err
 	}
-	return sess.writeToSymbolRetry(ctx, symbolName, value, 1)
+	return sess.writeToSymbol(ctx, symbolName, value)
 }
 
-func (sess *Session) writeToSymbolRetry(ctx context.Context, symbolName string, value string, retriesLeft int) error {
-	gen := sess.epoch()
-
+// writeToSymbol sends the write once: a failed write may already be applied,
+// so only the caller can decide whether repeating it is safe.
+func (sess *Session) writeToSymbol(ctx context.Context, symbolName string, value string) error {
 	symbol, err := sess.getSymbol(ctx, symbolName)
 	if err != nil {
 		return fmt.Errorf("write to %q: %w", symbolName, err)
@@ -34,7 +35,7 @@ func (sess *Session) writeToSymbolRetry(ctx context.Context, symbolName string, 
 	data, err := symbol.writeToNode(value, sess.cache.datatypes)
 	sess.cache.lock.Unlock()
 	if err != nil {
-		return fmt.Errorf("write to %q: serialization failed: %w", symbolName, err)
+		return newError(CodeValueUnserializable, "WriteToSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
 
 	// Network I/O without lock
@@ -45,18 +46,13 @@ func (sess *Session) writeToSymbolRetry(ctx context.Context, symbolName string, 
 		if errors.As(err, &rc) {
 			sess.handleStaleDetection(rc)
 		}
-		// If a reconnect happened during our operation, retry once with fresh handles
-		sess.waitForReconnect()
-		if retriesLeft > 0 && sess.epoch() != gen {
-			return sess.writeToSymbolRetry(ctx, symbolName, value, retriesLeft-1)
-		}
-		return fmt.Errorf("write to %q: %w", symbolName, err)
+		return plcVerdict(CodeWriteItemFailed, "WriteToSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
 
 	// Invalidate cached value so the next ReadFromSymbol fetches fresh data.
 	// Re-resolve via cache.symbols: the symbol pointer captured at the top of
 	// this function may be stranded if loadSymbols swapped the cache during
-	// the Write roundtrip. writeMultipleSymbolsRetry uses the same pattern at
+	// the Write roundtrip. writeMultipleSymbols uses the same pattern at
 	// the per-item commit site; symmetric here.
 	sess.cache.lock.Lock()
 	if live := sess.cache.symbols[symbolKey(symbolName)]; live != nil {
@@ -112,7 +108,7 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 		if retriesLeft > 0 && sess.epoch() != gen {
 			return sess.readFromSymbolRetry(ctx, symbolName, retriesLeft-1)
 		}
-		return "", fmt.Errorf("read %q: %w", symbolName, err)
+		return "", plcVerdict(CodeReadItemFailed, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
 
 	// R-CACHE-009 supplementary detection: the cached symbol.Length disagreeing
@@ -126,7 +122,7 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 	// errors.As on the caller side keeps matching.
 	if data != nil && length > 0 && uint32(len(data)) != length {
 		sess.handleStaleDetection(ReturnCodeDeviceInvalidSize)
-		return "", fmt.Errorf("read %q: %w", symbolName, ReturnCodeDeviceInvalidSize)
+		return "", newError(CodeSymbolStaleDetected, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, ReturnCodeDeviceInvalidSize))
 	}
 
 	// parse() mutates symbol fields (Value, Valid, etc.) so it must
@@ -135,7 +131,7 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 	value, err := symbol.parse(data, 0, datatypes)
 	if err != nil {
 		sess.cache.lock.Unlock()
-		return "", fmt.Errorf("read %q: parse failed: %w", symbolName, err)
+		return "", newError(CodeValueUnparsable, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
 	symbol.LastUpdateTime = time.Now()
 	symbol.Value = value
@@ -277,11 +273,14 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		results = results[:len(infos)]
 		if c.Error == ReturnCodeNoErrors && uint32(len(c.Data)) >= counterSize &&
 			sess.countSeen(counterValue(c.Data, counterSize), time.Now()) {
-			// Read before the check: wait for it and read again.
+			// Read before the check: wait for it and read again, once.
 			if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
 				return nil, err
 			}
-			return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft)
+			if retriesLeft == 0 {
+				return nil, newError(CodeReadChangedDuringRead, "ReadMultipleSymbols", nil)
+			}
+			return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft-1)
 		}
 	}
 
@@ -310,9 +309,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			break
 		}
 		if result.Error != ReturnCodeNoErrors {
-			sess.logger.Warn("symbol read error in batch",
-				"symbol", infos[i].name,
-				"errorCode", uint32(result.Error))
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeReadItemFailed, result.Error, "symbol read error in batch", "symbol", infos[i].name)
 			failed = append(failed, BatchItemError{Symbol: infos[i].name, Error: result.Error})
 			continue
 		}
@@ -322,9 +319,8 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		// ReadFromSymbol returns "" while parse silently writes the orphan.
 		live := sess.cache.symbols[symbolKey(infos[i].name)]
 		if live == nil {
-			sess.logger.Warn("batch read result for symbol no longer in cache; skipping",
-				"symbol", infos[i].name)
-			failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: ErrBatchSymbolVanished})
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "batch read result for symbol no longer in cache; skipping", "symbol", infos[i].name)
+			failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeSymbolCacheStranded, "", nil)})
 			continue
 		}
 		value, err := live.parse(result.Data, 0, sess.cache.datatypes)
@@ -332,7 +328,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			sess.logger.Debug("error parsing symbol in batch read", "error", err, "symbol", infos[i].name)
 			failed = append(failed, BatchItemError{
 				Symbol:  infos[i].name,
-				Skipped: fmt.Errorf("%w: %w", ErrBatchValueUnparsable, err),
+				Skipped: newError(CodeValueUnparsable, "", err),
 			})
 			continue
 		}
@@ -345,8 +341,8 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 	// Fewer results than requests: the tail has no verdict at all, which is
 	// still a dropped name from the caller's side.
 	for i := len(results); i < len(infos); i++ {
-		sess.logger.Warn("no batch read result for symbol", "symbol", infos[i].name)
-		failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: ErrBatchNoResult})
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeReadNoResult, nil, "no batch read result for symbol", "symbol", infos[i].name)
+		failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeReadNoResult, "", nil)})
 	}
 
 	return values, newBatchError("read", len(names), len(values), failed)
@@ -367,15 +363,14 @@ func (sess *Session) WriteMultipleSymbols(ctx context.Context, values map[string
 	if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
 		return nil, err
 	}
-	return sess.writeMultipleSymbolsRetry(ctx, values, 1)
+	return sess.writeMultipleSymbols(ctx, values)
 }
 
-func (sess *Session) writeMultipleSymbolsRetry(ctx context.Context, values map[string]string, retriesLeft int) (map[string]ReturnCode, error) {
+// writeMultipleSymbols sends the batch once, like writeToSymbol.
+func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string]string) (map[string]ReturnCode, error) {
 	if len(values) == 0 {
 		return nil, nil
 	}
-
-	gen := sess.epoch()
 
 	// Snapshot datatypes under lock
 	sess.cache.lock.Lock()
@@ -417,7 +412,7 @@ func (sess *Session) writeMultipleSymbolsRetry(ctx context.Context, values map[s
 			sess.logger.Debug("error serializing symbol for batch write", "error", err, "symbol", name)
 			failed = append(failed, BatchItemError{
 				Symbol:  name,
-				Skipped: fmt.Errorf("%w: %w", ErrBatchValueUnserializable, err),
+				Skipped: newError(CodeValueUnserializable, "", err),
 			})
 			continue
 		}
@@ -439,11 +434,6 @@ func (sess *Session) writeMultipleSymbolsRetry(ctx context.Context, values map[s
 
 	results, err := sess.client.Load().SumWrite(ctx, requests)
 	if err != nil {
-		// If a reconnect happened during our operation, retry once with fresh handles
-		sess.waitForReconnect()
-		if retriesLeft > 0 && sess.epoch() != gen {
-			return sess.writeMultipleSymbolsRetry(ctx, values, retriesLeft-1)
-		}
 		return nil, fmt.Errorf("batch write failed: %w", err)
 	}
 
@@ -487,8 +477,8 @@ func (sess *Session) writeMultipleSymbolsRetry(ctx context.Context, values map[s
 
 	// Fewer results than requests: those writes have no verdict at all.
 	for i := len(results); i < len(infos); i++ {
-		sess.logger.Warn("no batch write result for symbol", "symbol", infos[i].name)
-		failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: ErrBatchNoResult})
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeWriteNoResult, nil, "no batch write result for symbol", "symbol", infos[i].name)
+		failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeWriteNoResult, "", nil)})
 	}
 
 	return codes, newBatchError("write", len(values), succeeded, sortBatchItems(failed))

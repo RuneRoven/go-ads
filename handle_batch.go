@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 )
 
@@ -154,11 +155,11 @@ func (c *Client) getHandleChunk(ctx context.Context, names []string) ([]handleRe
 // says it has no such command; any other code refused this request alone.
 func (c *Client) sumReadWriteRefused(err error, fallback string) {
 	if !isSumCommandUnsupportedError(err) {
-		c.logger.Debug("PLC refused SumReadWrite for this request, "+fallback, "error", err)
+		c.logger.Debug("PLC refused SumReadWrite for this request; falling back", "fallback", fallback, "error", err)
 		return
 	}
 	if c.capabilities.SumReadWriteStateCAS(0, 2) {
-		c.logger.Warn("PLC refused SumReadWrite, "+fallback, "error", err)
+		logCode(c.ctx, c.logger, slog.LevelInfo, CodeCapabilitySumUnsupported, err, "PLC refused SumReadWrite; falling back", "fallback", fallback)
 	}
 }
 
@@ -437,11 +438,20 @@ func (sess *Session) retryHandlePoolRefusal(ctx context.Context, c *Client, want
 		return results
 	case <-time.After(handlePoolRetryWait):
 	}
-	retry, err := c.getHandlesByName(ctx, want[first:])
+	// Only the refused names: one that resolved would take a second reference.
+	var idx []int
+	var names []string
+	for i := first; i < len(results); i++ {
+		if r := results[i]; r.Error == ReturnCodeDeviceNoMoreHandles || r.Error == ReturnCodeDeviceSymbolNoFound {
+			idx = append(idx, i)
+			names = append(names, want[i])
+		}
+	}
+	retry, err := c.getHandlesByName(ctx, names)
 	sess.logger.Debug("the PLC refused a burst of handles while its pool grew; asked again",
-		"refused", len(results)-first, "resolvedNow", countHandles(retry), "error", err)
-	for i, r := range retry {
-		results[first+i] = r
+		"refused", len(idx), "resolvedNow", countHandles(retry), "error", err)
+	for j, r := range retry {
+		results[idx[j]] = r
 	}
 	return results
 }
@@ -463,8 +473,7 @@ func (sess *Session) releaseBatchOrphans(ctx context.Context, c *Client, orphans
 		return
 	}
 	if n, err := c.releaseHandles(ctx, orphans); err != nil || n < len(orphans) {
-		sess.logger.Warn("failed to release orphan symbol handles from batch",
-			"released", n, "orphans", len(orphans), "error", err)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolHandleReleaseFailed, err, "failed to release orphan symbol handles from batch", "released", n, "orphans", len(orphans))
 	}
 }
 

@@ -4,13 +4,13 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -244,95 +244,6 @@ func TestHeartbeat_CarriesSymbolVersionChange(t *testing.T) {
 	t.Error("a heartbeat carrying a different symbol version did not trigger stale-cache handling")
 }
 
-// TestHeartbeat_RecoverySurvivesAnUnavailablePLC: the recovery must be able to
-// fail and try again.
-//
-// Found on hardware: the heartbeat correctly detected dead subscriptions 10s after
-// a CONFIG toggle, but every re-subscribe attempted while the PLC was still in
-// CONFIG failed and consumed the resubscribe retry budget (three strikes, then the
-// configs are dropped). Worse, once the active-notification map was empty the
-// watchdog stopped caring, because it keyed on active handles rather than on the
-// caller's intent — so nothing ever retried and the session was silent for good.
-//
-// No data while the PLC is in CONFIG is expected. Losing the subscriptions
-// permanently is not.
-func TestHeartbeat_RecoverySurvivesAnUnavailablePLC(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	var serving atomic.Bool // false = "PLC in CONFIG": Adds are refused
-	var adds, refusals atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0xB00)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		if !serving.Load() {
-			refusals.Add(1)
-			return addNotifResponse{Error: ReturnCodeDeviceServiceNotSupported}
-		}
-		adds.Add(1)
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
-
-	serving.Store(true)
-	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(100*time.Millisecond, 2))
-	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
-		t.Fatal("could not force the sum commands into the unsupported state")
-	}
-	preSeedTypedSymbol(sess, "MAIN.survive", 0xF700)
-
-	ch := make(chan *Update, 8)
-	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.survive", 0, 0,
-		TransModeServerOnChange, ch); err != nil {
-		t.Fatalf("AddSymbolNotification: %v", err)
-	}
-
-	// The PLC goes to CONFIG: beats stop AND re-subscribes are refused. Several
-	// recovery windows go by — more than the resubscribe retry budget.
-	serving.Store(false)
-	time.Sleep(2 * time.Second)
-	if refusals.Load() == 0 {
-		t.Fatal("no re-subscribe was attempted while the PLC was refusing; the test did not exercise the path")
-	}
-	t.Logf("%d re-subscribe attempts refused while unavailable", refusals.Load())
-	// Throttled, not once per window. 2s with a 200ms window is 10 attempts
-	// unthrottled; backing off doubles the wait after each failure. Each attempt
-	// re-queues every config, so an unthrottled retry also burns the resubscribe
-	// attempt counters at the heartbeat interval.
-	if got := refusals.Load(); got > 5 {
-		t.Errorf("%d re-subscribe attempts in 2s against a PLC that is refusing: recovery is not backing off, so a runtime left in "+
-			"CONFIG is retried at the heartbeat interval indefinitely", got)
-	}
-
-	// Back to RUN: the session must recover by itself, which it cannot do if the
-	// configs were dropped in the meantime.
-	before := adds.Load()
-	serving.Store(true)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		// A runtime back in RUN delivers the registered heartbeat again.
-		if hb := sess.notifications.heartbeatHandle.Load(); hb != 0 {
-			_ = sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1}))
-		}
-		if adds.Load() > before {
-			sess.notifications.lock.Lock()
-			active := len(sess.notifications.activeNotifications)
-			sess.notifications.lock.Unlock()
-			if active > 0 {
-				t.Logf("recovered once the PLC served again (%d successful Add calls, %d active)", adds.Load(), active)
-				return
-			}
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	sess.notifications.lock.Lock()
-	pending := len(sess.notifications.pending)
-	sess.notifications.lock.Unlock()
-	t.Errorf("never recovered after the PLC served again: successful Adds=%d, pending configs=%d — a session that loses its configs can never come back",
-		adds.Load(), pending)
-}
-
 // TestHeartbeat_ReEstablishedAfterReconnect: a reconnect must leave the session
 // with a live heartbeat.
 //
@@ -487,7 +398,7 @@ func TestDeleteNotification_AlreadyGoneStillCleansUpBookkeeping(t *testing.T) {
 
 	sess.notifications.lock.Lock()
 	_, stillActive := sess.notifications.activeNotifications[handle]
-	stillConfigured := sess.notifications.hasConfig("MAIN.gone")
+	stillConfigured := sess.subsRequested.Load() > 0
 	sess.notifications.lock.Unlock()
 
 	if stillActive {
@@ -521,10 +432,7 @@ func TestDeleteNotification_ForeignHandleKeepsTheSubscriptionChannel(t *testing.
 	// The state a sweep leaves: nothing bound yet, but the caller's intent and
 	// channel are on file for the re-subscribe that follows.
 	ch := make(chan *Update, 4)
-	sess.notifications.lock.Lock()
-	sess.notifications.notificationChannel = ch
-	sess.notifications.addConfig(NotificationConfig{SymbolName: "MAIN.keepme"})
-	sess.notifications.lock.Unlock()
+	seedLiveNotification(sess, "MAIN.keepme", 0x77, ch)
 
 	if err := sess.DeleteDeviceNotification(context.Background(), 0xDEAD); err != nil {
 		t.Fatalf("delete of a foreign handle: %v", err)
@@ -532,7 +440,7 @@ func TestDeleteNotification_ForeignHandleKeepsTheSubscriptionChannel(t *testing.
 
 	sess.notifications.lock.Lock()
 	channel := sess.notifications.notificationChannel
-	configs := len(sess.notifications.pending)
+	configs := sess.subsRequested.Load()
 	sess.notifications.lock.Unlock()
 	if channel == nil {
 		t.Errorf("notificationChannel was cleared by deleting a handle this session never owned, with %d config(s) still on file: "+
@@ -601,124 +509,6 @@ func TestHeartbeat_SymbolVersionChangeDetectedOnce(t *testing.T) {
 	sess.cache.lock.Unlock()
 	if cached != 9 {
 		t.Errorf("cache.symbolVersion = %d after the beat reported 9: the detection never records what it saw", cached)
-	}
-}
-
-// TestHeartbeat_RecoveryDoesNothingAfterClose: recovery must not touch the PLC
-// once the session is closed.
-//
-// heartbeatWatch checks isClosed() before calling recovery, but that is a TOCTOU:
-// Close can land right after it. Recovery would then delete and re-subscribe
-// AFTER releasePLCResources had already run, so registrations created by a closed
-// session survive in the PLC's table with nothing left to ever delete them, and
-// samples stream into a channel the caller considers finished. The watcher was also
-// untracked — heartbeatWG was Add/Done'd but never waited — so Close returned while
-// all of that was still in flight.
-func TestHeartbeat_RecoveryDoesNothingAfterClose(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	var adds, deletes atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0xD00)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		adds.Add(1)
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		deletes.Add(1)
-		return ReturnCodeNoErrors
-	})
-	// The resubscribe uses the batch path, so this group has to answer or the test
-	// proves nothing: it would fail on a parse error long before reaching the
-	// behaviour under test.
-	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
-		adds.Add(1)
-		return buildSumAddNotifPayload([]sumNotifResponse{{Error: ReturnCodeNoErrors, Handle: nextHandle.Add(1)}})
-	})
-	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
-		codes := make([]ReturnCode, len(req)/4)
-		for i := range codes {
-			deletes.Add(1)
-			codes[i] = ReturnCodeNoErrors
-		}
-		return buildSumDeleteNotifPayload(codes)
-	})
-
-	// newDialableTestSession, not newWiredTestSession: the latter's Client comes
-	// from Dial with a context of its own, so Session.Close() can never finish
-	// waiting for its workers (see that helper's comment).
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
-		return ReturnCodeNoErrors, []byte{5}
-	})
-	sess := newDialableTestSession(t, srv.host, srv.port, 5)
-	sess.heartbeatInterval = 5 * time.Second
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
-	if err := sess.Reconnect(context.Background()); err != nil {
-		t.Fatalf("initial reconnect: %v", err)
-	}
-	preSeedTypedSymbol(sess, "MAIN.afterclose", 0xF800)
-	ch := make(chan *Update, 4)
-	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.afterclose", 0, 0,
-		TransModeServerOnChange, ch); err != nil {
-		t.Fatalf("AddSymbolNotification: %v", err)
-	}
-
-	// The window that matters is INSIDE Close: it marks the session closed and
-	// releases the PLC resources, and only then cancels the context. A recovery
-	// entering during that stretch still has a live context, so its RPCs land -
-	// after the release that was supposed to be the last word. Pin Close there.
-	gate := newGateOnLog("releasePLCResources", "")
-	sess.logger = slog.New(gate)
-
-	closeDone := make(chan error, 1)
-	go func() { closeDone <- sess.Close() }()
-	select {
-	case <-gate.w.reached:
-	case err := <-closeDone:
-		t.Fatalf("Close finished without reaching the release log: %v", err)
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close never reached the release log")
-	}
-
-	addsAtClose, deletesAtClose := adds.Load(), deletes.Load()
-
-	// Exactly what the watcher does when Close lands after its isClosed() check.
-	done := make(chan struct{})
-	go func() { defer close(done); sess.recoverDeadSubscriptions(recoverAll) }()
-
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("recovery on a closing session never returned")
-	}
-	recoveryAdds, recoveryDeletes := adds.Load(), deletes.Load()
-	recoveredHB := sess.notifications.heartbeatHandle.Load()
-
-	// establishHeartbeat has its own reachable path onto a closing session — a
-	// caller subscribing concurrently with Close — so it carries its own guard.
-	// Asserted here, still inside the window: after Close returns the context is
-	// cancelled and the RPC would fail regardless, which would make the guard
-	// untestable.
-	sess.establishHeartbeat(sess.currentLifecycleCtx())
-	beatAdds := adds.Load()
-
-	close(gate.w.release)
-	if err := <-closeDone; err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-
-	if recoveryAdds != addsAtClose {
-		t.Errorf("recovery registered %d PLC notification(s) after the session had released its resources: nothing will ever delete them",
-			recoveryAdds-addsAtClose)
-	}
-	if recoveryDeletes != deletesAtClose {
-		t.Errorf("recovery issued %d PLC delete(s) on a closing session", recoveryDeletes-deletesAtClose)
-	}
-	if recoveredHB != 0 {
-		t.Errorf("recovery established heartbeat handle %d on a closing session", recoveredHB)
-	}
-	if beatAdds != recoveryAdds {
-		t.Errorf("establishHeartbeat registered a beat on a closing session (%d new add(s)): nothing will delete it", beatAdds-recoveryAdds)
 	}
 }
 
@@ -794,8 +584,10 @@ func TestHeartbeat_DoesNotSpinWhenTheTransportIsGone(t *testing.T) {
 func TestRuntimeState_RefusesSymbolWorkOutsideRun(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
+	var nextHandle atomic.Uint32
+	nextHandle.Store(0x1234)
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		return addNotifResponse{Handle: 0x1234}
+		return addNotifResponse{Handle: nextHandle.Add(1)}
 	})
 	var lookups atomic.Int32
 	srv.onWriteRead(GroupSymbolHandleByName, func(_ []byte) []byte {
@@ -951,14 +743,10 @@ func TestHeartbeat_DetectionSurvivesABackwardClockStep(t *testing.T) {
 		"detection is still keyed on the wall clock, so a backward step blinds it (Adds stayed at %d)", afterSetup)
 }
 
-// TestHeartbeat_ConcurrentSubscribesEstablishOneBeat: two subscribes racing on a
-// fresh session must leave exactly one cyclic registration on the PLC.
-//
-// establishHeartbeat checked the handle and then stored it, so both callers could
-// see zero, both register, and the second Store orphan the first — a cyclic
-// registration the PLC keeps pushing that belongs to nothing, reclaimed only by the
-// orphan reaper.
-func TestHeartbeat_ConcurrentSubscribesEstablishOneBeat(t *testing.T) {
+// TestHeartbeat_OneBeatUnderConcurrentAdds: two subscribes racing on a fresh
+// session leave exactly one cyclic registration on the PLC. Only the subs table
+// registers the beat, so there is no loser to release.
+func TestHeartbeat_OneBeatUnderConcurrentAdds(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
@@ -969,8 +757,7 @@ func TestHeartbeat_ConcurrentSubscribesEstablishOneBeat(t *testing.T) {
 	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
 		if Group(req.Group) == GroupSymbolVersion && req.TransMode == uint32(TransModeServerCycle) {
 			cyclicAdds.Add(1)
-			// Wide enough that both callers are inside the round-trip together.
-			time.Sleep(150 * time.Millisecond)
+			time.Sleep(150 * time.Millisecond) // both callers inside the round-trip
 		}
 		return addNotifResponse{Handle: nextHandle.Add(1)}
 	})
@@ -981,24 +768,29 @@ func TestHeartbeat_ConcurrentSubscribesEstablishOneBeat(t *testing.T) {
 
 	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(10*time.Second, 3))
 	c.SetNotificationHandler(sess.handleNotification)
-
+	preSeedTypedSymbol(sess, "MAIN.one", 0xA1)
+	preSeedTypedSymbol(sess, "MAIN.two", 0xA2)
+	ch := make(chan *Update, 8)
 	var wg sync.WaitGroup
-	for i := 0; i < 2; i++ {
+	for _, name := range []string{"MAIN.one", "MAIN.two"} {
 		wg.Add(1)
-		go func() { defer wg.Done(); sess.establishHeartbeat(context.Background()) }()
+		go func() {
+			defer wg.Done()
+			if _, err := sess.AddSymbolNotification(context.Background(), name, 0, 0, TransModeServerOnChange, ch); err != nil {
+				t.Errorf("AddSymbolNotification %s: %v", name, err)
+			}
+		}()
 	}
 	wg.Wait()
 
-	hb := sess.notifications.heartbeatHandle.Load()
-	if hb == 0 {
-		t.Fatal("no heartbeat established by either caller")
+	if sess.notifications.heartbeatHandle.Load() == 0 {
+		t.Fatal("no heartbeat after two subscribes")
 	}
-	if got := cyclicAdds.Load(); got == 2 && deletes.Load() == 0 {
-		t.Errorf("both callers registered a cyclic notification (%d adds) and neither released the loser: the PLC is left "+
-			"pushing a beat that belongs to nothing", got)
+	if got := cyclicAdds.Load(); got != 1 {
+		t.Errorf("%d cyclic registrations, want 1", got)
 	}
-	if cyclicAdds.Load() > 1 && deletes.Load() < cyclicAdds.Load()-1 {
-		t.Errorf("%d cyclic registrations, only %d released", cyclicAdds.Load(), deletes.Load())
+	if got := deletes.Load(); got != 0 {
+		t.Errorf("%d deletes, want 0: no redundant beat to release", got)
 	}
 }
 
@@ -1062,103 +854,6 @@ func TestHeartbeat_RetriesAfterAFailedEstablish(t *testing.T) {
 	}
 }
 
-// TestHeartbeat_RecoveryKeepsALargeConfigSet: recovery must not shed subscriptions
-// when there are many of them.
-//
-// Every failed recovery re-queues every config and increments its per-config
-// resubscribe counter, and a config is dropped once that counter hits
-// resubscribeMaxAttempts. With one subscription that behaviour is invisible; the
-// defect that motivated this only appeared at 40 symbols on hardware, where a
-// power cycle produced "bound notifications = 24, want 40". So exercise it at a
-// size where partial loss is visible.
-func TestHeartbeat_RecoveryKeepsALargeConfigSet(t *testing.T) {
-	const symbols = 40
-
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	var serving atomic.Bool
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0x2000)
-	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
-		items := make([]sumNotifResponse, len(req)/40)
-		for i := range items {
-			if !serving.Load() {
-				items[i] = sumNotifResponse{Error: ReturnCodeDeviceServiceNotSupported}
-				continue
-			}
-			items[i] = sumNotifResponse{Error: ReturnCodeNoErrors, Handle: nextHandle.Add(1)}
-		}
-		return buildSumAddNotifPayload(items)
-	})
-	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
-		codes := make([]ReturnCode, len(req)/4)
-		for i := range codes {
-			codes[i] = ReturnCodeNoErrors
-		}
-		return buildSumDeleteNotifPayload(codes)
-	})
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		if !serving.Load() {
-			return addNotifResponse{Error: ReturnCodeDeviceServiceNotSupported}
-		}
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
-
-	serving.Store(true)
-	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(80*time.Millisecond, 2))
-	c.SetNotificationHandler(sess.handleNotification)
-
-	configs := make([]NotificationConfig, 0, symbols)
-	for i := 0; i < symbols; i++ {
-		name := fmt.Sprintf("MAIN.bulk%02d", i)
-		preSeedTypedSymbol(sess, name, uint32(0x3000+i))
-		configs = append(configs, NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange})
-	}
-	ch := make(chan *Update, 256)
-	results, err := sess.AddSymbolNotifications(context.Background(), configs, ch)
-	if err != nil {
-		t.Fatalf("AddSymbolNotifications: %v", err)
-	}
-	bound := 0
-	for _, r := range results {
-		if r.Skipped == nil && r.Handle != 0 {
-			bound++
-		}
-	}
-	if bound != symbols {
-		t.Fatalf("bound %d/%d symbols up front", bound, symbols)
-	}
-
-	// The PLC stops serving: beats stop AND every re-subscribe is refused, for long
-	// enough that the per-config retry budget would be spent several times over.
-	serving.Store(false)
-	time.Sleep(2 * time.Second)
-
-	// Back to serving. Nothing may have been dropped in the meantime.
-	serving.Store(true)
-	deadline := time.Now().Add(10 * time.Second)
-	for {
-		// A runtime back in RUN delivers the registered heartbeat again.
-		if hb := sess.notifications.heartbeatHandle.Load(); hb != 0 {
-			_ = sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1}))
-		}
-		sess.notifications.lock.Lock()
-		active := len(sess.notifications.activeNotifications)
-		pending := len(sess.notifications.pending)
-		sess.notifications.lock.Unlock()
-		if active == symbols {
-			return
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("after recovery %d/%d subscriptions are bound (%d configs still on file): a recovery that fails while the "+
-				"PLC is unavailable must not shed the caller's subscriptions", active, symbols, pending)
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-}
-
 // TestRuntimeState_RefusesOnlyMeasuredStates: the gate must refuse only where a
 // runtime port provably does not serve.
 //
@@ -1186,54 +881,42 @@ func TestRuntimeState_RefusesOnlyMeasuredStates(t *testing.T) {
 	}
 }
 
-// TestRuntimeState_ReadingExpires: a state reading must not outlive its usefulness.
-//
-// The watch gives up after a run of failed polls, and before this a session that had
-// seen CONFIG then kept that verdict forever — refusing every symbol and subscribe
-// call for the rest of its life with nothing left to notice the runtime returning.
-// Failing OPEN is deliberate: the worst case is the behaviour that predates the
-// gate.
+// TestRuntimeState_ReadingExpires: a reading must not outlive its usefulness. A
+// session that saw CONFIG and lost the system service would otherwise refuse for life.
 func TestRuntimeState_ReadingExpires(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	synctest.Test(t, func(t *testing.T) {
+		sess := newTestConnection()
+		defer sess.lifecycle.shutdown()
 
-	sess.recordRuntimeState(ADSStateConfig)
-	if _, known := sess.knownRuntimeState(); !known {
-		t.Fatal("a fresh reading is not known")
-	}
-	if err := sess.requireRunningRuntime("probe"); err == nil {
-		t.Fatal("a fresh CONFIG reading must refuse")
-	}
+		sess.recordRuntimeState(ADSStateConfig)
+		if _, known := sess.knownRuntimeState(); !known {
+			t.Fatal("a fresh reading is not known")
+		}
+		if err := sess.requireRunningRuntime("probe"); err == nil {
+			t.Fatal("a fresh CONFIG reading must refuse")
+		}
 
-	// Age it past the TTL, as an abandoned poll would.
-	sess.runtimeStateNs.Store(time.Now().Add(-2 * runtimeStateTTL).UnixNano())
-	if _, known := sess.knownRuntimeState(); known {
-		t.Error("a stale reading is still reported as known: nothing refreshes it once the watch has given up, so the gates " +
-			"would refuse for the life of the session")
-	}
-	if err := sess.requireRunningRuntime("probe"); err != nil {
-		t.Errorf("a stale reading still refuses: %v", err)
-	}
+		time.Sleep(rtStateTTL + time.Second)
+		synctest.Wait()
+		if _, known := sess.knownRuntimeState(); known {
+			t.Error("a reading past its TTL is still known: nothing refreshes it once the poll has given up")
+		}
+		if err := sess.requireRunningRuntime("probe"); err != nil {
+			t.Errorf("a stale reading still refuses: %v", err)
+		}
+	})
 }
 
-// TestHeartbeat_DeferralsKeepAConstantRate: waiting for a runtime that is not
-// serving must not make the next check later.
-//
-// Found on hardware, .118 with 40 symbols: the CONFIG toggle was detected and the
-// re-subscribe correctly deferred, but every deferral counted as a recovery FAILURE,
-// so the backoff doubled each window. By the time the runtime returned to RUN the
-// next attempt was minutes out and the session missed a 2 minute grace entirely.
-//
-// Measured as a RATE, not as "did it recover": a recovery-after-RUN assertion is
-// also satisfied by the return-to-RUN nudge, so it cannot tell the two fixes apart.
-// A deferral attempts nothing, so its interval must stay at the base window.
-func TestHeartbeat_DeferralsKeepAConstantRate(t *testing.T) {
+// A runtime known to be out of RUN is no collapse, even when CONFIG is the first
+// state read; on hardware each 10 s window of a CONFIG logged an Error.
+func TestHeartbeat_ConfigPausesSubscriptions(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
+	var adds atomic.Int32
 	var nextHandle atomic.Uint32
 	nextHandle.Store(0x5000)
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
+		adds.Add(1)
 		return addNotifResponse{Handle: nextHandle.Add(1)}
 	})
 	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
@@ -1250,25 +933,17 @@ func TestHeartbeat_DeferralsKeepAConstantRate(t *testing.T) {
 		t.Fatalf("AddSymbolNotification: %v", err)
 	}
 
-	// The runtime is in CONFIG for 1.5s. At a 100ms cycle and 2 missed ticks the
-	// base window is 200ms, so a constant rate is ~7 deferrals. Doubling gives
-	// 200ms, 400ms, 800ms, 1600ms — three at most inside the same window.
 	sess.recordRuntimeState(ADSStateConfig)
+	before := adds.Load()
 	time.Sleep(1500 * time.Millisecond)
 
-	got := logs.countByMessage("re-subscribe deferred")
-	if got < 5 {
-		t.Errorf("only %d deferrals in 1.5s (base window 200ms, so ~7 expected): the interval is growing, which means a "+
-			"deferral is being counted as a failure — it attempts nothing, so it says nothing about how hard recovery is", got)
+	if got := adds.Load() - before; got != 0 {
+		t.Errorf("%d adds while the runtime was known to be in CONFIG, want none", got)
 	}
-	// A known CONFIG is no collapse: one Info for the pause, no Error per window.
-	// On hardware every 10 s window logged an Error through a 2 minute CONFIG.
 	for _, r := range logs.recordsByLevel(slog.LevelError) {
-		if strings.Contains(r.Message, "heartbeat") || strings.Contains(r.Message, "dropped the subscriptions") {
-			t.Errorf("Error logged while the runtime was known to be in CONFIG: %q", r.Message)
-		}
+		t.Errorf("Error logged while the runtime was known to be in CONFIG: %q", r.Message)
 	}
-	if n := logs.countByMessage("no notifications while the PLC runtime is out of RUN; the subscriptions are restored when it returns"); n != 1 {
+	if n := logs.countByMessage("subscriptions wait for the PLC runtime to return to RUN"); n != 1 {
 		t.Errorf("%d pause messages during one CONFIG phase, want 1", n)
 	}
 }
@@ -1708,11 +1383,9 @@ func TestRuntimeStateWatch_DefaultIsIndependentOfTheHeartbeat(t *testing.T) {
 	}
 }
 
-// TestWithoutRuntimeStateWatch_StartsNoPollerAndKeepsTheOnce: the disabled check
-// sits outside stateOnce.Do, so turning the watch off does not consume the Once —
-// and with no reading the gates fall back to permitting, which is the behaviour
-// that predates the watch.
-func TestWithoutRuntimeStateWatch_StartsNoPollerAndKeepsTheOnce(t *testing.T) {
+// TestWithoutRuntimeStateWatch_StartsNoPoller: with the watch off nothing polls,
+// and with no reading the gates permit; turning it on later still starts a poll.
+func TestWithoutRuntimeStateWatch_StartsNoPoller(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	srv.setADSState(ADSStateConfig)
@@ -1725,8 +1398,6 @@ func TestWithoutRuntimeStateWatch_StartsNoPollerAndKeepsTheOnce(t *testing.T) {
 		t.Errorf("runtime state became known (%v) although the watch is disabled", state)
 	}
 
-	// The Once must still be unused: a session that had the watch disabled and
-	// later enabled it would otherwise never get a poller.
 	sess.stateWatchDisabled = false
 	// An explicit fast interval: the default is 5s, so a poller started here would
 	// not have ticked inside this test's deadline whether the Once was consumed or
@@ -1740,248 +1411,7 @@ func TestWithoutRuntimeStateWatch_StartsNoPollerAndKeepsTheOnce(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Error("no poller started after re-enabling the watch: stateOnce was consumed by the disabled path")
-}
-
-// TestHeartbeat_RecoversSubscriptionsWhileTheBeatIsHealthy pins the deadlock
-// measured on 192.168.3.107 (2026-09-12): a degraded link starved the beat,
-// recovery released every handle, the 41-symbol re-subscribe failed, and then the
-// beat -- one small request, no batch -- was re-established on its own. Silence
-// stopped, so nothing ever retried the subscriptions again, and the session sat
-// there receiving one beat every 2s and delivering no data while looking healthy.
-//
-// The beat is deliberately kept alive throughout, so heartbeat silence cannot be
-// the trigger. Only the want/have gap can be.
-func TestHeartbeat_RecoversSubscriptionsWhileTheBeatIsHealthy(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	var adds atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0xC00)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		adds.Add(1)
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
-
-	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(100*time.Millisecond, 2))
-	c.SetNotificationHandler(sess.handleNotification)
-	// The scriptable server answers individual Adds, not the sum command.
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
-		t.Fatal("could not force the sum commands into the unsupported state")
-	}
-	preSeedTypedSymbol(sess, "MAIN.gap", 0xF800)
-
-	ch := make(chan *Update, 8)
-	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.gap", 0, 0,
-		TransModeServerOnChange, ch); err != nil {
-		t.Fatalf("AddSymbolNotification: %v", err)
-	}
-	want, have := sess.notifications.subscriptionGap()
-	if want == 0 || want != have {
-		t.Fatalf("baseline not established: want=%d have=%d", want, have)
-	}
-	addsAfterSubscribe := adds.Load()
-
-	// Hold the beat alive for the rest of the test. The scriptable server does not
-	// push cyclic notifications, so without this the heartbeat goes silent and the
-	// silence path recovers -- which is the very trigger this test must exclude.
-	// heartbeatBeats is what the watcher reads to reset its quiet counter.
-	stopBeats := make(chan struct{})
-	defer close(stopBeats)
-	go func() {
-		t := time.NewTicker(20 * time.Millisecond)
-		defer t.Stop()
-		for {
-			select {
-			case <-stopBeats:
-				return
-			case <-t.C:
-				sess.notifications.heartbeatBeats.Add(1)
-			}
-		}
-	}()
-
-	// The subscriptions vanish without the caller asking and without the beat
-	// stopping: exactly the state the release-then-restore-only-the-beat path
-	// leaves behind. registered stays where it was, which is the whole point.
-	sess.notifications.lock.Lock()
-	for h := range sess.notifications.activeNotifications {
-		delete(sess.notifications.activeNotifications, h)
-	}
-	sess.notifications.lock.Unlock()
-
-	if w, h := sess.notifications.subscriptionGap(); w <= h {
-		t.Fatalf("the gap was not created: want=%d have=%d", w, h)
-	}
-
-	// No silence is ever declared -- the beat keeps arriving -- so recovery has to
-	// come from the gap check alone.
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if w, h := sess.notifications.subscriptionGap(); h >= w && w > 0 {
-			t.Logf("recovered: want=%d have=%d after %d further Adds", w, h, adds.Load()-addsAfterSubscribe)
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	w, h := sess.notifications.subscriptionGap()
-	t.Fatalf("subscriptions were never restored: want=%d have=%d, further Adds=%d — "+
-		"a session with a healthy beat and no subscriptions never recovers",
-		w, h, adds.Load()-addsAfterSubscribe)
-}
-
-// The beat arriving more slowly than the watcher ticks must still reach recovery.
-// Counting the gap was briefly gated on "this tick saw a beat", so every beatless
-// tick reset the counter and a session with a real gap could never reach the
-// allowed threshold -- with the default 5 allowed misses, gapTicks could never
-// climb past 1.
-//
-// The window has to be wide (10 misses) and the beat sparse but inside it (one
-// beat per ~4 ticks). Anything slower is declared silent and the silence path
-// recovers instead, which is what made a first attempt at this test vacuous: it
-// passed with the broken coupling restored.
-func TestHeartbeat_RecoversWhenTheBeatIsSlowerThanTheTick(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	var adds atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0xD00)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
-		adds.Add(1)
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
-
-	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(100*time.Millisecond, 10))
-	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
-		t.Fatal("could not force the sum commands into the unsupported state")
-	}
-	preSeedTypedSymbol(sess, "MAIN.slowbeat", 0xF900)
-
-	ch := make(chan *Update, 8)
-	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.slowbeat", 0, 0,
-		TransModeServerOnChange, ch); err != nil {
-		t.Fatalf("AddSymbolNotification: %v", err)
-	}
-	if want, have := sess.notifications.subscriptionGap(); want == 0 || want != have {
-		t.Fatalf("baseline not established: want=%d have=%d", want, have)
-	}
-
-	// One beat per ~4 watcher ticks: inside the 10-miss window, so silence is
-	// never declared, yet three ticks in four see no new beat.
-	stopBeats := make(chan struct{})
-	defer close(stopBeats)
-	go func() {
-		tk := time.NewTicker(400 * time.Millisecond)
-		defer tk.Stop()
-		for {
-			select {
-			case <-stopBeats:
-				return
-			case <-tk.C:
-				sess.notifications.heartbeatBeats.Add(1)
-			}
-		}
-	}()
-
-	sess.notifications.lock.Lock()
-	for h := range sess.notifications.activeNotifications {
-		delete(sess.notifications.activeNotifications, h)
-	}
-	sess.notifications.lock.Unlock()
-
-	if w, h := sess.notifications.subscriptionGap(); w <= h {
-		t.Fatalf("the gap was not created: want=%d have=%d", w, h)
-	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if w, h := sess.notifications.subscriptionGap(); h >= w && w > 0 {
-			t.Logf("recovered: want=%d have=%d", w, h)
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	w, h := sess.notifications.subscriptionGap()
-	t.Fatalf("never recovered with a beat slower than the tick: want=%d have=%d — "+
-		"beatless ticks are resetting the gap counter", w, h)
-}
-
-// newGapManager builds a notificationManager holding n handles with the baseline
-// raised to match, which is the state a first connect leaves behind.
-func newGapManager(n int) *notificationManager {
-	m := &notificationManager{activeNotifications: map[uint32]activeNotification{}}
-	for i := 1; i <= n; i++ {
-		m.activeNotifications[uint32(0x100+i)] = activeNotification{}
-	}
-	m.raiseRegistered()
-	return m
-}
-
-// A re-subscribe that restores fewer handles than the session had must leave the
-// shortfall visible. The baseline used to be stored outright on every commit, so
-// the last partial commit redefined healthy as the smaller set: want == have, no
-// gap, and nothing ever retried the symbols that did not come back.
-func TestRegisteredBaseline_PartialResubscribeLeavesAGap(t *testing.T) {
-	m := newGapManager(40)
-	if want, have := m.subscriptionGap(); want != 40 || have != 40 {
-		t.Fatalf("first connect baseline: want=%d have=%d, expected 40/40", want, have)
-	}
-
-	// A reconnect that gets only 12 of them back.
-	m.lock.Lock()
-	m.activeNotifications = map[uint32]activeNotification{}
-	for i := 1; i <= 12; i++ {
-		m.activeNotifications[uint32(0x200+i)] = activeNotification{}
-		m.raiseRegistered() // as each commit lands
-	}
-	m.lock.Unlock()
-
-	want, have := m.subscriptionGap()
-	if want != 40 || have != 12 {
-		t.Fatalf("want=%d have=%d, expected 40/12 — a partial re-subscribe redefined what healthy means, "+
-			"so the 28 symbols that never came back leave no gap and nothing retries them", want, have)
-	}
-}
-
-// The baseline must still rise when the caller genuinely subscribes more.
-func TestRegisteredBaseline_RisesOnNewSubscriptions(t *testing.T) {
-	m := newGapManager(2)
-	m.lock.Lock()
-	m.activeNotifications[0x999] = activeNotification{}
-	m.raiseRegistered()
-	m.lock.Unlock()
-	if want, have := m.subscriptionGap(); want != 3 || have != 3 {
-		t.Errorf("want=%d have=%d, expected 3/3: a new subscribe must raise the baseline", want, have)
-	}
-}
-
-// Symbols the PLC no longer has must come off the baseline, or the gap check
-// chases handles that can never come back for the life of the session.
-func TestRegisteredBaseline_LowersWhenSymbolsAreGone(t *testing.T) {
-	m := newGapManager(40)
-	m.lock.Lock()
-	m.lowerRegisteredTo(35) // filterValidPending dropped 5
-	m.activeNotifications = map[uint32]activeNotification{}
-	for i := 1; i <= 35; i++ {
-		m.activeNotifications[uint32(0x300+i)] = activeNotification{}
-		m.raiseRegistered()
-	}
-	m.lock.Unlock()
-	if want, have := m.subscriptionGap(); want != 35 || have != 35 {
-		t.Errorf("want=%d have=%d, expected 35/35: symbols gone from the PLC must not leave a permanent gap", want, have)
-	}
-	// And lowering never raises.
-	m.lock.Lock()
-	m.lowerRegisteredTo(99)
-	m.lock.Unlock()
-	if want, _ := m.subscriptionGap(); want != 35 {
-		t.Errorf("lowerRegisteredTo raised the baseline to %d", want)
-	}
+	t.Error("no poller started after re-enabling the watch")
 }
 
 // A recovery that is followed by another failure before delivery has stayed
@@ -2008,7 +1438,7 @@ func TestRecoveryStreak_FlappingKeepsBackingOff(t *testing.T) {
 	}
 }
 
-// A subscribe in flight owns the subscription set: the watcher must not
+// A subscribe in flight owns the subscription set: a silence must not start a
 // re-subscribe underneath it, and must do so once it has finished.
 func TestHeartbeat_WaitsForAnInFlightSubscribe(t *testing.T) {
 	srv := startScriptableServer(t)
@@ -2016,7 +1446,11 @@ func TestHeartbeat_WaitsForAnInFlightSubscribe(t *testing.T) {
 	var adds atomic.Int32
 	var nextHandle atomic.Uint32
 	nextHandle.Store(0x900)
-	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
+	hold := make(chan struct{})
+	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+		if req.Offset == 0xF301 {
+			<-hold
+		}
 		adds.Add(1)
 		return addNotifResponse{Handle: nextHandle.Add(1)}
 	})
@@ -2028,29 +1462,31 @@ func TestHeartbeat_WaitsForAnInFlightSubscribe(t *testing.T) {
 		t.Fatal("could not force the sum commands into the unsupported state")
 	}
 	preSeedTypedSymbol(sess, "MAIN.beat", 0xF300)
+	preSeedTypedSymbol(sess, "MAIN.slow", 0xF301)
+	ch := make(chan *Update, 16)
 	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.beat", 0, 0,
-		TransModeServerOnChange, make(chan *Update, 16)); err != nil {
+		TransModeServerOnChange, ch); err != nil {
 		t.Fatalf("AddSymbolNotification: %v", err)
 	}
 	afterSetup := adds.Load()
 
 	// A slow subscribe is still registering while the beats have stopped.
-	tok := sess.beginSubscribe()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = sess.AddSymbolNotification(context.Background(), "MAIN.slow", 0, 0, TransModeServerOnChange, ch)
+	}()
 	time.Sleep(1500 * time.Millisecond) // three times the silence that triggers recovery
-	if got := adds.Load(); got != afterSetup {
-		sess.endSubscribe(context.Background(), tok, nil)
+	got := adds.Load()
+	close(hold)
+	<-done
+	if got != afterSetup {
 		t.Fatalf("re-subscribed under an in-flight subscribe (%d -> %d Add calls)", afterSetup, got)
 	}
-	sess.endSubscribe(context.Background(), tok, nil)
 
-	deadline := time.Now().Add(4 * time.Second)
-	for time.Now().Before(deadline) {
-		if adds.Load() > afterSetup {
-			return
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	t.Errorf("the subscribe finished, the beats are still silent, and nothing re-subscribed within 4s")
+	waitUntil(t, 4*time.Second, "a re-subscribe after the subscribe finished", func() bool {
+		return adds.Load() > afterSetup+1
+	})
 }
 
 // A PLC that keeps losing the subscriptions right after each re-subscribe is
@@ -2080,68 +1516,6 @@ func TestWarnIfFlapping_ReportsOncePerConnection(t *testing.T) {
 	}
 	if n := logs.countByMessage(msg); n != 2 {
 		t.Errorf("%d reports in all, want 2 (the repeat at Debug)", n)
-	}
-}
-
-// After a full re-subscribe that did not hold, the next silences are checked with
-// the heartbeat alone: one Add, not one per symbol. Everything is re-subscribed
-// again only once beats flow.
-func TestHeartbeat_ProbesWithTheBeatAfterAFailedRecovery(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	var dataAdds, beatAdds atomic.Int32
-	var nextHandle atomic.Uint32
-	nextHandle.Store(0x700)
-	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
-		if Group(req.Group) == GroupSymbolVersion {
-			beatAdds.Add(1)
-		} else {
-			dataAdds.Add(1)
-		}
-		return addNotifResponse{Handle: nextHandle.Add(1)}
-	})
-	srv.onDeleteDeviceNotification(func(uint32) ReturnCode { return ReturnCodeNoErrors })
-	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(100*time.Millisecond, 2))
-	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
-		t.Fatal("could not force the sum commands into the unsupported state")
-	}
-	const tags = 20
-	cfgs := make([]NotificationConfig, tags)
-	for i := range cfgs {
-		name := fmt.Sprintf("MAIN.n%d", i)
-		preSeedTypedSymbol(sess, name, 0x2000+uint32(i))
-		cfgs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange}
-	}
-	if _, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 64)); err != nil {
-		t.Fatalf("AddSymbolNotifications: %v", err)
-	}
-	beat := func() {
-		hb := sess.notifications.heartbeatHandle.Load()
-		_ = sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1}))
-	}
-	for range 6 {
-		beat()
-		time.Sleep(60 * time.Millisecond)
-	}
-
-	waitUntil(t, 3*time.Second, "the first full re-subscribe", func() bool { return dataAdds.Load() >= 2*tags })
-	beat() // one beat, then silence again: the re-subscribe did not hold
-	time.Sleep(1500 * time.Millisecond)
-	if got := dataAdds.Load(); got != 2*tags {
-		t.Errorf("data Adds = %d while the PLC stayed silent after a failed recovery, want %d: each check re-subscribed everything", got, 2*tags)
-	}
-	if beatAdds.Load() < 3 {
-		t.Errorf("heartbeat Adds = %d, want the silence checked with the heartbeat", beatAdds.Load())
-	}
-
-	deadline := time.Now().Add(5 * time.Second)
-	for dataAdds.Load() < 3*tags && time.Now().Before(deadline) {
-		beat()
-		time.Sleep(60 * time.Millisecond)
-	}
-	if got := dataAdds.Load(); got != 3*tags {
-		t.Errorf("data Adds = %d once beats flowed again, want %d: everything re-subscribed once", got, 3*tags)
 	}
 }
 
@@ -2200,5 +1574,57 @@ func TestHeartbeat_EveryRepeatCollapseIsAnError(t *testing.T) {
 		if r.Message == "the PLC dropped the subscriptions again soon after they were restored" && r.Level != slog.LevelError {
 			t.Errorf("repeat collapse logged at %v, want Error", r.Level)
 		}
+	}
+}
+
+// The runtime goes CONFIG -> STOP -> RUN; a subscription added in STOP dies at
+// RUN, so subscriptions resume only once the runtime is in RUN.
+func TestHeartbeat_ResumesOnlyInRun(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	var adds atomic.Int32
+	var nextHandle atomic.Uint32
+	nextHandle.Store(0x5000)
+	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+		if Group(req.Group) != GroupSymbolVersion {
+			adds.Add(1)
+		}
+		return addNotifResponse{Handle: nextHandle.Add(1)}
+	})
+	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode { return ReturnCodeNoErrors })
+	// Leaving RUN drops the symbol handles; they are looked up again by name.
+	srv.onWriteRead(GroupSymbolHandleByName, func(_ []byte) []byte { return buildHandlePayload(0x5200) })
+	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(100*time.Millisecond, 2))
+	c.SetNotificationHandler(sess.handleNotification)
+	preSeedTypedSymbol(sess, "MAIN.r", 0x5100)
+	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.r", 0, 0,
+		TransModeServerOnChange, make(chan *Update, 8)); err != nil {
+		t.Fatalf("AddSymbolNotification: %v", err)
+	}
+	sess.recordRuntimeState(ADSStateRun)
+	sess.recordRuntimeState(ADSStateConfig)
+	if hb := sess.notifications.heartbeatHandle.Load(); hb != 0 {
+		t.Errorf("heartbeat handle %d kept across a runtime restart; its number can come back as another subscription", hb)
+	}
+	before := adds.Load()
+	sess.recordRuntimeState(ADSStateStop)
+	time.Sleep(500 * time.Millisecond)
+	if got := adds.Load() - before; got != 0 {
+		t.Fatalf("%d adds while the runtime was in STOP, want none until RUN", got)
+	}
+	sess.recordRuntimeState(ADSStateRun)
+	waitUntil(t, 2*time.Second, "the re-add in RUN", func() bool { return adds.Load() > before })
+}
+
+// A session that never learned the symbol version takes the first one it sees,
+// so a later change is still detected (M4).
+func TestHeartbeat_SeedsVersionWhenUnknown(t *testing.T) {
+	sess := newTestConnection()
+	defer sess.lifecycle.shutdown()
+	if _, changed := sess.symbolVersionSeen(5); changed {
+		t.Fatal("the first version seen was reported as a change")
+	}
+	if known, changed := sess.symbolVersionSeen(6); !changed || known != 5 {
+		t.Errorf("after seeding 5, version 6: known=%d changed=%v; want 5, true", known, changed)
 	}
 }

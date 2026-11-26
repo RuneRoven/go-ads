@@ -34,18 +34,18 @@ func (c *Client) WriteProcessOutput(ctx context.Context, byteOffset uint32, data
 // bitIndex must be 0-7 (bit within a single byte).
 func (c *Client) ReadProcessInputBit(ctx context.Context, byteOffset uint32, bitIndex uint8) (bool, error) {
 	if bitIndex > 7 {
-		return false, fmt.Errorf("bitIndex must be 0-7, got %d", bitIndex)
+		return false, invalidArg("bitIndex must be 0-7, got %d", bitIndex)
 	}
 	bitOffset := uint64(byteOffset)*8 + uint64(bitIndex)
 	if bitOffset > math.MaxUint32 {
-		return false, fmt.Errorf("byteOffset %d overflow: bit address %d exceeds uint32 max", byteOffset, bitOffset)
+		return false, invalidArg("byteOffset %d overflow: bit address %d exceeds uint32 max", byteOffset, bitOffset)
 	}
 	data, err := c.Read(ctx, uint32(GroupIoImageRwix), uint32(bitOffset), 1)
 	if err != nil {
 		return false, err
 	}
 	if len(data) < 1 {
-		return false, fmt.Errorf("ReadProcessInputBit: response too short (%d bytes)", len(data))
+		return false, newError(CodeFrameMalformed, "ReadProcessInputBit", fmt.Errorf("response has %d bytes", len(data)))
 	}
 	return data[0] != 0, nil
 }
@@ -54,7 +54,7 @@ func (c *Client) ReadProcessInputBit(ctx context.Context, byteOffset uint32, bit
 // bitIndex must be 0-7 (bit within a single byte).
 func (c *Client) WriteProcessOutputBit(ctx context.Context, byteOffset uint32, bitIndex uint8, value bool) error {
 	if bitIndex > 7 {
-		return fmt.Errorf("bitIndex must be 0-7, got %d", bitIndex)
+		return invalidArg("bitIndex must be 0-7, got %d", bitIndex)
 	}
 	v := byte(0)
 	if value {
@@ -62,7 +62,7 @@ func (c *Client) WriteProcessOutputBit(ctx context.Context, byteOffset uint32, b
 	}
 	bitOffset := uint64(byteOffset)*8 + uint64(bitIndex)
 	if bitOffset > math.MaxUint32 {
-		return fmt.Errorf("byteOffset %d overflow: bit address %d exceeds uint32 max", byteOffset, bitOffset)
+		return invalidArg("byteOffset %d overflow: bit address %d exceeds uint32 max", byteOffset, bitOffset)
 	}
 	return c.Write(ctx, uint32(GroupIoImageRwox), uint32(bitOffset), []byte{v})
 }
@@ -74,7 +74,7 @@ func (c *Client) ReadProcessInputSize(ctx context.Context) (uint32, error) {
 		return 0, err
 	}
 	if len(data) < 4 {
-		return 0, fmt.Errorf("ReadProcessInputSize: response too short (%d bytes)", len(data))
+		return 0, newError(CodeFrameMalformed, "ReadProcessInputSize", fmt.Errorf("response has %d bytes", len(data)))
 	}
 	return binary.LittleEndian.Uint32(data), nil
 }
