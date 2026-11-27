@@ -197,9 +197,8 @@ func TestAddOffsetArrayFullName(t *testing.T) {
 
 // Validates: R-SYM-008.
 func TestParseEnumNestedInStruct(t *testing.T) {
-	// Non-strict enum: TwinCAT includes enum constants as sub-items.
-	// Without the isEnumDataType guard, addOffset would expand these
-	// constants as struct children, breaking parse.
+	// Non-strict enum: TwinCAT includes enum constants as sub-items; without the isEnumDataType
+	// guard, addOffset expands them as struct children and breaks parse.
 	t.Run("non-strict enum with children", func(t *testing.T) {
 		datatypes := map[string]SymbolUploadDataType{
 			"E_MotorState": {
@@ -323,12 +322,8 @@ func TestParseEnumNestedInStruct(t *testing.T) {
 
 // Validates: R-SYM-008.
 func TestParseEnumWithoutDatatypes(t *testing.T) {
-	// When datatypes table is nil (on-demand mode), enum types can be parsed
-	// by inferring the base type from the symbol's byte size — but only for
-	// 1- and 2-byte widths. REAL/LREAL share 4 and 8 byte widths with
-	// DINT/LINT so the byte layout is ambiguous; inferBaseType refuses those
-	// widths and the parser surfaces "unknown format" so the caller resolves
-	// the type via LoadSymbols.
+	// Nil datatypes table (on-demand): enum base type is inferred from byte size, only for 1 and 2.
+	// 4 and 8 are ambiguous with REAL/LREAL, so the parser surfaces "unknown format" for LoadSymbols.
 	successCases := []struct {
 		name     string
 		dataType string
@@ -358,9 +353,8 @@ func TestParseEnumWithoutDatatypes(t *testing.T) {
 		})
 	}
 
-	// 4- and 8-byte unknown types must NOT be inferred — they could be a
-	// REAL/LREAL alias just as plausibly as a DINT/LINT enum. Parser must
-	// surface "unknown format" to push the caller to LoadSymbols.
+	// 4- and 8-byte unknown types must NOT be inferred (REAL/LREAL alias vs DINT/LINT enum); the
+	// parser must surface "unknown format" to push the caller to LoadSymbols.
 	refusedCases := []struct {
 		name     string
 		dataType string
@@ -399,9 +393,8 @@ func TestParseEnumWithoutDatatypes(t *testing.T) {
 
 // Validates: R-SYM-008.
 func TestArrayTypedefNotMistakenForEnum(t *testing.T) {
-	// A typedef array like "TYPE MyInts : ARRAY[0..2] OF INT;" has
-	// Children (array elements) and DataType="INT" — same as an enum.
-	// ArrayDim distinguishes them: arrays have ArrayDim > 0.
+	// A typedef array (TYPE MyInts : ARRAY[0..2] OF INT) has Children and DataType="INT" like an
+	// enum; ArrayDim > 0 tells them apart.
 	datatypes := map[string]SymbolUploadDataType{
 		"MyInts": {
 			Name:     "MyInts",
@@ -681,11 +674,9 @@ func TestMakeArrayChildren_ZeroElements(t *testing.T) {
 // --- inferBaseType ---
 
 // Validates: NO-SPEC (regression guard, awaiting spec backfill).
-// Pins size→base-type mapping: only 1 (SINT) and 2 (INT) are inferred.
-// 4 and 8 are deliberately refused regardless of BaseType — REAL/LREAL
-// share those widths with DINT/LINT and the byte layout cannot be
-// disambiguated without a datatype table. baseType is accepted for
-// future use but currently does not affect the result.
+// Pins size→base-type mapping: only 1 (SINT) and 2 (INT) are inferred; 4 and 8 are refused
+// regardless of BaseType (REAL/LREAL vs DINT/LINT ambiguity). baseType is accepted for future use
+// but does not affect the result.
 func TestInferBaseType(t *testing.T) {
 	tests := []struct {
 		size     uint32
@@ -1012,9 +1003,8 @@ func TestSymbolSumAddress_DirectFallbackNestedChild(t *testing.T) {
 // not enforced over the wire).
 // Validates: R-SYM-002.
 func TestAddOffsetDepthCap(t *testing.T) {
-	// Build a self-cycle: type "MyStruct" has a child of type "MyStruct".
-	// Real PLCs reject this at compile time; the wire response could in
-	// theory contain it through a buggy or malicious target.
+	// Self-cycle: type "MyStruct" has a child of type "MyStruct". PLCs reject this at compile
+	// time; a buggy or malicious target could still send it on the wire.
 	cyclic := SymbolUploadDataType{
 		DataType: "MyStruct",
 		Children: map[string]*SymbolUploadDataType{
@@ -1044,11 +1034,8 @@ func TestAddOffsetDepthCap(t *testing.T) {
 }
 
 func TestParseUploadSymbolInfoSymbols_EntryLengthTooShort(t *testing.T) {
-	// Build a symbol entry where EntryLength is smaller than the actual
-	// bytes consumed by the fixed-size header + name/type/comment.
-	// symbolEntry is 30 bytes; NameLength=5, TypeLength=4, CommentLength=0.
-	// Actual consumed = 30 + 5+1 + 4+1 + 0+1 = 42 bytes.
-	// Set EntryLength = 10 (too short) to trigger skip < 0.
+	// EntryLength too small: symbolEntry is 30 bytes, NameLength=5, TypeLength=4, CommentLength=0,
+	// so 42 bytes are consumed; EntryLength = 10 triggers skip < 0.
 	buf := new(bytes.Buffer)
 	entry := symbolEntry{
 		EntryLength:   10, // intentionally too small
@@ -1117,7 +1104,7 @@ func TestAddOffsetChildBaseType(t *testing.T) {
 	}
 
 	// A grandchild goes through the same path one level down; it must be
-	// stamped too, or every member of a nested struct keeps the old behaviour.
+	// stamped too, or every member of a nested struct keeps the old behavior.
 	deep, ok := children["stInner"].Children["nDeep"]
 	if !ok {
 		t.Fatal("missing grandchild 'nDeep'")

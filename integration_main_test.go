@@ -3,6 +3,7 @@
 package ads
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
@@ -27,7 +28,8 @@ func checkOutboundIP() error {
 	if plc == "" || host == "" {
 		return nil
 	}
-	conn, err := net.Dial("udp", net.JoinHostPort(plc, "48899")) // sends nothing
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(context.Background(), "udp", net.JoinHostPort(plc, "48899")) // sends nothing
 	if err != nil {
 		return fmt.Errorf("finding the outbound address to %s: %w", plc, err)
 	}

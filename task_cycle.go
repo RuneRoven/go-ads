@@ -138,9 +138,8 @@ const (
 	onChangeChecks       = 200_000 // on-change subscriptions times first-task cycles per second
 )
 
-// warnOverloadingCombinations warns once per connection about the settings that
-// overloaded TwinCAT 3 PLCs in tests, with the projected rate. It judges one
-// subscribe call. Caller holds plcTasksMu.
+// warnOverloadingCombinations warns once per connection about settings that overload
+// TwinCAT 3 PLCs, with the projected rate, per subscribe call. Caller holds plcTasksMu.
 func (sess *Session) warnOverloadingCombinations(reqs []notifRequest, first plcTask) {
 	var fastLong, onChange int
 	var unbatched float64
@@ -221,10 +220,8 @@ func (sess *Session) taskAt(ctx context.Context, c *Client, i int) (plcTask, err
 // taskTableBound matches the upper bound of "ARRAY [1..n] OF ...".
 var taskTableBound = regexp.MustCompile(`\[\s*-?\d+\s*\.\.\s*(\d+)\s*\]`)
 
-// readTaskCount reads the upper bound of TwinCAT_SystemInfoVarList._TaskInfo,
-// so the walk never asks past it: each such lookup is an "invalid array index"
-// error in the PLC's event log. No table (TwinCAT 2) is 0; a type it cannot
-// parse keeps the old walk, up to maxPLCTasks.
+// readTaskCount reads the _TaskInfo array bound so the walk stays inside it (past it logs
+// "invalid array index" in the PLC). TC2: 0; unparsable type: maxPLCTasks.
 func readTaskCount(ctx context.Context, c *Client) (int, error) {
 	info, err := c.GetSymbolInfoByName(ctx, "TwinCAT_SystemInfoVarList._TaskInfo")
 	if err != nil {
@@ -236,7 +233,7 @@ func readTaskCount(ctx context.Context, c *Client) (int, error) {
 	}
 	n, err := strconv.Atoi(m[1])
 	if err != nil {
-		return maxPLCTasks, nil
+		return maxPLCTasks, nil //nolint:nilerr // an unreadable bound means the full table
 	}
 	return min(n, maxPLCTasks), nil
 }
@@ -297,11 +294,8 @@ func unlessVerdict(err error) error {
 	return err
 }
 
-// inContextField returns the mode, the cycle field to send and the task context
-// of a subscription. An in-context mode carries a task context in the cycle
-// field: the symbol's own (program variables), or for a symbol that reports none
-// (globals) the task whose cycle equals CycleTime. Without either it falls back
-// to the plain mode, so the caller's CycleTime is never silently changed.
+// inContextField returns mode, cycle field and task context. In-context uses the symbol's task
+// (globals: the task whose cycle equals CycleTime), else the plain mode; CycleTime never changes.
 func (sess *Session) inContextField(ctx context.Context, mode TransMode, ctxMask uint8, cycle time.Duration) (TransMode, time.Duration, uint8) {
 	if !isInContextMode(mode) {
 		return mode, cycle, ctxMask
@@ -356,9 +350,8 @@ func (sess *Session) taskCycles(ctx context.Context) []time.Duration {
 // inContextFallbackMsg is logged when an in-context mode falls back to the plain one.
 const inContextFallbackMsg = "in-context mode not possible for this symbol, using the plain mode: it has no task context and no task runs at its CycleTime; taskCycles lists the CycleTimes that select a task"
 
-// noteInContextTask says at Info, once per task and connection, that in-context
-// subscriptions of symbols without a task context are checked in the task whose
-// cycle equals their CycleTime; the rest go to Debug.
+// noteInContextTask logs at Info, once per task and connection, that context-less symbols
+// are checked in the task whose cycle equals their CycleTime; repeats go to Debug.
 func (sess *Session) noteInContextTask(ctx context.Context, name string, ctxMask uint8, mode TransMode, ctxNo uint8) {
 	if ctxMask != 0 || !isInContextMode(mode) {
 		return

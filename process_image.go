@@ -7,25 +7,20 @@ import (
 	"math"
 )
 
-// Process Image I/O — EXPERIMENTAL. Direct access to the PLC's process image,
-// bypassing the symbol table to read and write raw I/O memory.
-//
-// WARNING: a wrong offset can change physical outputs (motors, valves, actuators).
-// The runtime may overwrite your write on the next scan, or conflict with the
-// running program. For diagnostics, commissioning and I/O testing; prefer
-// symbol-based access for normal operation.
+// Process Image I/O, EXPERIMENTAL: raw I/O memory access bypassing the symbol table.
+// WARNING: a wrong offset can change physical outputs, and the runtime may overwrite it next scan.
 
 // EXPERIMENTAL: ReadProcessInput reads bytes from the input process image at the given byte offset.
-func (c *Client) ReadProcessInput(ctx context.Context, byteOffset, length uint32) ([]byte, error) {
+func (c *Client) ReadProcessInput(ctx context.Context, byteOffset uint32, length uint32) ([]byte, error) {
 	return c.Read(ctx, uint32(GroupIoImageRwib), byteOffset, length)
 }
 
-// EXPERIMENTAL: ReadProcessOutput reads bytes from the output process image at the given byte offset.
-func (c *Client) ReadProcessOutput(ctx context.Context, byteOffset, length uint32) ([]byte, error) {
+// EXPERIMENTAL: ReadProcessOutput reads bytes from the output process image at a byte offset.
+func (c *Client) ReadProcessOutput(ctx context.Context, byteOffset uint32, length uint32) ([]byte, error) {
 	return c.Read(ctx, uint32(GroupIoImageRwob), byteOffset, length)
 }
 
-// EXPERIMENTAL: WriteProcessOutput writes bytes to the output process image at the given byte offset.
+// EXPERIMENTAL: WriteProcessOutput writes bytes to the output process image at a byte offset.
 func (c *Client) WriteProcessOutput(ctx context.Context, byteOffset uint32, data []byte) error {
 	return c.Write(ctx, uint32(GroupIoImageRwob), byteOffset, data)
 }

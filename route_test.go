@@ -34,12 +34,9 @@ func TestParseRouteResponse_RejectsInvokeIdMismatch(t *testing.T) {
 	}
 }
 
-// parseRouteResponse with a matching invokeID but NO error tag must return an
-// error. Previously the absence of tagResponseError was treated as success,
-// which masked malformed/truncated PLC responses — caller would see Connect
-// succeed and every subsequent ADS command fail with TargetNotFound. Updated
-// per v2.2 to require the error tag explicitly.
-//
+// parseRouteResponse with a matching invokeID but NO error tag must return an error: treating the
+// missing tagResponseError as success masked truncated PLC responses (Connect succeeds, every
+// later ADS command fails with TargetNotFound).
 // Validates: R-CMD-008.
 func TestParseRouteResponse_NoErrorTagRejected(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
@@ -206,16 +203,10 @@ func TestParseRouteResponse_WrongServiceID(t *testing.T) {
 	}
 }
 
-// F-25: AddRemoteRouteWithLogger must not panic when logger is nil.
-// A nil logger must be replaced by getDefaultLogger() before first use.
-//
-// Aimed at a local responder on an ephemeral port, never at 48899: passing a
-// bare "127.0.0.1" made this test write a real routeServiceAdd datagram (source
-// NetID 0.0.0.0.0.0, credentials in cleartext) to the host's own AMS router
-// port, and burn the full 6s retransmit budget whenever anything held that port
-// or ICMP port-unreachable was suppressed — invisibly, because the error was
-// discarded. Asserting err and the registration count also covers the host:port
-// branch of splitHostRouterPort.
+// AddRemoteRouteWithLogger must not panic when logger is nil; getDefaultLogger() replaces it.
+// Aimed at a local responder on an ephemeral port, never 48899: a bare 127.0.0.1 would send a real
+// routeServiceAdd (NetID 0.0.0.0.0.0, cleartext credentials) to the host's own router and burn the
+// 6s retransmit budget. Asserting err and count also covers splitHostRouterPort's host:port.
 func TestAddRemoteRouteWithLoggerNilLogger(t *testing.T) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -234,13 +225,9 @@ func TestAddRemoteRouteWithLoggerNilLogger(t *testing.T) {
 	}
 }
 
-// TestAddRoute_RetransmitsOnALostDatagram: one dropped UDP datagram must not fail
-// a registration.
-//
-// identify already retransmits three times, with a comment recording why: a single
-// dropped datagram was observed failing NewSession outright. Registration ran on
-// the same plant networks over the same shared port 48899 with a single Write and a
-// single Read, and its failure is the costlier one — Connect aborts on it.
+// TestAddRoute_RetransmitsOnALostDatagram: one dropped UDP datagram must not fail a registration.
+// identify already retransmits three times for that reason; registration shares the plant networks
+// and port 48899 with a single Write and Read, and its failure is costlier: Connect aborts.
 func TestAddRoute_RetransmitsOnALostDatagram(t *testing.T) {
 	router := startRouteResponder(t)
 	router.dropFirst.Store(1) // the first attempt is lost
@@ -258,22 +245,10 @@ func TestAddRoute_RetransmitsOnALostDatagram(t *testing.T) {
 	}
 }
 
-// TestAddRoute_ReadsTheSourceNetIDUnderItsLock: Session.AddRoute is exported and
-// callable from any goroutine, and it read sess.source with no lock while
-// localHandshake writes that field under tx.connMu from the reconnect goroutine.
-//
-// The read that matters is the one INSIDE the spawned goroutine: the code's own
-// comment says that goroutine outlives the AddRoute call when the caller's context
-// is cancelled, so the racing read is on a detached goroutine with no join. A torn
-// NetID there registers a route for a spliced identity — the PLC answers nothing,
-// the session burns its whole unserved/cooldown budget, and a junk entry is left in
-// the device's route table, which is the failure shape that took two TC3 devices
-// mute (see route.go on duplicate entries for one NetID).
-//
-// The assertion is the race detector's; this test earns its place in the -race job.
-// It is deterministic in the accesses it makes, not in whether the detector sees
-// them, so the value assertion below stands in when it does not: every registration
-// must carry one of the two whole NetIDs, never a mixture of both.
+// TestAddRoute_ReadsTheSourceNetIDUnderItsLock: AddRoute is exported and read sess.source
+// unlocked while localHandshake writes it under tx.connMu. The read that matters is in the
+// spawned goroutine, which outlives AddRoute on caller cancel; a torn NetID registers a junk
+// route. -race is the oracle; the value check stands in.
 func TestAddRoute_ReadsTheSourceNetIDUnderItsLock(t *testing.T) {
 	router := startRouteResponder(t)
 
@@ -286,13 +261,12 @@ func TestAddRoute_ReadsTheSourceNetIDUnderItsLock(t *testing.T) {
 
 	first := [6]byte{10, 0, 0, 1, 1, 1}
 	second := [6]byte{192, 168, 3, 52, 1, 1}
-	sess.tx.connMu.Lock()
+	sess.sourceMu.Lock()
 	sess.source = AMSAddress{NetID: first, Port: 10500}
-	sess.tx.connMu.Unlock()
+	sess.sourceMu.Unlock()
 
-	// The writer, doing exactly what localHandshake does: replace the whole address
-	// under tx.connMu. Every byte differs between the two NetIDs, so a torn read is
-	// visible in the value and not only to the detector.
+	// The writer does what localHandshake does: replace the whole address under sourceMu. Every byte
+	// differs between the two NetIDs, so a torn read shows in the value, not only to the detector.
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
@@ -301,9 +275,9 @@ func TestAddRoute_ReadsTheSourceNetIDUnderItsLock(t *testing.T) {
 			if i%2 == 0 {
 				next = second
 			}
-			sess.tx.connMu.Lock()
+			sess.sourceMu.Lock()
 			sess.source = AMSAddress{NetID: next, Port: 10500}
-			sess.tx.connMu.Unlock()
+			sess.sourceMu.Unlock()
 		}
 	}()
 
@@ -324,15 +298,10 @@ func TestAddRoute_ReadsTheSourceNetIDUnderItsLock(t *testing.T) {
 	}
 }
 
-// TestAddRoute_IgnoresAnUnrelatedDatagram: a datagram that is not our answer must
-// be skipped, not treated as a failure.
-//
-// The noise has to come from the responder's own address. An earlier version of
-// this test opened a second UDP socket and wrote to the router, which proved
-// nothing: the client dials a CONNECTED socket (net.DialUDP), so it only ever
-// receives from the address it dialled and the junk never reached the code under
-// test. Verified by mutation — making the skip branch fail immediately left that
-// version green.
+// TestAddRoute_IgnoresAnUnrelatedDatagram: a datagram that is not our answer must be skipped.
+// Noise must come from the responder's own address: the client dials a CONNECTED socket
+// (net.DialUDP) and only receives from it, so a second socket's junk never reaches the code.
+// Mutation-verified: making the skip branch fail immediately turns it red.
 func TestAddRoute_IgnoresAnUnrelatedDatagram(t *testing.T) {
 	router := startRouteResponder(t)
 	router.noiseFirst.Store(1)
@@ -351,13 +320,9 @@ func TestAddRoute_IgnoresAnUnrelatedDatagram(t *testing.T) {
 	}
 }
 
-// TestAddRoute_RefusalIsNotRetransmitted: an answer that says no must be reported
-// at once.
-//
-// parseRouteResponse's error covered both "not ours" and "ours, and refused", and
-// both landed in the skip-and-keep-reading branch. So a wrong password — answered
-// immediately by the router — was waited out for the whole 6s budget and the packet,
-// password included, went on the wire three times.
+// TestAddRoute_RefusalIsNotRetransmitted: an answer that says no must be reported at once.
+// "Not ours" and "ours, refused" must not share the skip-and-keep-reading branch, or a wrong
+// password is waited out for the 6s budget and sent three times.
 func TestAddRoute_RefusalIsNotRetransmitted(t *testing.T) {
 	router := startRouteResponder(t)
 	router.reply.Store(int64(0x706)) // whatever the router says no with

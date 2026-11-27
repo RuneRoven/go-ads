@@ -6,27 +6,15 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// scriptableServer is a programmable wire-level ADS PLC stub.
-//
-// Unlike echoServer (client_test.go), which always returns an empty Read
-// response with InvokeID echoed, scriptableServer dispatches each inbound
-// AMS frame to a per-test handler keyed by (CommandID, group). Tests
-// register handlers per command (or per WriteRead group) and the server
-// constructs a canonical response from the handler's return value.
-//
-// Default behavior: any (cmd, group) pair without a registered handler
-// returns ReturnCodeDeviceServiceNotSupported. Inbound frames are recorded
-// for post-test assertions.
-//
-// All registration helpers are concurrency-safe and may be called BEFORE
-// or AFTER startScriptableServer() returns; the per-conn handle goroutine
-// looks up handlers under the server's mutex on every request.
+// scriptableServer is a programmable wire-level ADS PLC stub: handlers are keyed by
+// (CommandID, group); unregistered pairs get ReturnCodeDeviceServiceNotSupported.
 
 // addNotifRequest mirrors the wire-level AddDeviceNotification payload.
 type addNotifRequest struct {
@@ -54,8 +42,8 @@ type (
 	writeReadHandler func(req []byte) []byte
 	// writeReadCodeHandler is a writeReadHandler that can refuse with an ADS code.
 	writeReadCodeHandler func(req []byte) (ReturnCode, []byte)
-	writeHandler         func(group, offset uint32, data []byte) ReturnCode
-	readHandler          func(group, offset, length uint32) (ReturnCode, []byte)
+	writeHandler         func(group uint32, offset uint32, data []byte) ReturnCode
+	readHandler          func(group uint32, offset uint32, length uint32) (ReturnCode, []byte)
 )
 
 type scriptableServer struct {
@@ -66,32 +54,20 @@ type scriptableServer struct {
 
 	stopOnce sync.Once
 	// quit is closed by stop() so a handler parked in an injected delay leaves
-	// immediately. An uninterruptible sleep ignores the socket close, so every test
-	// arming a long delayBefore used to pay stop()'s full 2s wait cap — the same
-	// mistake as the untracked connections above, on the other path.
+	// immediately instead of costing stop()'s full 2s wait cap.
 	quit chan struct{}
 
-	// dropAlwaysMu guards dropAlways and is deliberately NOT s.mu. dispatch holds
-	// s.mu for the whole handler and acceptLoop takes it per accept, so anything
-	// evaluated under s.mu can stall new accepts — and the test this injector
-	// exists for counts accepts. A separate lock makes that interaction
-	// impossible rather than merely unlikely.
+	// dropAlwaysMu guards dropAlways and is deliberately NOT s.mu: dispatch holds s.mu for
+	// the whole handler, which would stall the accepts the dropConnAlways test counts.
 	dropAlwaysMu sync.Mutex
-	// dropAlways implements dropConnAlways: close the connection instead of
-	// answering EVERY occurrence of a command, until stopDroppingConn clears it.
-	//
-	// dropConnAfter cannot stand in for this: it deletes its own key once it
-	// fires, so a probe can only be made to fail at transport level ONCE. A
-	// redial loop that dials on every failed probe needs the failure to repeat,
-	// which is exactly the storm condition awaitRouteActive's cap exists to bound.
+	// dropAlways implements dropConnAlways: close the connection on EVERY occurrence of a
+	// command until cleared. dropConnAfter disarms after one firing, so it cannot do this.
 	dropAlways map[CommandID]bool
 
 	mu sync.Mutex // guards every field below
 
-	// conns are the accepted client connections, tracked so stop() can close
-	// them. Closing only the listener leaves every handle() goroutine blocked in
-	// io.ReadFull until the client happens to hang up, which cost each test using
-	// this stub the full 2s stop() timeout.
+	// conns are the accepted client connections, tracked so stop() can close them;
+	// otherwise each handle() goroutine blocks in io.ReadFull until the client hangs up.
 	conns  map[net.Conn]struct{}
 	closed bool
 
@@ -116,18 +92,14 @@ type scriptableServer struct {
 	dropAfter map[CommandID]int
 	dropSeen  map[CommandID]int
 
-	// amsErrAfter/amsErrCode/amsErrSeen implement amsErrorAfter: answer the nth
-	// and every later occurrence of a command with an AMS-header ErrorCode
-	// instead of a normal reply. Models a TwinCAT system dropping into CONFIG —
-	// the router keeps answering, the runtime port stops existing.
+	// amsErrAfter/amsErrCode/amsErrSeen implement amsErrorAfter: answer the nth and later
+	// occurrences with an AMS-header ErrorCode (a TwinCAT system in CONFIG).
 	amsErrAfter map[CommandID]int
 	amsErrCode  map[CommandID]uint32
 	amsErrSeen  map[CommandID]int
 
-	// closeAfterReply implements answerThenClose: answer the nth occurrence of a
-	// command normally, then close the connection. Models the PLC behaviour that
-	// matters most here — a reply followed immediately by a route-idle close, a
-	// runtime restart, or an RST.
+	// closeAfterReply implements answerThenClose: answer the nth occurrence normally,
+	// then close (route-idle close, runtime restart or RST).
 	closeAfterReply map[CommandID]int
 
 	// adsState is what ReadState reports; zero means RUN. Lets a test put the stub
@@ -142,18 +114,14 @@ type scriptableServer struct {
 	// the accept loop is running.
 	acceptCount atomic.Int64
 
-	// peerAddr, when set, makes the stub answer on a connection IT opens to that
-	// address instead of on the client's connection — the behaviour measured on a
-	// TC/RTOS device, which treats a registered route as a peer router. Requests
-	// are still accepted on the client's connection.
+	// peerAddr, when set, makes the stub answer on a connection it opens to that address,
+	// as a TC/RTOS device does for a registered route. Requests still arrive on the client's.
 	peerAddr atomic.Pointer[string]
 	peerMu   sync.Mutex
 	peerConn net.Conn
 
-	// unanswered counts requests the stub processed but could not reply to
-	// because the peer connection was not up yet. It is a counter rather than a
-	// t.Logf because this goroutine can outlive the test, and logging after the
-	// test returns kills the whole binary.
+	// unanswered counts requests with no peer connection up yet. A counter, not t.Logf:
+	// this goroutine can outlive the test, and logging after it returns kills the binary.
 	unanswered atomic.Int64
 }
 
@@ -164,7 +132,7 @@ type delayKey struct {
 
 func startScriptableServer(t *testing.T) *scriptableServer {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -177,9 +145,7 @@ func startScriptableServer(t *testing.T) *scriptableServer {
 	s.host, s.port, s.ln = addr.IP.String(), addr.Port, ln
 	s.wg.Add(1)
 	go s.acceptLoop()
-	// Belt and braces: most callers `defer srv.stop()`, but a t.Fatalf before that
-	// line, or a test that forgets it, would otherwise leave the goroutines running
-	// for the rest of the process. stop() is idempotent, so both can fire.
+	// Callers usually `defer srv.stop()`, but this covers an early t.Fatalf; stop() is idempotent.
 	t.Cleanup(s.stop)
 	return s
 }
@@ -255,11 +221,8 @@ func (s *scriptableServer) stop() {
 	})
 }
 
-// closeClientConns closes every accepted client connection and leaves the
-// listener up, so the session's next dial is still served.
-//
-// stop() cannot stand in for this: it closes the listener too, so a session that
-// is supposed to redial after the drop has nothing to redial to.
+// closeClientConns closes every accepted client connection and leaves the listener up
+// so the next dial is served; stop() also closes the listener.
 func (s *scriptableServer) closeClientConns() {
 	s.mu.Lock()
 	conns := make([]net.Conn, 0, len(s.conns))
@@ -322,9 +285,8 @@ func (s *scriptableServer) onDeleteDeviceNotification(fn func(handle uint32) Ret
 	s.mu.Unlock()
 }
 
-// delayBefore injects artificial latency for a particular (cmd, group)
-// before the handler runs. Pass group=0 for commands without an index group
-// (AddDeviceNotification, DeleteDeviceNotification, ReadDeviceInfo, ReadState).
+// delayBefore injects latency for a (cmd, group) before the handler runs. Pass group=0
+// for commands without an index group (notifications, ReadDeviceInfo, ReadState).
 func (s *scriptableServer) setADSState(state ADSState) {
 	s.mu.Lock()
 	s.adsState = state
@@ -337,25 +299,11 @@ func (s *scriptableServer) delayBefore(cmd CommandID, group uint32, d time.Durat
 	s.mu.Unlock()
 }
 
-// dropConnAlways closes the connection instead of answering any occurrence of
-// cmd, for as long as it stays armed. The listener stays up, so the client's
-// next dial is still accepted — which is what makes a redial loop observable
-// through accepts().
-//
-// Sticky on purpose. dropConnAfter disarms itself on its first firing
-// (see dropAlways), so it cannot reproduce a probe that keeps failing at
-// transport level.
+// dropConnAlways closes the connection instead of answering any occurrence of cmd while
+// armed. The listener stays up, so redials are observable via accepts(). Sticky.
 func (s *scriptableServer) dropConnAlways(cmd CommandID) {
 	s.dropAlwaysMu.Lock()
 	s.dropAlways[cmd] = true
-	s.dropAlwaysMu.Unlock()
-}
-
-// stopDroppingConn disarms dropConnAlways for cmd, so a test can let the
-// session recover and assert on what it does next.
-func (s *scriptableServer) stopDroppingConn(cmd CommandID) {
-	s.dropAlwaysMu.Lock()
-	delete(s.dropAlways, cmd)
 	s.dropAlwaysMu.Unlock()
 }
 
@@ -443,6 +391,7 @@ func (s *scriptableServer) handle(c net.Conn) {
 			if len(payload) >= 4 {
 				group = binary.LittleEndian.Uint32(payload[0:4])
 			}
+		default:
 		}
 
 		// Honor any registered delay before dispatching.
@@ -466,9 +415,7 @@ func (s *scriptableServer) handle(c net.Conn) {
 			return // deferred c.Close() drops it
 		}
 
-		// Drop the connection instead of answering, once the configured number
-		// of this command has been seen. Models a PLC/link failure landing
-		// mid-operation, which no amount of canned error codes reproduces: the
+		// Drop the connection instead of answering once the configured count is seen: the
 		// client sees EOF on a request it already sent.
 		s.mu.Lock()
 		dropAt, armed := s.dropAfter[cmd]
@@ -482,10 +429,8 @@ func (s *scriptableServer) handle(c net.Conn) {
 		}
 		s.mu.Unlock()
 
-		// Answer with an AMS-header ErrorCode from the nth occurrence of this
-		// command onward. Sticky, unlike dropAfter: a system in CONFIG does not
-		// come back on its own. The handler still runs, so a test can keep
-		// counting the requests that reached the stub.
+		// Answer with an AMS-header ErrorCode from the nth occurrence onward. Sticky: a system in
+		// CONFIG does not recover. The handler still runs so tests can count requests.
 		s.mu.Lock()
 		var amsErr uint32
 		if amsErrAt, armed := s.amsErrAfter[cmd]; armed {
@@ -499,17 +444,14 @@ func (s *scriptableServer) handle(c net.Conn) {
 		respPayload := s.dispatch(cmd, group, payload)
 		out, werr := s.responseWriter(c)
 		if werr != nil {
-			// Faithful to the measured device: the request was accepted and
-			// processed, the answer simply goes somewhere we cannot reach right
-			// now. The client connection stays OPEN — closing it would look like a
-			// transport drop, which is a different failure entirely.
+			// The request was processed but the answer cannot be delivered yet. The client
+			// connection stays open: closing it would look like a transport drop.
 			s.unanswered.Add(1)
 			continue
 		}
 		if err := writeResponse(out, body, cmd, invokeID, respPayload, amsErr); err != nil {
-			// A failed write to the stub's OWN peer connection has to invalidate it,
-			// or the cached conn keeps being handed out and every later response goes
-			// nowhere — one broken dial-back poisoning the rest of the test.
+			// A failed write to the stub's own peer connection must invalidate the cached conn,
+			// or every later response goes nowhere.
 			s.discardPeerConn(out)
 			return
 		}
@@ -537,9 +479,8 @@ func (s *scriptableServer) answerViaPeerConnection(addr string) {
 	s.peerAddr.Store(&a)
 }
 
-// responseWriter returns where a response should be written: the client's
-// connection normally, or the stub's own connection to the client when
-// answerViaPeerConnection is armed.
+// responseWriter returns the client's connection, or the stub's own connection to the
+// client when answerViaPeerConnection is armed.
 func (s *scriptableServer) responseWriter(client net.Conn) (net.Conn, error) {
 	addr := s.peerAddr.Load()
 	if addr == nil {
@@ -550,7 +491,8 @@ func (s *scriptableServer) responseWriter(client net.Conn) (net.Conn, error) {
 	if s.peerConn != nil {
 		return s.peerConn, nil
 	}
-	c, err := net.DialTimeout("tcp4", *addr, 2*time.Second)
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	c, err := dialer.DialContext(context.Background(), "tcp4", *addr)
 	if err != nil {
 		return nil, err
 	}
@@ -558,8 +500,7 @@ func (s *scriptableServer) responseWriter(client net.Conn) (net.Conn, error) {
 	return c, nil
 }
 
-// discardPeerConn drops the cached peer connection if it is the one that just
-// failed, so the next response redials instead of writing into a dead socket.
+// discardPeerConn drops the cached peer connection if it is the one that failed.
 // Compares identity: another goroutine may already have replaced it.
 func (s *scriptableServer) discardPeerConn(failed net.Conn) {
 	s.peerMu.Lock()
@@ -583,9 +524,8 @@ func (s *scriptableServer) answerThenClose(cmd CommandID, n int) {
 	s.mu.Unlock()
 }
 
-// dropConnAfter closes the connection without answering the nth occurrence of
-// cmd (1-based), then disarms. Use to land a transport failure in the middle of
-// a multi-request operation.
+// dropConnAfter closes the connection without answering the nth occurrence of cmd
+// (1-based), then disarms. Lands a transport failure mid-operation.
 func (s *scriptableServer) dropConnAfter(cmd CommandID, n int) {
 	s.mu.Lock()
 	if s.dropAfter == nil {
@@ -597,13 +537,8 @@ func (s *scriptableServer) dropConnAfter(cmd CommandID, n int) {
 	s.mu.Unlock()
 }
 
-// amsErrorAfter answers the nth occurrence of cmd (1-based) and every one after
-// it with code in the AMS header's ErrorCode field instead of a reply. Use to
-// land a router-level rejection — a TwinCAT system in CONFIG answers 0x06 for
-// every request to a runtime port — as opposed to dropConnAfter's dead socket.
-//
-// Deliberately sticky: unlike dropConnAfter this never disarms, because the
-// condition it models does not clear itself.
+// amsErrorAfter answers the nth occurrence of cmd (1-based) and all later ones with code
+// in the AMS ErrorCode field (a runtime-port request in CONFIG answers 0x06). Never disarms.
 func (s *scriptableServer) amsErrorAfter(cmd CommandID, n int, code ReturnCode) {
 	s.mu.Lock()
 	if s.amsErrAfter == nil {
@@ -727,6 +662,7 @@ func (s *scriptableServer) dispatch(cmd CommandID, group uint32, payload []byte)
 		}
 		binary.LittleEndian.PutUint16(out[4:6], uint16(state))
 		return out
+	default:
 	}
 	return respondErrorBytes(ReturnCodeDeviceServiceNotSupported)
 }
@@ -781,7 +717,7 @@ func buildSumDeleteNotifPayload(codes []ReturnCode) []byte {
 
 // buildSymbolInfoPayload encodes a GetSymbolInfoByName response: symbolEntry
 // struct followed by name+0, datatype+0, comment+0.
-func buildSymbolInfoPayload(name, dataType, comment string, group, offset, size uint32, baseType ADSDataType, flags SymbolFlag) []byte {
+func buildSymbolInfoPayload(name string, dataType string, comment string, group uint32, offset uint32, size uint32, baseType ADSDataType, flags SymbolFlag) []byte {
 	entry := symbolEntry{
 		IGroup:        group,
 		IOffs:         offset,
@@ -828,13 +764,8 @@ func decodeAddNotifRequest(payload []byte) addNotifRequest {
 	return r
 }
 
-// writeResponse builds and writes a complete response frame.
-// reqBody is the original 32-byte AMS header (used to swap target/source).
-// respPayload is the post-header response data.
-//
-// amsErr, when non-zero, goes into the AMS header's ErrorCode field and the body
-// is dropped: an AMS rejection never carries a response, and client.go rejects
-// the frame outright unless Length matches the body actually written.
+// writeResponse builds and writes a response frame from the request's AMS header. A
+// non-zero amsErr goes in ErrorCode and drops the body (client.go checks Length).
 func writeResponse(c net.Conn, reqBody []byte, cmd CommandID, invokeID uint32, respPayload []byte, amsErr uint32) error {
 	if amsErr != 0 {
 		respPayload = nil
@@ -853,7 +784,7 @@ func writeResponse(c net.Conn, reqBody []byte, cmd CommandID, invokeID uint32, r
 	respHdr := make([]byte, 6)
 	binary.LittleEndian.PutUint32(respHdr[2:6], uint32(len(respBody)))
 
-	if _, err := c.Write(append(respHdr, respBody...)); err != nil {
+	if _, err := c.Write(slices.Concat(respHdr, respBody)); err != nil {
 		return err
 	}
 	return nil
@@ -905,7 +836,7 @@ func TestScriptableServer_Smoke(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{0x42}
 	})
 
@@ -927,17 +858,8 @@ func TestScriptableServer_Smoke(t *testing.T) {
 	}
 }
 
-// newWiredTestSession builds a Session whose .client is the *Client wired
-// to srv. The FSM is transitioned to Connected so isClosed/isReconnecting
-// short-circuits behave like a live session.
-//
-// Optional SessionOptions are applied after construction so tests can
-// override defaults (e.g. WithSymbolVersionStrategy, WithOnDisconnect).
-// lifecycle.ctx + lifecycle.shutdown are pre-initialised so sess.Close()
-// is safe to call from tests; autoReconnect defaults to false to avoid
-// spawning the Reconnect goroutine on disconnect.
-//
-// Caller is responsible for c.Close() at end of test (typically via t.Cleanup).
+// newWiredTestSession builds a Connected Session whose .client is wired to srv, with
+// autoReconnect off. SessionOptions apply after construction; caller closes the client.
 func newWiredTestSession(t *testing.T, srv *scriptableServer, opts ...SessionOption) (*Session, *Client) {
 	t.Helper()
 	c, err := Dial(srv.host, srv.port, AMSAddress{}, AMSAddress{}, 5*time.Second)
@@ -945,44 +867,34 @@ func newWiredTestSession(t *testing.T, srv *scriptableServer, opts ...SessionOpt
 		t.Fatalf("Dial scriptable server: %v", err)
 	}
 	t.Cleanup(func() { _ = c.Close() })
-	// Sessions from this helper cannot be Close()d — the Client comes from Dial with
-	// a context of its own, so Close's wait for its workers never returns (see
-	// newDialableTestSession). Any background goroutine keyed on closedCh therefore
-	// outlives the test unless it is signalled here. Left unsignalled, a heartbeat
-	// watcher from one test kept running for the remainder of the process; in a real
-	// integration run that was 1468 warning lines across 666 later tests.
+	// These sessions cannot be Close()d (Close waits on Dial's own-context workers forever),
+	// so signal closedCh here or goroutines keyed on it outlive the test.
 
 	sess := &Session{
-		tx:            c.tx,
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 		lifecycle:     &sessionLifecycle{closedCh: make(chan struct{})},
 		logger:        getDefaultLogger(),
 	}
 	sess.client.Store(c)
-	// Pre-init ctx/shutdown so sess.Close() is safe in test paths that
-	// exercise the close lifecycle (e.g. SymbolVersionClose strategy).
-	// parentCtx too, matching NewSession: tearDownAndReset re-derives
-	// lifecycle.ctx from it, so a helper that leaves it nil diverges from
-	// production on every path that redials.
+	// Pre-init ctx/shutdown/parentCtx so sess.Close() is safe in close-lifecycle tests,
+	// matching NewSession.
 	sess.lifecycle.parentCtx = context.Background()
 	sess.lifecycle.ctx, sess.lifecycle.shutdown = context.WithCancel(sess.lifecycle.parentCtx)
-	// Walk the FSM through Connecting → Connected so isClosed/isReconnecting
-	// readers see a live session. Direct atomic store keeps the test helper
-	// simple — production transitions go through transitionTo.
+	// Walk the FSM to Connected so isClosed/isReconnecting see a live session; a direct
+	// atomic store, whereas production goes through transitionTo.
 	sess.lifecycle.state.value.Store(uint32(SessionStateConnected))
 	for _, opt := range opts {
 		opt(sess)
 	}
-	// The client is dialled above, so options meant for it must be copied over.
+	// The client is dialed above, so options meant for it must be copied over.
 	if sess.requestTimeout > 0 {
 		c.requestTimeout = sess.requestTimeout
 	}
 	t.Cleanup(func() {
 		sess.markClosed() // see the note above the Client cleanup
 		sess.lifecycle.shutdown()
-		sess.heartbeatWG.Wait()
-		sess.shellWG.Wait()
+		sess.wg.Wait()
 	})
 	// As Connect does: subscriptions are accepted once a restore ran. A test that
 	// changes heartbeat fields afterwards restores again to apply them.

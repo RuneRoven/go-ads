@@ -8,15 +8,8 @@ import (
 	"time"
 )
 
-// symbol_view_test.go — SymbolView snapshot + iteration unit tests.
-//
-// Covers:
-//   - R-VIEW-001 (snapshot consistency)
-//   - R-VIEW-002 (IsValid distinguishes zero from live)
-//   - R-VIEW-003 (Children returns fresh map)
-//   - R-VIEW-004 (ChildrenWalk no deadlock — fn may take cache.lock)
-//   - R-VIEW-005 (ListSymbols error before LoadSymbols)
-//   - R-VIEW-007 (SymbolView field-read after Close)
+// SymbolView tests: R-VIEW-001 snapshot, R-VIEW-002 IsValid, R-VIEW-003 Children fresh map,
+// R-VIEW-004 ChildrenWalk no deadlock, R-VIEW-005 ListSymbols pre-load, R-VIEW-007 after Close.
 
 // newViewTestSession constructs a Session minimal enough for SymbolView
 // tests: cache + lifecycle. No client, no transport.
@@ -30,7 +23,7 @@ func newViewTestSession() *Session {
 }
 
 // captureSymbol seeds the cache with a symbol and returns a SymbolView.
-func captureSymbol(sess *Session, name, value string, parsed bool) (SymbolView, *symbol) {
+func captureSymbol(sess *Session, name string, value string, parsed bool) (SymbolView, *symbol) {
 	sym := &symbol{
 		FullName:    name,
 		Name:        name,
@@ -48,10 +41,8 @@ func captureSymbol(sess *Session, name, value string, parsed bool) (SymbolView, 
 	return v, sym
 }
 
-// TestSymbolView_SnapshotConsistency captures a view, mutates the underlying
-// symbol via cache.lock, asserts the view's fields reflect the SNAPSHOT
-// instant (not the post-mutation state).
-//
+// TestSymbolView_SnapshotConsistency mutates the underlying symbol via cache.lock after capturing
+// a view and asserts the view keeps the SNAPSHOT-instant fields.
 // Validates: R-VIEW-001 (SymbolView is a snapshot).
 func TestSymbolView_SnapshotConsistency(t *testing.T) {
 	sess := newViewTestSession()
@@ -93,10 +84,8 @@ func TestSymbolView_IsValid(t *testing.T) {
 	}
 }
 
-// TestSymbolView_ChildrenReturnsFreshMap captures a SymbolView with children,
-// calls Children() twice, mutates the first map, asserts the second
-// returned map is unaffected.
-//
+// TestSymbolView_ChildrenReturnsFreshMap mutates the map from one Children() call and asserts a
+// second call's map is unaffected.
 // Validates: R-VIEW-003 (Children returns fresh map per call).
 func TestSymbolView_ChildrenReturnsFreshMap(t *testing.T) {
 	sess := newViewTestSession()
@@ -146,11 +135,9 @@ func TestSymbolView_ChildrenReturnsFreshMap(t *testing.T) {
 	}
 }
 
-// TestSymbolView_ChildrenWalk_FnMayTakeCacheLock asserts ChildrenWalk
-// snapshots the subtree, releases cache.lock, then invokes fn. fn may
-// safely call any Session method (e.g. GetSymbol which itself takes
+// TestSymbolView_ChildrenWalk_FnMayTakeCacheLock asserts ChildrenWalk snapshots the subtree and
+// releases cache.lock before invoking fn, so fn may call Session methods (GetSymbol takes
 // cache.lock) without deadlock.
-//
 // Validates: R-VIEW-004 (ChildrenWalk collect-then-iterate, no deadlock).
 func TestSymbolView_ChildrenWalk_FnMayTakeCacheLock(t *testing.T) {
 	sess := newViewTestSession()
@@ -190,10 +177,8 @@ func TestSymbolView_ChildrenWalk_FnMayTakeCacheLock(t *testing.T) {
 	}
 }
 
-// TestListSymbols_ErrorBeforeLoadSymbols asserts ListSymbols returns an
-// error when full discovery has not been performed (cache.symbolsFullyLoaded
-// is false).
-//
+// TestListSymbols_ErrorBeforeLoadSymbols asserts ListSymbols errors while
+// cache.symbolsFullyLoaded is false.
 // Validates: R-VIEW-005 (ListSymbols requires full discovery).
 func TestListSymbols_ErrorBeforeLoadSymbols(t *testing.T) {
 	sess := newViewTestSession()
@@ -204,26 +189,18 @@ func TestListSymbols_ErrorBeforeLoadSymbols(t *testing.T) {
 	}
 }
 
-// TestSymbolView_FieldReadAfterClose asserts reading view fields (Name,
-// FullName, Value, Parsed) after the Session reaches the Closed state
-// returns the snapshotted values without panic. Children()/ChildrenWalk()
-// may legally fail or return nil after Close — this test asserts only the
-// chosen behavior.
-//
-// Uses a synthetic Session (no real Client) and drives the FSM directly
-// to Closed; full Close() with handle-release walks would dereference the
-// nil client.
-//
+// TestSymbolView_FieldReadAfterClose asserts Name, FullName, Value and Parsed still return the
+// snapshot after Closed (Children may fail). Synthetic Session driven to Closed: full Close()
+// would deref the nil client.
 // Validates: R-VIEW-007 (read-after-Close is allowed, snapshot semantics).
 func TestSymbolView_FieldReadAfterClose(t *testing.T) {
 	sess := newViewTestSession()
 	view, _ := captureSymbol(sess, "MAIN.z", "7", true)
 
-	// Drive FSM to Closed without invoking real Close() (which would
-	// nil-deref c.client). The contract under test is read-after-Closed,
-	// not the close path itself.
-	sess.lifecycle.state.transitionTo(SessionStateConstructed)
-	sess.lifecycle.state.transitionTo(SessionStateClosed)
+	// Drive the FSM to Closed without real Close() (it would nil-deref c.client); the contract under
+	// test is read-after-Closed.
+	sess.lifecycle.state.set(SessionStateConstructed)
+	sess.lifecycle.state.set(SessionStateClosed)
 	close(sess.lifecycle.closedCh)
 
 	// Field reads must not panic; values are the snapshot.
@@ -272,15 +249,10 @@ func TestCollectSubtreeDepthCap(t *testing.T) {
 	}
 }
 
-// TestBaseTypeName_LayeredResolution exercises the public BaseTypeName
-// orchestrator across its three layers in the documented priority order:
-//  1. Protocol BaseType (ADST_ code) — authoritative when set.
-//  2. Datatype-table lookup by DataType name — for ADST_BIGTYPE aliases.
-//  3. Size-based inference — 1- and 2-byte widths only (4/8 deliberately
-//     refused to avoid REAL/LREAL ambiguity).
-//
-// A regression that swaps the layer order would silently corrupt parsing
-// for symbols where layers disagree (TC2 enums, type aliases).
+// TestBaseTypeName_LayeredResolution exercises BaseTypeName's layers in priority order: (1)
+// protocol BaseType ADST_ code, authoritative when set; (2) datatype-table lookup by DataType
+// name, for ADST_BIGTYPE aliases; (3) size inference for 1- and 2-byte only (4/8 refused:
+// REAL/LREAL ambiguity). A swapped order would corrupt TC2 enums and aliases.
 func TestBaseTypeName_LayeredResolution(t *testing.T) {
 	t.Run("layer1_adst_primitive_wins", func(t *testing.T) {
 		// BaseType=ADSTReal32 should resolve to "REAL" regardless of any
@@ -387,16 +359,10 @@ func TestBaseTypeName_LayeredResolution(t *testing.T) {
 	})
 }
 
-// TestBaseTypeName_UnresolvableWarnsOnceWithARemedy.
-//
-// The case the plugin fell into: a 4-byte user-defined type (a DINT-backed enum)
-// with no datatype table. BaseTypeName has to return "" — 4 and 8 are ambiguous
-// widths, and this getter has no context to fetch a table with, nor permission to,
-// since a caller running with symbol loading off has declined that upload. What it
-// must NOT do is return "" silently, which is what shipped the value downstream as
-// an unconverted string with nothing in the log or the return to say why.
-//
-// Once per symbol, because a consumer may call this per sample.
+// TestBaseTypeName_UnresolvableWarnsOnceWithARemedy: a 4-byte user-defined type (DINT-backed
+// enum) with no datatype table must return "" (4 and 8 are ambiguous; the getter cannot fetch a
+// table, as symbol loading may be off) but not silently, or the value goes downstream as an
+// unconverted string with no log. Warns once per symbol, as consumers may call it per sample.
 func TestBaseTypeName_UnresolvableWarnsOnceWithARemedy(t *testing.T) {
 	logs := &testLogHandler{}
 	sess := newViewTestSession()
@@ -575,12 +541,10 @@ func TestTestLogHandler_QualifiesGroups(t *testing.T) {
 	}
 }
 
-// TestTestLogHandler_GroupQualifiesOnlyLaterAttrs covers the reverse call order
-// of TestTestLogHandler_QualifiesGroups: a group opened after an attribute must
-// not reach back and qualify it. A handler that applied the group prefix that
-// happened to be open at Handle time would record "net.request_id" here, and a
-// test asserting on "request_id" would then fail for a reason that exists only
-// in the helper.
+// TestTestLogHandler_GroupQualifiesOnlyLaterAttrs covers the reverse order of
+// TestTestLogHandler_QualifiesGroups: a group opened after an attribute must not qualify it.
+// Applying the group open at Handle time would record "net.request_id" and fail a test asserting
+// "request_id" for a helper-only reason.
 func TestTestLogHandler_GroupQualifiesOnlyLaterAttrs(t *testing.T) {
 	logs := &testLogHandler{}
 	lg := slog.New(logs)
@@ -646,8 +610,8 @@ func TestTestLogHandler_ResolvesLogValuer(t *testing.T) {
 func TestLoadSymbolList_AfterLoadSymbolsClearsFullyLoaded(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onRead(GroupSymbolUploadInfo2, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, make([]byte, 24) })
-	srv.onRead(GroupSymbolUpload, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
+	srv.onRead(GroupSymbolUploadInfo2, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, make([]byte, 24) })
+	srv.onRead(GroupSymbolUpload, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
 	sess, _ := newWiredTestSession(t, srv)
 	sess.cache.lock.Lock()
 	sess.cache.symbolsFullyLoaded = true // as LoadSymbols leaves it
@@ -662,11 +626,11 @@ func TestLoadSymbolList_AfterLoadSymbolsClearsFullyLoaded(t *testing.T) {
 }
 
 // LoadDataTypes relinks the children of symbols already cached while a write may
-// be serialising one of them; the write must not read Children unlocked (-race).
+// be serializing one of them; the write must not read Children unlocked (-race).
 func TestWriteToSymbol_RacesNoChildrenRebuild(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onWrite(GroupSymbolValueByHandle, func(_, _ uint32, _ []byte) ReturnCode { return ReturnCodeNoErrors })
+	srv.onWrite(GroupSymbolValueByHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode { return ReturnCodeNoErrors })
 	sess, _ := newWiredTestSession(t, srv)
 
 	const typeName = "ARRAY [0..1] OF DINT"

@@ -49,8 +49,8 @@ func TestIntegrationIdentifyRemote(t *testing.T) {
 // TargetCheckError it fails at construction, naming both NetIDs.
 func TestIntegrationTargetCheckCatchesWrongNetID(t *testing.T) {
 	host := getEnvOrDefault("ADS_PLC_IP", "192.168.3.224")
-	real := os.Getenv("ADS_TARGET_AMS")
-	if real == "" {
+	realAMS := os.Getenv("ADS_TARGET_AMS")
+	if realAMS == "" {
 		t.Skip("ADS_TARGET_AMS not set")
 	}
 	wrong, err := NewAMSAddress("5.99.99.99.1.1", 851)
@@ -87,7 +87,7 @@ func TestIntegrationTargetCheckCatchesWrongNetID(t *testing.T) {
 		if err == nil {
 			t.Fatal("Connect accepted a NetID the device disagrees with")
 		}
-		for _, want := range []string{"5.99.99.99.1.1", real} {
+		for _, want := range []string{"5.99.99.99.1.1", realAMS} {
 			if !strings.Contains(err.Error(), want) {
 				t.Errorf("error missing %q: %v", want, err)
 			}
@@ -103,9 +103,8 @@ func TestIntegrationTargetCheckCatchesWrongNetID(t *testing.T) {
 			t.Fatalf("NewSession: %v", err)
 		}
 		t.Cleanup(func() { sess.Close() })
-		// Exercise the check itself rather than a full Connect: warn mode is
-		// defined by not blocking, and a genuinely wrong NetID cannot complete
-		// a connection anyway.
+		// Exercise the check itself, not a full Connect: warn mode is defined by not blocking, and a
+		// wrong NetID cannot complete a connection anyway.
 		if err := sess.verifyTarget(context.Background()); err != nil {
 			t.Errorf("warn mode must not fail verification: %v", err)
 		}
@@ -115,9 +114,9 @@ func TestIntegrationTargetCheckCatchesWrongNetID(t *testing.T) {
 	})
 
 	t.Run("correct NetID passes error mode", func(t *testing.T) {
-		right, err := NewAMSAddress(real, 851)
+		right, err := NewAMSAddress(realAMS, 851)
 		if err != nil {
-			t.Fatalf("real address: %v", err)
+			t.Fatalf("realAMS address: %v", err)
 		}
 		sess, err := NewSession(context.Background(),
 			AMSEndpoint{IP: host, AMS: right},

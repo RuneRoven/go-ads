@@ -46,22 +46,13 @@ func encodeSumRW(reqs []sumRWRequest) (writeData []byte, readLen uint32) {
 	return append(desc, payload...), readLen
 }
 
-// encodeHandleBatch builds a SumReadWrite request of one GetHandleByName per name.
-func encodeHandleBatch(names []string) (writeData []byte, readLen uint32) {
+// handleRequests is one GetHandleByName per name.
+func handleRequests(names []string) []sumRWRequest {
 	reqs := make([]sumRWRequest, len(names))
 	for i, name := range names {
 		reqs[i] = sumRWRequest{group: uint32(GroupSymbolHandleByName), readLen: 4, name: name}
 	}
-	return encodeSumRW(reqs)
-}
-
-// parseHandleBatchResponse decodes a handle batch answer.
-func parseHandleBatchResponse(resp []byte, n int) ([]handleResult, error) {
-	items, err := parseSumRWResponse(resp, n)
-	if err != nil {
-		return nil, err
-	}
-	return handleResults(items), nil
+	return reqs
 }
 
 // handleResults reads one handle per item. A success that is not 4 bytes means
@@ -84,10 +75,10 @@ func handleResults(items []sumRWItem) []handleResult {
 }
 
 // nextNameChunk returns where the chunk of names starting at start ends: at most
-// max names and maxHandleBatchBytes of request, each name sent copies times.
-func nextNameChunk(names []string, start, max, copies int) int {
+// limit names and maxHandleBatchBytes of request, each name sent copies times.
+func nextNameChunk(names []string, start int, limit int, copies int) int {
 	end, size := start, 0
-	for end < len(names) && end-start < max {
+	for end < len(names) && end-start < limit {
 		item := copies * (16 + len(names[end]) + 1)
 		if end > start && size+item > maxHandleBatchBytes {
 			break
@@ -100,8 +91,8 @@ func nextNameChunk(names []string, start, max, copies int) int {
 
 // sumReadWrite sends reqs as one SumReadWrite and splits the answer. A refusal
 // returns errSumReadWriteUnsupported; what names the request in other errors.
-func (c *Client) sumReadWrite(ctx context.Context, reqs []sumRWRequest, what, fallback string) ([]sumRWItem, error) {
-	if c.capabilities.SumReadWriteStateLoad() == 2 {
+func (c *Client) sumReadWrite(ctx context.Context, reqs []sumRWRequest, what string, fallback string) ([]sumRWItem, error) {
+	if c.capabilities.sumReadWriteState.Load() == 2 {
 		return nil, errSumReadWriteUnsupported
 	}
 	writeData, readLen := encodeSumRW(reqs)
@@ -116,7 +107,7 @@ func (c *Client) sumReadWrite(ctx context.Context, reqs []sumRWRequest, what, fa
 		c.sumReadWriteRefused(err, fallback)
 		return nil, errSumReadWriteUnsupported
 	}
-	c.capabilities.SumReadWriteStateCAS(0, 1)
+	c.capabilities.sumReadWriteState.CompareAndSwap(0, 1)
 	return parseSumRWResponse(resp, len(reqs))
 }
 
@@ -137,11 +128,7 @@ func (c *Client) getHandlesByName(ctx context.Context, names []string) ([]handle
 }
 
 func (c *Client) getHandleChunk(ctx context.Context, names []string) ([]handleResult, error) {
-	reqs := make([]sumRWRequest, len(names))
-	for i, name := range names {
-		reqs[i] = sumRWRequest{group: uint32(GroupSymbolHandleByName), readLen: 4, name: name}
-	}
-	items, err := c.sumReadWrite(ctx, reqs, "batch handle acquisition", "acquiring handles one at a time")
+	items, err := c.sumReadWrite(ctx, handleRequests(names), "batch handle acquisition", "acquiring handles one at a time")
 	if errors.Is(err, errSumReadWriteUnsupported) {
 		return c.getHandlesOneByOne(ctx, names)
 	}
@@ -158,7 +145,7 @@ func (c *Client) sumReadWriteRefused(err error, fallback string) {
 		c.logger.Debug("PLC refused SumReadWrite for this request; falling back", "fallback", fallback, "error", err)
 		return
 	}
-	if c.capabilities.SumReadWriteStateCAS(0, 2) {
+	if c.capabilities.sumReadWriteState.CompareAndSwap(0, 2) {
 		logCode(c.ctx, c.logger, slog.LevelInfo, CodeCapabilitySumUnsupported, err, "PLC refused SumReadWrite; falling back", "fallback", fallback)
 	}
 }
@@ -237,7 +224,7 @@ func (c *Client) resolveChunk(ctx context.Context, names []string) ([]resolveRes
 
 // appendSubRequest adds one SumReadWrite descriptor: group, offset 0, read and
 // write lengths.
-func appendSubRequest(desc []byte, group, readLen uint32, writeLen int) []byte {
+func appendSubRequest(desc []byte, group uint32, readLen uint32, writeLen int) []byte {
 	desc = binary.LittleEndian.AppendUint32(desc, group)
 	desc = binary.LittleEndian.AppendUint32(desc, 0)
 	desc = binary.LittleEndian.AppendUint32(desc, readLen)
@@ -404,12 +391,8 @@ func (c *Client) releaseHandlesOneByOne(ctx context.Context, handles []uint32) (
 // freshly started PLC grows its handle pool while it refuses.
 const handlePoolRetryWait = 100 * time.Millisecond
 
-// retryHandlePoolRefusal asks once more, in a batch, for the names a PLC refused
-// because its handle pool was full. A fresh PLC gives out ~2000 (TwinCAT 3) or
-// 8343 (TwinCAT 2) handles, refuses the rest of a burst while the pool grows,
-// and logs each refusal in its event log. The refusal is 0x716, or on a CX7000
-// 0x710 "symbol not found" for every name from that point on; all of these
-// names are in the symbol table. A single missing name is not retried.
+// retryHandlePoolRefusal retries once the names refused for a full handle pool (0x716, or 0x710
+// on a CX7000; ~2000 TC3, 8343 TC2 handles). A single missing name is not retried.
 func (sess *Session) retryHandlePoolRefusal(ctx context.Context, c *Client, want []string, results []handleResult) []handleResult {
 	first := -1
 	full := false
@@ -477,11 +460,8 @@ func (sess *Session) releaseBatchOrphans(ctx context.Context, c *Client, orphans
 	}
 }
 
-// releaseHandles gives handles back in sum writes of up to maxHandleBatch, one
-// request per batch rather than per handle (5000 single releases took a Close
-// 30-50 s). On a PLC without sum writes it releases one by one. Either way it
-// stops at the first request the PLC does not answer, so a dead PLC costs one
-// timeout, and returns how many the PLC confirmed.
+// releaseHandles releases in sum writes of up to maxHandleBatch (singly without sum writes),
+// stopping at the first unanswered request; it returns the count the PLC confirmed.
 func (c *Client) releaseHandles(ctx context.Context, handles []uint32) (int, error) {
 	if c.sumReleaseRefused.Load() {
 		return c.releaseHandlesOneByOne(ctx, handles)
@@ -495,8 +475,8 @@ func (c *Client) releaseHandles(ctx context.Context, handles []uint32) (int, err
 		}
 		res, err := c.sumWriteBatch(ctx, reqs)
 		if errors.Is(err, errSumWriteUnsupported) {
-			n, err := c.releaseHandlesOneByOne(ctx, handles[start:])
-			return released + n, err
+			n, oneErr := c.releaseHandlesOneByOne(ctx, handles[start:])
+			return released + n, oneErr
 		}
 		if err != nil {
 			return released, err
@@ -513,8 +493,8 @@ func (c *Client) releaseHandles(ctx context.Context, handles []uint32) (int, err
 		}
 		if len(refusedHere) > 0 {
 			c.sumReleaseRefused.Store(true)
-			rest := append(refusedHere, handles[start+len(chunk):]...)
-			n, err := c.releaseHandlesOneByOne(ctx, rest)
+			refusedHere = append(refusedHere, handles[start+len(chunk):]...)
+			n, err := c.releaseHandlesOneByOne(ctx, refusedHere)
 			return released + n, err
 		}
 	}
@@ -536,8 +516,8 @@ func (c *Client) infoByName(ctx context.Context, names []string) ([]resolveResul
 		switch {
 		case errors.Is(err, errSumReadWriteUnsupported):
 			for _, n := range chunk {
-				sym, err := c.GetSymbolInfoByName(ctx, n)
-				results = append(results, resolveResult{sym: sym, err: err})
+				sym, oneErr := c.GetSymbolInfoByName(ctx, n)
+				results = append(results, resolveResult{sym: sym, err: oneErr})
 			}
 		case err != nil:
 			return results, err

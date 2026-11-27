@@ -34,7 +34,7 @@ var writeCases = []writeCase{
 	{name: "transport error", setup: func(srv *scriptableServer) { srv.dropConnAlways(CommandIDWrite) }},
 	// The PLC says the handle is stale: the cache refreshes, the write is not repeated.
 	{name: "stale handle", setup: func(srv *scriptableServer) {
-		srv.onWrite(GroupSymbolValueByHandle, func(_, _ uint32, _ []byte) ReturnCode { return ReturnCodeDeviceSymbolNoFound })
+		srv.onWrite(GroupSymbolValueByHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode { return ReturnCodeDeviceSymbolNoFound })
 	}},
 	{name: "timeout", setup: func(srv *scriptableServer) {
 		srv.delayBefore(CommandIDWrite, uint32(GroupSymbolValueByHandle), time.Hour)
@@ -100,7 +100,7 @@ func TestRead_RetriedOnceAcrossReconnect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		srv := startPipeServer(t)
 		newFakeHandlePLC(t, srv, "MAIN.a")
-		srv.onRead(GroupSymbolValueByHandle, func(_, _, length uint32) (ReturnCode, []byte) {
+		srv.onRead(GroupSymbolValueByHandle, func(_ uint32, _ uint32, length uint32) (ReturnCode, []byte) {
 			return ReturnCodeNoErrors, make([]byte, length)
 		})
 		sess := pipeSession(t, srv, WithAutoReconnect(true))

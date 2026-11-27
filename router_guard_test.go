@@ -18,12 +18,12 @@ type fakeRouter struct {
 	reads         atomic.Int32
 }
 
-func newFakeRouter(srv *scriptableServer, maxMem, avail uint32) *fakeRouter {
+func newFakeRouter(srv *scriptableServer, maxMem uint32, avail uint32) *fakeRouter {
 	r := &fakeRouter{}
 	r.maxMem.Store(maxMem)
 	r.avail.Store(avail)
 	r.ok.Store(true)
-	srv.onRead(Group(1), func(_, offset, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(Group(1), func(_ uint32, offset uint32, _ uint32) (ReturnCode, []byte) {
 		r.reads.Add(1)
 		if !r.ok.Load() || offset != 1 {
 			return ReturnCodeDeviceServiceNotSupported, nil
@@ -149,7 +149,7 @@ func TestRouterGuard_UnreadableRouterDoesNotBlock(t *testing.T) {
 func TestRouterGuard_UnansweredRouterStopsTheSubscribe(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onRead(Group(1), func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(Group(1), func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		time.Sleep(400 * time.Millisecond) // past the session's 150 ms request timeout
 		return ReturnCodeNoErrors, make([]byte, 32)
 	})
@@ -175,7 +175,7 @@ func TestRouterGuard_OneLostRouterReadIsRetried(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	var reads atomic.Int32
-	srv.onRead(Group(1), func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(Group(1), func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		if reads.Add(1) == 1 {
 			// The first answer comes too late; this fake serves one request at a
 			// time, so it must not hold the retry up past its own timeout.

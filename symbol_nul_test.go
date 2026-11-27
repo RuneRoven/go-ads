@@ -110,7 +110,7 @@ func TestAddSymbolNotification_TC211NulName_DeliversSamples(t *testing.T) {
 	reply := mustHex(t, tc211StructMemberReply)
 	srv.onWriteRead(GroupSymbolInfoByNameEx, func(_ []byte) []byte { return reply })
 	srv.onWriteRead(GroupSymbolHandleByName, func(_ []byte) []byte { return buildHandlePayload(7) })
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, _ []byte) ReturnCode { return ReturnCodeNoErrors })
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode { return ReturnCodeNoErrors })
 	// Distinct handles: the heartbeat subscription takes one too.
 	var nextHandle atomic.Uint32
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {

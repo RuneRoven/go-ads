@@ -8,10 +8,8 @@ import (
 	"log/slog"
 )
 
-// Single-symbol ADS commands on *Client: Read, Write, WriteRead,
-// ReadState, ReadDeviceInfo. Beckhoff-equivalent thin RPC surface.
-// Cache-aware Session methods (ReadFromSymbol etc.) in symbol_access.go
-// call s.client.Read/Write internally.
+// Single-symbol ADS commands on *Client: Read, Write, WriteRead, ReadState, ReadDeviceInfo.
+// Cache-aware Session methods (ReadFromSymbol etc.) in symbol_access.go call these.
 
 // Read issues ADS Read (cmd 2) against the given index group/offset.
 func (c *Client) Read(ctx context.Context, group uint32, offset uint32, length uint32) (data []byte, err error) {
@@ -19,7 +17,7 @@ func (c *Client) Read(ctx context.Context, group uint32, offset uint32, length u
 }
 
 // readOn is Read addressed to target, such as another port of the same device.
-func (c *Client) readOn(ctx context.Context, target AMSAddress, group, offset, length uint32) (data []byte, err error) {
+func (c *Client) readOn(ctx context.Context, target AMSAddress, group uint32, offset uint32, length uint32) (data []byte, err error) {
 	request := new(bytes.Buffer)
 	type readCommandPacket struct {
 		Group  uint32
@@ -61,9 +59,8 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group, offset, l
 		err = fmt.Errorf("ADS error in Read: %w", response.Error)
 		return
 	}
-	// validate that the body has the bytes the response header declared.
-	// Returning the raw remaining buffer would silently pass through truncated
-	// or padded payloads. Trust the declared Length; reject undersized.
+	// Body must hold the declared Length; reject undersized rather than pass a truncated
+	// or padded payload through.
 	if uint64(respBuff.Len()) < uint64(response.Length) {
 		return nil, newError(CodeFrameMalformed, "Read", fmt.Errorf("declared length %d, body has %d bytes", response.Length, respBuff.Len()))
 	}

@@ -15,18 +15,8 @@ import (
 	"time"
 )
 
-// notifications_test.go — Session.AddSymbolNotification(s) + DeleteDeviceNotification
-// + bestEffortDelete unit tests.
-//
-// Covers:
-//   - R-NOT-001 (channel-mismatch rejected — pre-roundtrip)
-//   - R-NOT-002 (duplicate-symbol rejected: single, in-batch, cross-batch)
-//   - R-NOT-003 (TOCTOU re-check on subscribe — partial; full path needs stub Client)
-//   - R-NOT-004 (generation bump mid-roundtrip → stranded-symbol detected)
-//   - R-NOT-008 (DeleteDeviceNotification clears state — partial; live transport needed)
-//   - R-NOT-010 (channel set only on first success)
-//   - R-NOT-013 (resubscribe retry up to max — TODO, depends on stub Client)
-//   - R-NOT-015 (bestEffortDelete handles mixed success — TODO, depends on stub Client)
+// notifications_test.go: AddSymbolNotification(s), DeleteDeviceNotification, bestEffortDelete.
+// Covers R-NOT-001..004, 008, 010 (003, 008 partial); 013 and 015 are TODO (need stub Client).
 
 // newNotifTestSession is a synthetic Session with cache + notifications +
 // lifecycle. No client; tests that need network use the echo helper.
@@ -39,9 +29,8 @@ func newNotifTestSession() *Session {
 	}
 }
 
-// preSeedSymbol primes the cache with a symbol that has a non-zero handle
-// so getSymbol returns immediately without taking the GetHandleByName
-// network path.
+// preSeedSymbol primes the cache with a non-zero-handle symbol so getSymbol
+// skips the GetHandleByName network path.
 func preSeedSymbol(sess *Session, name string) *symbol {
 	sym := &symbol{
 		FullName: name,
@@ -56,13 +45,8 @@ func preSeedSymbol(sess *Session, name string) *symbol {
 	return sym
 }
 
-// seedLiveNotification stages a symbol as fully subscribed: a committed handle in
-// activeNotifications plus its entry on file, which is what makes a further
-// subscribe of that symbol a duplicate.
-//
-// Staging the config alone is NOT enough and never was a duplicate in any sense the
-// API claims — an entry with no handle is a resubscribe retry the caller is entitled
-// to re-declare (see notificationManager.hasLiveNotification).
+// seedLiveNotification stages a symbol as fully subscribed: a committed handle plus its config.
+// A config alone is a retry the caller may re-declare, not a duplicate (hasLiveNotification).
 func seedLiveNotification(sess *Session, name string, handle uint32, ch chan *Update) {
 	sym := preSeedSymbol(sess, name)
 	if sess.subsGen.Load() == 0 {
@@ -80,10 +64,8 @@ func seedLiveNotification(sess *Session, name string, handle uint32, ch chan *Up
 	sess.notifications.activeNotifications[handle] = activeNotification{Sym: sym, Ch: ch}
 }
 
-// TestAddSymbolNotification_ChannelMismatchRejected pre-seeds a notifications
-// channel, then calls AddSymbolNotification with a DIFFERENT channel. The
-// pre-check inside AddSymbolNotification (under notifications.lock, BEFORE
-// any PLC roundtrip) rejects with an error.
+// TestAddSymbolNotification_ChannelMismatchRejected: a DIFFERENT channel than the seeded one is
+// rejected by the pre-check, under notifications.lock and before any PLC roundtrip.
 //
 // Validates: R-NOT-001 (single channel per Connection).
 func TestAddSymbolNotification_ChannelMismatchRejected(t *testing.T) {
@@ -108,17 +90,8 @@ func TestAddSymbolNotification_ChannelMismatchRejected(t *testing.T) {
 	}
 }
 
-// TestAddSymbolNotifications_DuplicateRejected exercises three paths
-// (single-call duplicate, in-batch duplicate, cross-batch duplicate) at
-// the pre-check stage that does NOT require a working Client. The
-// production code marks the duplicate result.Skipped and continues.
-//
-// (a) Cross-batch — pre-existing config rejects the second.
-// (b) In-batch — same name twice in one configs[] slice.
-// (c) Single-call — direct AddSymbolNotification after a prior one is
-//
-//	covered by R-NOT-001 (channel-mismatch) elsewhere; here we use
-//	the pre-existing-config pre-check inside AddSymbolNotifications.
+// TestAddSymbolNotifications_DuplicateRejected: cross-batch, in-batch and single-call duplicates
+// are marked result.Skipped at the pre-check, which needs no working Client.
 //
 // Validates: R-NOT-002 (duplicate-symbol rejected).
 func TestAddSymbolNotifications_DuplicateRejected(t *testing.T) {
@@ -149,11 +122,8 @@ func TestAddSymbolNotifications_DuplicateRejected(t *testing.T) {
 		sess := newNotifTestSession()
 
 		ch := make(chan *Update, 1)
-		// Pre-seed a LIVE subscription so the FIRST entry is rejected as
-		// already-subscribed; the second entry hits the in-batch dup
-		// branch. Both are Skipped at the pre-check stage so requests[]
-		// stays empty and SumAddDeviceNotification is not invoked
-		// (nil client would panic).
+		// A LIVE subscription rejects the first entry; the second hits the in-batch dup. Both are
+		// Skipped, so requests[] stays empty and no Sum call is made (a nil client would panic).
 		seedLiveNotification(sess, "MAIN.dup", 0x1002, ch)
 
 		results, err := sess.AddSymbolNotifications(context.Background(), []NotificationConfig{
@@ -166,12 +136,7 @@ func TestAddSymbolNotifications_DuplicateRejected(t *testing.T) {
 		if len(results) != 2 {
 			t.Fatalf("results len = %d, want 2", len(results))
 		}
-		// Both entries Skipped: first by existing-config, second by either
-		// existing-config or in-batch-dup. Spec asks the in-batch path to
-		// be flagged; the production code currently flags it as
-		// "already subscribed" because the existing pre-check fires first.
-		// Either branch yields a non-nil Skipped — that is the user-
-		// observable contract.
+		// Either duplicate branch yields a non-nil Skipped; that is the caller-visible contract.
 		for i, r := range results {
 			if r.Skipped == nil {
 				t.Errorf("results[%d].Skipped = nil, want duplicate rejection", i)
@@ -199,16 +164,8 @@ func TestAddSymbolNotifications_DuplicateRejected(t *testing.T) {
 	})
 }
 
-// TestAddSymbolNotification_TOCTOURecheck drives the post-roundtrip duplicate
-// re-check (R-NOT-003) in AddSymbolNotification. Two concurrent calls for the
-// same symbol must both pass the pre-check but only one can commit; the loser
-// observes the duplicate-already-subscribed re-check and returns an error
-// after releasing the just-acquired PLC handle.
-//
-// Strategy: server adds 100ms delay before each AddDeviceNotification response.
-// Both goroutines enter the roundtrip, both pass the pre-check (no existing
-// config), the PLC issues both handles. The first to reach the post-roundtrip
-// check commits; the second re-check finds the duplicate and rejects.
+// TestAddSymbolNotification_TOCTOURecheck: two concurrent calls for one symbol both pass the
+// pre-check; the post-roundtrip re-check lets one commit and the loser releases its PLC handle.
 //
 // Validates: R-NOT-003 (TOCTOU re-check after PLC roundtrip).
 func TestAddSymbolNotification_TOCTOURecheck(t *testing.T) {
@@ -258,7 +215,7 @@ func TestAddSymbolNotification_TOCTOURecheck(t *testing.T) {
 		}
 	}
 
-	// The shell serialises them: one registration on the PLC. The second caller
+	// The shell serializes them: one registration on the PLC. The second caller
 	// gets a duplicate, or the same handle when the first was not live yet.
 	for _, r := range res {
 		if r.err != nil && !errors.Is(r.err, ErrNotificationDuplicate) {
@@ -281,15 +238,8 @@ func TestAddSymbolNotification_TOCTOURecheck(t *testing.T) {
 	}
 }
 
-// TestDeleteDeviceNotification_ClearsState pins the cleanup contract:
-// after a successful DeleteDeviceNotification, the activeNotifications entry
-// is removed, the corresponding notificationConfigs entry is removed, and
-// when the last subscription dies notificationChannel is reset to nil.
-//
-// Variant (handle_invalid): when the PLC returns ReturnCodeDeviceNotifyHandleInvalid
-// (0x714), Session.DeleteDeviceNotification surfaces the error to the caller
-// and does NOT clean up state — only the success path clears state. This
-// preserves caller signal that something was wrong.
+// TestDeleteDeviceNotification_ClearsState: a successful delete removes the active and config
+// entries; the last resets notificationChannel to nil. handle_invalid (0x714): error only.
 //
 // Validates: R-NOT-008 (DeleteDeviceNotification clears state on success).
 func TestDeleteDeviceNotification_ClearsState(t *testing.T) {
@@ -347,13 +297,8 @@ func TestDeleteDeviceNotification_ClearsState(t *testing.T) {
 	})
 
 	t.Run("handle_invalid_surfaces_error", func(t *testing.T) {
-		// Production behavior pinned (Session.DeleteDeviceNotification at
-		// cmd_notification.go:109): when the underlying client RPC returns
-		// a non-success code, the wrapper returns the error before running
-		// activeNotifications cleanup. So state survives the call.
-		// This is what production does today; if the contract changes to
-		// treat 0x714 as success-equivalent (matching SumDeleteDeviceNotification),
-		// this assertion will surface the divergence.
+		// Pinned: a 0x714 from the PLC surfaces as an error from the wrapper. A change to treat
+		// it as success-equivalent (as the sum path does) would fail this assertion.
 		srv := startScriptableServer(t)
 		defer srv.stop()
 
@@ -380,14 +325,8 @@ func TestDeleteDeviceNotification_ClearsState(t *testing.T) {
 	})
 }
 
-// TestNotificationChannel_SetOnFirstSuccess pins the invariant that
-// notificationChannel is set ONLY on first successful subscribe. The
-// production code at notification_api.go:382 sets `notificationChannel = ch`
-// only when `successes > 0`. With no successes (all-Skipped batch), the
-// field MUST stay nil.
-//
-// We drive this by passing an empty configs slice and an all-duplicate
-// batch — both result in 0 successes, channel must stay nil.
+// TestNotificationChannel_SetOnFirstSuccess: notificationChannel is set only on a successful
+// subscribe; an empty or all-duplicate batch must leave it nil.
 //
 // Validates: R-NOT-010 (channel set only on first success).
 func TestNotificationChannel_SetOnFirstSuccess(t *testing.T) {
@@ -432,11 +371,8 @@ func TestNotificationChannel_SetOnFirstSuccess(t *testing.T) {
 	t.Run("concurrent_calls_no_channel_race", func(t *testing.T) {
 		sess := newNotifTestSession()
 
-		// Pre-set channel + pre-stage a LIVE subscription so every
-		// concurrent AddSymbolNotifications call results in all-Skipped
-		// (no PLC roundtrip needed). The race detector watches the
-		// notificationChannel field for torn writes during the
-		// concurrent pre-checks.
+		// A pre-set channel and LIVE subscription make every call all-Skipped (no roundtrip);
+		// the race detector watches notificationChannel during the concurrent pre-checks.
 		ch := make(chan *Update, 1)
 		seedLiveNotification(sess, "MAIN.x", 0x1004, ch)
 		sess.notifications.lock.Lock()
@@ -464,13 +400,8 @@ func TestNotificationChannel_SetOnFirstSuccess(t *testing.T) {
 	})
 }
 
-// TestBestEffortDeleteNotifications_MixedSuccess pins the helper's
-// counting + logging behavior with mixed PLC return codes. The helper
-// relies on Session.SumDeleteDeviceNotification → Client.SumDeleteDeviceNotification
-// for the actual PLC call; without a stub we cannot drive the mixed
-// success/0x714/error response.
-//
-// We at least exercise the empty-handles path here (zero items returns 0).
+// TestBestEffortDeleteNotifications_MixedSuccess pins the helper's counting and logging with mixed
+// PLC return codes, driven through the Sum delete stub; the empty-handles path returns 0.
 //
 // Validates: R-NOT-015 (partial — empty path; mixed-success is TODO).
 func TestBestEffortDeleteNotifications_MixedSuccess(t *testing.T) {
@@ -486,9 +417,8 @@ func TestBestEffortDeleteNotifications_MixedSuccess(t *testing.T) {
 		srv := startScriptableServer(t)
 		defer srv.stop()
 
-		// Sum-delete returns [NoErrors, NotifyHandleInvalid, DeviceError].
-		// Per bestEffortDeleteNotifications: NoErrors + NotifyHandleInvalid
-		// count as success (handle gone PLC-side); DeviceError does NOT.
+		// Sum-delete returns [NoErrors, NotifyHandleInvalid, DeviceError]; the first two count as
+		// success (handle gone PLC-side), DeviceError does not.
 		srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(_ []byte) []byte {
 			return buildSumDeleteNotifPayload([]ReturnCode{
 				ReturnCodeNoErrors,
@@ -513,9 +443,8 @@ func TestBestEffortDeleteNotifications_MixedSuccess(t *testing.T) {
 	})
 }
 
-// Sanity: TransModeServerOnChange is a valid mode; we use it in tests to
-// ensure pre-checks fire BEFORE the in-context-mode auto-fallback (which
-// would emit a Warn log otherwise).
+// TransModeServerOnChange keeps pre-checks ahead of the in-context-mode auto-fallback,
+// which would otherwise emit a Warn.
 var _ TransMode = TransModeServerOnChange
 
 // Compile-anchor for atomic + errors: keep imports honest if any
@@ -525,20 +454,9 @@ var (
 	_ = errors.New
 )
 
-// TestSumNotificationResultTriState drives the production
-// Session.AddSymbolNotifications path through the scriptable PLC stub
-// and asserts the three+TOCTOU classification of the
-// SumNotificationResult struct returned to the caller:
-//
-//  1. success — Handle != 0, Error == NoErrors, Skipped == nil.
-//  2. PLC error — Handle == 0, Error != NoErrors, Skipped == nil.
-//  3. library skip (duplicate name in batch) — Skipped != nil.
-//  4. TOCTOU loss (PLC accepted, library found stranded *symbol
-//     post-roundtrip) — Skipped != nil, Handle may be non-zero so
-//     caller must release.
-//
-// Validates: R-NOT-009 (per-config result contract) / R-SUM-004
-// (sum-batch tri-state).
+// TestSumNotificationResultTriState: results are success (Handle != 0), PLC error (Handle 0,
+// Error set), library skip, or TOCTOU loss (Skipped set, Handle maybe non-zero: caller releases).
+// Validates: R-NOT-009 (per-config result) / R-SUM-004 (sum-batch tri-state).
 func TestSumNotificationResultTriState(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -555,12 +473,9 @@ func TestSumNotificationResultTriState(t *testing.T) {
 		}
 	}
 
-	// Sum-add response: per-item shape based on inbound count. Item 0
-	// (x) succeeds with handle 0x1001. Item 1 (y) returns PLC error.
-	// Item 2 (z) succeeds with handle 0x1003 — but the test mutates
-	// the cache mid-handler so the post-roundtrip re-fetch finds the
-	// orphan and reports Skipped+Handle (TOCTOU race).
-	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
+	// Item 0 (x) succeeds, item 1 (y) is a PLC error, item 2 (z) succeeds but the handler
+	// mutates the cache so the re-fetch finds an orphan and reports Skipped+Handle (TOCTOU).
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
 		// Mid-roundtrip: delete z from the cache so the post-roundtrip
 		// re-resolve fails for that handle, triggering the TOCTOU branch.
 		sess.cache.lock.Lock()
@@ -624,14 +539,6 @@ func TestSumNotificationResultTriState(t *testing.T) {
 	}
 }
 
-// seedStaleSymbol wires the scriptable stub for the TC3 runtime-restart case and
-// returns a live Session plus the cached symbol carrying the dead handle.
-//
-// The stub answers every AddDeviceNotification that carries staleHandle with
-// 0x710 and counts it, resolves the name to freshHandle and counts that, and
-// REFUSES the symbol upload so a reload can never be what rescues the session —
-// recovery has to come from the on-demand re-resolve. reloadsStarted makes the
-// no-storm assertions.
 // reloadsStarted counts the reloads the session has let through its cap.
 func reloadsStarted(sess *Session) int {
 	sess.reloadMu.Lock()
@@ -639,7 +546,9 @@ func reloadsStarted(sess *Session) int {
 	return len(sess.reloadAttempts)
 }
 
-func seedStaleSymbol(t *testing.T, srv *scriptableServer, handleLookups, staleAdds, uploadInfoReads *atomic.Int32, opts ...SessionOption) (*Session, *symbol) {
+// seedStaleSymbol wires the stub for the TC3 runtime-restart case: 0x710 for staleHandle, a fresh
+// handle on lookup, and a refused symbol upload so only the on-demand re-resolve can recover.
+func seedStaleSymbol(t *testing.T, srv *scriptableServer, handleLookups *atomic.Int32, staleAdds *atomic.Int32, uploadInfoReads *atomic.Int32, opts ...SessionOption) (*Session, *symbol) {
 	t.Helper()
 	srv.onWriteRead(GroupSymbolHandleByName, func(_ []byte) []byte {
 		handleLookups.Add(1)
@@ -652,18 +561,17 @@ func seedStaleSymbol(t *testing.T, srv *scriptableServer, handleLookups, staleAd
 		}
 		return addNotifResponse{Handle: staleTestNotifHandle}
 	})
-	srv.onRead(GroupSymbolUploadInfo, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolUploadInfo, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		uploadInfoReads.Add(1)
 		return ReturnCodeDeviceError, nil
 	})
 
-	// The heartbeat is off so the only AddDeviceNotification traffic in the test is
-	// the caller's: the internal beat subscribes on GroupSymbolVersion, which would
-	// add a second registration and a second failure path to reason about here.
+	// The heartbeat is off so the caller's is the only AddDeviceNotification traffic; the
+	// beat would add a second registration on GroupSymbolVersion.
 	sess, _ := newWiredTestSession(t, srv, append([]SessionOption{WithoutNotificationHeartbeat()}, opts...)...)
-	// Mirrors NewSession's defaults (session.go): the helper leaves them zero, and
-	// maxReloadAttempts=0 means the cap is exhausted on the first attempt, which
-	// would skip the invalidation for a reason that never happens in production.
+	readyConnTable(sess)
+	// Mirrors NewSession's default: zero maxReloadAttempts exhausts the cap at once, skipping the
+	// invalidation for a reason production never has.
 	sess.maxReloadAttempts = 3
 	sess.reloadWindow = 60 * time.Second
 
@@ -703,24 +611,10 @@ func awaitHandleZeroed(t *testing.T, sess *Session, sym *symbol) {
 	}
 }
 
-// TestAddSymbolNotification_SymbolNotFoundInvalidatesTheCachedHandle pins the
-// TC3 runtime-restart case on the SINGLE-symbol subscribe path.
-//
-// Measured on hardware: after a TC3 restart the PLC refuses a cached symbol
-// handle with 0x710 (symbol not found) and does NOT bump the symbol version. So
-// nothing version-driven can save the session — not checkSymbolVersion, not the
-// heartbeat watcher. The 0x710 on the subscribe itself is the only signal there
-// is, and if it does not invalidate the handle, every later AddSymbolNotification
-// repeats the same doomed request forever, with no callback and no Update.
-//
-// The wiring under test: AddDeviceNotification gets 0x710 → handleStaleDetection
-// → AutoReload zeroes the cached handles → the next AddSymbolNotification sees
-// Handle==0 and re-resolves via GetHandleByName.
-//
-// Detection only, no retry: subscribe is not idempotent, so the first caller
-// after the restart still legitimately gets the error — the reload is async.
-// Self-healing lands on the NEXT call. That two-call shape is the contract, and
-// it is what this test asserts.
+// TestAddSymbolNotification_SymbolNotFoundInvalidatesTheCachedHandle: after a TC3 restart the PLC
+// refuses a cached handle with 0x710 without bumping the symbol version, so that 0x710 is the only
+// signal. It must reach handleStaleDetection, zero the handles, and re-resolve on the NEXT call
+// (subscribe is not idempotent, so the first caller still gets the error).
 func TestAddSymbolNotification_SymbolNotFoundInvalidatesTheCachedHandle(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -766,12 +660,8 @@ func TestAddSymbolNotification_SymbolNotFoundInvalidatesTheCachedHandle(t *testi
 	}
 }
 
-// TestAddSymbolNotifications_SymbolNotFoundInvalidatesTheCachedHandle is the
-// batch half of the same scenario. It is green before the single-symbol fix and
-// documents the asymmetry that motivated it: a caller using the batch API
-// recovered on its next call while a caller subscribing one symbol at a time was
-// stuck forever. Kept alongside so a later refactor cannot level the two paths
-// down instead of up.
+// TestAddSymbolNotifications_SymbolNotFoundInvalidatesTheCachedHandle is the batch half of the
+// scenario above, kept so a refactor cannot level the two paths down instead of up.
 func TestAddSymbolNotifications_SymbolNotFoundInvalidatesTheCachedHandle(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -816,13 +706,9 @@ func TestAddSymbolNotifications_SymbolNotFoundInvalidatesTheCachedHandle(t *test
 	}
 }
 
-// TestAddSymbolNotification_SymbolNotFoundIgnoreKeepsTheCachedHandle guards the
-// strategy contract, which is the easy thing to break when someone later
-// "simplifies" the detection into an unconditional invalidation.
-//
-// SymbolVersionIgnore means the PLC error surfaces verbatim and the handles are
-// left alone (samples get flagged Stale instead) — that is its documented
-// meaning, not a bug. So: callback fires, handle unchanged, no reload.
+// TestAddSymbolNotification_SymbolNotFoundIgnoreKeepsTheCachedHandle: under SymbolVersionIgnore the
+// PLC error surfaces verbatim and handles stay (samples are flagged Stale): callback fires,
+// handle unchanged, no reload. Guards against an unconditional invalidation.
 func TestAddSymbolNotification_SymbolNotFoundIgnoreKeepsTheCachedHandle(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -885,18 +771,9 @@ func TestIsBestEffortDeleteSuccess(t *testing.T) {
 	}
 }
 
-// TestAddSymbolNotifications_StaleItemLogsAtWarnNotError: a per-item code that the
-// library is about to recover from on its own belongs at Warn; one nobody can fix
-// without a human belongs at Error.
-//
-// Measured on 192.168.3.118: restarting the TwinCAT runtime made a routine
-// resubscribe emit 22 ERROR lines in one second, one per stale handle, for a
-// condition that healed a second later — the same log-flood shape as the 1468-line
-// episode this branch already fixed elsewhere. The per-item code reaches the caller
-// in the results either way, so nothing is lost by demoting it.
-//
-// Asserts BOTH directions on purpose: a blanket demotion to Warn would satisfy the
-// first half and quietly gag the codes an operator does need to see.
+// TestAddSymbolNotifications_StaleItemLogsAtWarnNotError: a per-item code the library recovers
+// from itself logs at Warn, one needing a human at Error. Both directions are asserted, as a
+// blanket demotion to Warn would gag codes an operator needs.
 func TestAddSymbolNotifications_StaleItemLogsAtWarnNotError(t *testing.T) {
 	cases := []struct {
 		name      string
@@ -1023,7 +900,7 @@ const (
 	warnOnChangeLoad  = "on-change subscriptions are checked every first-task cycle"
 )
 
-// Each cycle the PLC's tasks cannot honour is warned about once per connection.
+// Each cycle the PLC's tasks cannot honor is warned about once per connection.
 func TestSubscribe_WarnsAboutCyclesTheTasksCannotMeet(t *testing.T) {
 	slowFirst := map[int]plcTask{1: {name: "RouterTask", cycle: 10 * time.Millisecond}, 2: {name: "SoakTask", cycle: time.Millisecond}}
 	fastFirst := map[int]plcTask{1: {name: "SoakTask", cycle: time.Millisecond}, 2: {name: "PlcTask", cycle: 10 * time.Millisecond}}
@@ -1192,7 +1069,7 @@ func TestBestEffortDeleteNotifications_ClientUnknownEndsTheFallback(t *testing.T
 	sess, c := newWiredTestSession(t, srv)
 	sess.logger = slog.New(logs)
 	c.logger = slog.New(logs)
-	if !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+	if !c.capabilities.sumDeleteNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force the sum delete into the unsupported state")
 	}
 
@@ -1218,7 +1095,7 @@ func TestReleaseNotificationHandles_KeepsWhatTheTransportNeverDelivered(t *testi
 	defer srv.stop()
 	srv.dropConnAlways(CommandIDDeleteDeviceNotification)
 	sess, c := newWiredTestSession(t, srv)
-	if !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+	if !c.capabilities.sumDeleteNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force the sum delete into the unsupported state")
 	}
 	sess.notifications.lock.Lock()
@@ -1227,7 +1104,8 @@ func TestReleaseNotificationHandles_KeepsWhatTheTransportNeverDelivered(t *testi
 	}
 	sess.notifications.lock.Unlock()
 
-	if deleted := sess.releaseNotificationHandles(context.Background(), sess.takeNotificationHandles(true), "test").gone(); deleted != 0 {
+	tally := sess.releaseNotificationHandles(context.Background(), sess.takeNotificationHandles(true), "test")
+	if deleted := tally.gone(); deleted != 0 {
 		t.Fatalf("deleted %d over a dead transport", deleted)
 	}
 	got := sess.takeNotificationHandles(false)
@@ -1562,5 +1440,42 @@ func TestChunkRefusals_OneLinePerChunk(t *testing.T) {
 	}
 	if lines != 1 {
 		t.Errorf("%d Error lines for one refused chunk of %d, want 1", lines, n)
+	}
+}
+
+// The one line per chunk counts the refusals by code (R-NOT-058), so a mixed
+// chunk does not hide every code but the first.
+func TestChunkRefusals_CountedByCode(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	logs := &testLogHandler{}
+	sess, c := newWiredTestSession(t, srv, WithLogger(slog.New(logs)), WithoutNotificationHeartbeat())
+	c.SetNotificationHandler(sess.handleNotification)
+	codes := []ReturnCode{
+		ReturnCodeDeviceInvalidGroup, ReturnCodeDeviceServiceNotSupported, ReturnCodeDeviceServiceNotSupported,
+		ReturnCodeDeviceInvalidGroup, ReturnCodeDeviceServiceNotSupported,
+	}
+	cfgs := make([]NotificationConfig, len(codes))
+	refused := make([]sumNotifResponse, len(codes))
+	for i, code := range codes {
+		name := fmt.Sprintf("MAIN.r%d", i)
+		preSeedTypedSymbol(sess, name, uint32(0xD000+i))
+		cfgs[i] = NotificationConfig{SymbolName: name, TransmissionMode: TransModeServerOnChange}
+		refused[i] = sumNotifResponse{Error: code}
+	}
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
+		return buildSumAddNotifPayload(refused)
+	})
+	if _, err := sess.AddSymbolNotifications(context.Background(), cfgs, make(chan *Update, 1)); err != nil {
+		t.Logf("AddSymbolNotifications: %v", err)
+	}
+	var got []string
+	for _, r := range logs.recordsByLevel(slog.LevelError) {
+		if r.Message == "notification batch: items rejected" {
+			got = append(got, r.Attrs["by_code"])
+		}
+	}
+	if want := "0x0701=3 0x0702=2"; len(got) != 1 || got[0] != want {
+		t.Errorf("by_code on the chunk line = %q, want one line with %q", got, want)
 	}
 }

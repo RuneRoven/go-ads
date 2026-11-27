@@ -6,7 +6,6 @@ import (
 	"io"
 	"log/slog"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -14,19 +13,10 @@ import (
 // reconnect_storm_test.go — the P1b/P2b hardening from the 2026-08-27 field
 // investigation: the publish window, the dialMu invariant, and the drop verdict.
 
-// TestPublishWiredClient_PublishesBeforeStartingWorkers.
-//
-// The order used to be SetOnDrop -> startWorkers -> client.Store, on the
-// reasoning that a concurrent reader must never see a half-built Client. But the
-// workers ARE concurrent readers of sess.client: a drop landing between
-// startWorkers and Store ran callOnDrop -> triggerReconnect -> tearDownAndReset,
-// which loaded sess.client and therefore tore down the PREVIOUS Client —
-// markDropped-ing and waiting the wrong one — while this Client's workers kept
-// running with nobody waiting their WaitGroup and its transmitWorker sharing
-// tx.sendChannel with the next dial's.
-//
-// Asserted structurally rather than by racing the window: by the time any worker
-// exists, sess.client must already point at the Client those workers belong to.
+// TestPublishWiredClient_PublishesBeforeStartingWorkers. Workers are concurrent readers of
+// sess.client: a drop between startWorkers and Store tore down the PREVIOUS Client, leaving this
+// one's workers unwaited and its transmitWorker sharing tx.sendChannel with the next dial's.
+// Asserted structurally: once any worker exists, sess.client must already be their Client.
 func TestPublishWiredClient_PublishesBeforeStartingWorkers(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -51,17 +41,9 @@ func TestPublishWiredClient_PublishesBeforeStartingWorkers(t *testing.T) {
 	}
 }
 
-// TestRedialDuringHandshake_FlagsDisconnectedAcrossTheGap.
-//
-// awaitRouteActive's redial used to leave tx.disconnected false, because only
-// resetForRetry set it — so the flag that gates user RPCs said "connected" while
-// there was no socket and no workers at all. Survivable while the gap was a single
-// dial; with a deliberate backoff before the dial it is up to seconds.
-//
-// Note this is tx.disconnected, not the public IsDisconnected(): that one is
-// FSM-based and was never wrong here, because a session in an activation window is
-// Connecting or Reconnecting rather than Connected.
-func TestRedialDuringHandshake_FlagsDisconnectedAcrossTheGap(t *testing.T) {
+// publishWiredClient arms ondrop on every new Client; a route redial must disarm it again, or a
+// PLC reset mid-handshake reaches the table as a drop while the route step still owns the socket.
+func TestRedialForRoute_LeavesOndropDisarmed(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
@@ -71,61 +53,8 @@ func TestRedialDuringHandshake_FlagsDisconnectedAcrossTheGap(t *testing.T) {
 	}
 	t.Cleanup(func() { sess.markClosed() })
 
-	if sess.tx.disconnected.Load() {
-		t.Fatal("tx.disconnected set immediately after a successful dial")
-	}
-
-	// Observe the flag from inside the gap. dialAndStart clears it again once the
-	// new workers are up, so the only place it can be seen is during the teardown.
-	var sawDisconnected bool
-	var mu sync.Mutex
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		for i := 0; i < 2000; i++ {
-			if sess.tx.disconnected.Load() {
-				mu.Lock()
-				sawDisconnected = true
-				mu.Unlock()
-				return
-			}
-			time.Sleep(200 * time.Microsecond)
-		}
-	}()
-
-	if err := sess.redialDuringHandshake(); err != nil {
-		t.Fatalf("redialDuringHandshake: %v", err)
-	}
-	<-done
-
-	mu.Lock()
-	seen := sawDisconnected
-	mu.Unlock()
-	if !seen {
-		t.Error("tx.disconnected was never true across a redial: the RPC gate says connected while there is no socket")
-	}
-	if sess.tx.disconnected.Load() {
-		t.Error("still flagged disconnected after the redial completed")
-	}
-}
-
-// TestRedialDuringHandshake_LeavesOndropDisarmed: publishWiredClient arms ondrop
-// on every new Client, so a caller deliberately holding the transport during a
-// handshake would get a window in which a PLC RST spawns exactly the rival
-// Reconnect that the disarm exists to prevent. Both callers need this, which is
-// why it lives in the helper rather than being repeated at each of them.
-func TestRedialDuringHandshake_LeavesOndropDisarmed(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	sess := newDialableTestSession(t, srv.host, srv.port, 0)
-	if err := sess.dialAndStart(); err != nil {
-		t.Fatalf("dialAndStart: %v", err)
-	}
-	t.Cleanup(func() { sess.markClosed() })
-
-	if err := sess.redialDuringHandshake(); err != nil {
-		t.Fatalf("redialDuringHandshake: %v", err)
+	if err := sess.redialForRoute(1); err != nil {
+		t.Fatalf("redialForRoute: %v", err)
 	}
 	c := sess.client.Load()
 	if c == nil {
@@ -135,64 +64,13 @@ func TestRedialDuringHandshake_LeavesOndropDisarmed(t *testing.T) {
 	armed := c.ondrop != nil
 	c.ondropMu.RUnlock()
 	if armed {
-		t.Error("ondrop is armed on the new Client: a drop mid-handshake would spawn a rival Reconnect")
-	}
-	if c.handshaking.Load() == 0 {
-		t.Error("the new Client is not in a handshake region: expected transport faults would log at ERROR")
+		t.Error("ondrop is armed on the new Client: a reset mid-handshake would reach the table as a drop")
 	}
 }
 
-// TestDialMu_SerialisesConcurrentRedials: two redials must not interleave, or two
-// TCP connections to the same AMS router briefly coexist — the documented way to
-// get evicted, since the router serves one TCP per host and closes the older
-// (Beckhoff/ADS#49).
-//
-// Run this under -race: the failure it guards against is a torn teardown, not a
-// wrong number.
-func TestDialMu_SerialisesConcurrentRedials(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	sess := newDialableTestSession(t, srv.host, srv.port, 0)
-	if err := sess.dialAndStart(); err != nil {
-		t.Fatalf("dialAndStart: %v", err)
-	}
-	t.Cleanup(func() { sess.markClosed() })
-
-	const goroutines = 4
-	var wg sync.WaitGroup
-	errs := make(chan error, goroutines)
-	for i := 0; i < goroutines; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := sess.redialDuringHandshake(); err != nil {
-				errs <- err
-			}
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Errorf("concurrent redial failed: %v", err)
-	}
-
-	// One survivor, and it is the one sess.client points at.
-	c := sess.client.Load()
-	if c == nil {
-		t.Fatal("no Client after concurrent redials")
-	}
-	if c.ctx.Err() != nil {
-		t.Error("the surviving Client's context is already cancelled")
-	}
-}
-
-// TestDropVerdict_NeverServedNamesTheRoute and its established counterpart are
-// the two halves of the classification. Before the split, both produced the same
-// message and the same route hint, because the only evidence consulted was the
-// errno — and EOF/ECONNRESET look identical whether the socket is 20ms or 20h old.
-// A field investigation lost hours re-reading route tables over drops of sessions
-// that had been delivering samples for half an hour.
+// TestDropVerdict_NeverServedNamesTheRoute and its established counterpart are the two halves of
+// the classification: EOF/ECONNRESET look the same on a 20ms or a 20h old socket, so the route
+// hint must not rest on errno alone.
 func TestDropVerdict_NeverServedNamesTheRoute(t *testing.T) {
 	var c Client
 	if c.wasEstablished() {
@@ -214,11 +92,8 @@ func TestDropVerdict_FramesOnEitherSocketMeanEstablished(t *testing.T) {
 		{name: "no frames at all", primary: 0, peer: 0, want: false},
 		{name: "frames on our own connection", primary: 3, peer: 0, want: true},
 		{
-			// The case a primary-only counter gets wrong. On TC3.1.4026/RTOS the PLC
-			// answers only on the connection IT opens, so a healthy routed session
-			// decodes zero frames on its primary for its entire life; judging those
-			// drops "never served" would give a whole device class the route-suspect
-			// diagnosis and the slow backoff.
+			// The case a primary-only counter gets wrong: on TC3.1.4026/RTOS a healthy session decodes no
+			// frames on its primary (the PLC answers on its own connection): not "never served".
 			name: "frames only on the connection the PLC opened to us",
 			peer: 5, want: true,
 		},
@@ -251,12 +126,9 @@ func TestDropSentinels_AreDistinct(t *testing.T) {
 	}
 }
 
-// TestLogDropVerdict_CarriesTheLocalPortAndFrameCounts.
-//
-// Every drop investigated in the field needed the ephemeral port to correlate the
-// event against a packet capture, and it was only at Debug — which
-// `debug_level: true` then rotated away every ~9 seconds. The counts go in the
-// same line because they are the evidence behind the verdict.
+// TestLogDropVerdict_CarriesTheLocalPortAndFrameCounts: the ephemeral local port is needed to
+// correlate a drop with a packet capture, and the frame counts are the evidence behind the
+// verdict, so both go in the same line.
 func TestLogDropVerdict_CarriesTheLocalPortAndFrameCounts(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -316,19 +188,10 @@ func TestLogDropVerdict_EstablishedDropDoesNotBlameTheRoute(t *testing.T) {
 	}
 }
 
-// TestAwaitRouteActive_ConfigFallbackStillRunsWhileRedialling is the documented
-// degradation, asserted rather than left to be discovered.
-//
-// The CONFIG second opinion (ReadState on the system service port, which stays up
-// when the runtime port does not) runs before the redial decision on every
-// iteration, so capping the redials does not remove it — it reduces how many
-// chances a device gets to answer it. A device that both drops the socket AND sits
-// in CONFIG is therefore likelier to be reported as "route not served" than as
-// ErrRuntimeNotRunning. That trade is deliberate: the honest failure is bounded,
-// the storm was not.
-//
-// What must remain true is that a device answering the system service gets the
-// runtime-not-running verdict rather than the route one.
+// TestAwaitRouteActive_ConfigFallbackStillRunsWhileRedialling asserts the documented degradation:
+// capping redials gives the CONFIG second opinion (ReadState on the system service port) fewer
+// chances, so a socket-dropping CONFIG device is likelier reported "route not served". A device
+// answering the system service must still get runtime-not-running.
 func TestAwaitRouteActive_ConfigFallbackStillRunsWhileRedialling(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -336,14 +199,13 @@ func TestAwaitRouteActive_ConfigFallbackStillRunsWhileRedialling(t *testing.T) {
 
 	sess := activationTestSession(t, srv, 3*time.Second)
 
-	// The runtime port answers nothing (the probe reads the symbol version there),
-	// while the system service still reports CONFIG — the real shape of a PLC that
-	// is up but not running.
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	// The runtime port answers nothing (the probe reads the symbol version there) while the system
+	// service reports CONFIG: a PLC that is up but not running.
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeDeviceError, nil
 	})
 
-	_, err := sess.awaitRouteActive(sess.currentLifecycleCtx)
+	_, err := sess.awaitRouteActive(context.Background(), time.Time{})
 	if err == nil {
 		t.Fatal("awaitRouteActive reported success for a PLC whose runtime is not running")
 	}
@@ -352,57 +214,10 @@ func TestAwaitRouteActive_ConfigFallbackStillRunsWhileRedialling(t *testing.T) {
 	}
 }
 
-// TestNestedRedial_DoesNotDeadlock.
-//
-// dialMu is not reentrant, and the reconnect path reaches awaitRouteActive through
-// ensureRoute: Reconnect tears down before its retry loop and dials inside it,
-// while awaitRouteActive redials within that span. Holding dialMu across a
-// reconnect iteration would therefore self-deadlock on the inner redial, which is
-// why the lock's scope is the pair inside redialDuringHandshake and nothing wider.
-//
-// The failure mode is a hang, not a wrong answer, so this test is written around a
-// timeout: without one it would report as a suite timeout in some other test.
-func TestNestedRedial_DoesNotDeadlock(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	sess := activationTestSession(t, srv, time.Second)
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
-		return ReturnCodeNoErrors, []byte{4}
-	})
-
-	done := make(chan error, 1)
-	go func() {
-		// ensureRoute -> awaitRouteActive -> redialDuringHandshake is the nesting
-		// that matters; ensureRoute with no force and no probe failures probes and
-		// returns, so drive awaitRouteActive directly after a redial to put two
-		// acquisitions of dialMu on the same goroutine's stack in sequence.
-		if err := sess.redialDuringHandshake(); err != nil {
-			done <- err
-			return
-		}
-		_, err := sess.awaitRouteActive(sess.currentLifecycleCtx)
-		done <- err
-	}()
-
-	select {
-	case err := <-done:
-		if err != nil {
-			t.Fatalf("nested redial path failed: %v", err)
-		}
-	case <-time.After(15 * time.Second):
-		t.Fatal("nested redial path deadlocked: dialMu is held across a call that acquires it again")
-	}
-}
-
-// TestNextFlapCount closes the dead zone that let a device reset us on a timer
-// for ever at the cheapest backoff tier.
-//
-// Measured on 10.13.37.52, 2026-08-28: 21 consecutive resets at a metronomic ~35s.
-// 35s sits between flapWindow (5s) and flapResetWindow (60s), where the old
-// classifier neither incremented flapCount nor reset it — so it stayed frozen at 3
-// and every cycle waited reconnectBackoff(3) = 1s, burning ~5 accepted sockets
-// each time against a device with a small socket table.
+// TestNextFlapCount closes the dead zone that let a device reset us on a timer forever at the
+// cheapest backoff: resets between flapWindow (5s) and flapResetWindow (60s) neither incremented
+// flapCount nor reset it, so it stayed frozen at 3 and each cycle waited reconnectBackoff(3) =
+// 1s.
 func TestNextFlapCount(t *testing.T) {
 	now := time.Now()
 	tests := []struct {
@@ -452,7 +267,7 @@ func TestNextFlapCount(t *testing.T) {
 // first one. This is the regression that matters — the arithmetic above is only
 // interesting because of what it does over many cycles.
 func TestNextFlapCount_MetronomeEscalates(t *testing.T) {
-	sess := &Session{lifecycle: &sessionLifecycle{backoffConfig: DefaultBackoffConfig()}}
+	opts := connOpts{backoff: DefaultBackoffConfig()}
 	count := 0
 	now := time.Now()
 	var delays []time.Duration
@@ -460,8 +275,7 @@ func TestNextFlapCount_MetronomeEscalates(t *testing.T) {
 		// Each connection lives 35s, then resets, exactly as measured.
 		now = now.Add(35 * time.Second)
 		count = nextFlapCount(count, now.Add(-35*time.Second), now, false)
-		sess.lifecycle.flapCount = count
-		delays = append(delays, sess.reconnectBackoff(count))
+		delays = append(delays, opts.backoffFor(count))
 	}
 	first, last := delays[0], delays[len(delays)-1]
 	if last <= first {
@@ -491,8 +305,7 @@ func TestReconnect_LogsWarnThenErrorOnGiveUp(t *testing.T) {
 	}
 
 	want := map[string]slog.Level{
-		"session disconnected":             slog.LevelWarn,
-		"reconnect dial/start failed":      slog.LevelWarn,
+		"reconnect step failed":            slog.LevelWarn,
 		"max reconnect attempts exhausted": slog.LevelError,
 	}
 	for msg, level := range want {
@@ -509,7 +322,7 @@ func TestReconnect_LogsWarnThenErrorOnGiveUp(t *testing.T) {
 	}
 	var loud int
 	for _, rec := range logs.recordsByLevel(slog.LevelWarn) {
-		if strings.Contains(rec.Message, "reconnect dial/start failed") {
+		if strings.Contains(rec.Message, "reconnect step failed") {
 			loud++
 		}
 	}

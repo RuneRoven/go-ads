@@ -28,9 +28,8 @@ func craftSumReadResponse(errs []ReturnCode, dataLengths []uint32, data []byte) 
 	return buf
 }
 
-// craftSumReadAnswer is craftSumReadResponse for the request actually sent:
-// items past those the test describes (the library adds its own, such as the
-// symbol version) answer with no error and zeros, as a PLC would.
+// craftSumReadAnswer is craftSumReadResponse for the request actually sent: items beyond
+// those described (such as the library's symbol version) answer with no error and zeros.
 func craftSumReadAnswer(req []byte, errs []ReturnCode, dataLengths []uint32, data []byte) []byte {
 	for i := len(errs); i < len(req)/12; i++ {
 		l := binary.LittleEndian.Uint32(req[i*12+8:])
@@ -74,7 +73,7 @@ func TestParseSumReadResponse_LengthOverflow(t *testing.T) {
 func TestParseSumReadResponse_TruncationLogsError(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	conn := &Session{logger: logger}
+	conn := &Session{}
 	conn.client.Store(&Client{logger: logger})
 
 	// Two items: first declares length=8, second declares length=4. Data section
@@ -110,12 +109,11 @@ func TestParseSumReadResponse_TruncationLogsError(t *testing.T) {
 func TestParseSumReadResponse_PerItemOversize(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	conn := &Session{logger: logger}
+	conn := &Session{}
 	conn.client.Store(&Client{logger: logger})
 
-	// Two items each requested as 4 bytes, but item 0 declares 8 bytes returned.
-	// Total response size accommodates 8+4=12 data bytes so the gross truncation
-	// guard (F-09) does NOT fire; only the per-item check (F-11) catches it.
+	// Item 0 declares 8 bytes returned for a 4-byte request. The 12-byte total keeps the gross
+	// truncation guard quiet; only the per-item check catches it.
 	resp := craftSumReadResponse(
 		[]ReturnCode{ReturnCodeNoErrors, ReturnCodeNoErrors},
 		[]uint32{8, 4},
@@ -158,18 +156,13 @@ func TestBestEffortDeleteNotifications_Empty(t *testing.T) {
 
 // --- SumRead overflow guard ---
 
-// TestSumReadOverflowGuard exercises the production guard in
-// Client.SumRead that rejects request slices whose summed Length plus
-// per-item header overhead would overflow uint32. Drives the production
-// code path with a synthetic two-request slice that crosses MaxUint32
-// and asserts SumRead returns the documented error.
+// TestSumReadOverflowGuard: Client.SumRead rejects requests whose summed Length plus per-item
+// header overhead overflows uint32. A two-request slice crossing MaxUint32 must return the error.
 //
 // Validates: R-SUM-006 (data-section integrity).
 func TestSumReadOverflowGuard(t *testing.T) {
-	// Build a Client without a live transport. SumRead's overflow check
-	// runs before any wire I/O, so we never reach sendRequest. The
-	// capabilities zero-value (sumReadCmd == 0) routes the call through
-	// the probe path, which still computes totalReadLen first.
+	// No live transport: the overflow check runs before any wire I/O. Zero capabilities route
+	// through the probe path, which still computes totalReadLen first.
 	c := &Client{
 		logger: getDefaultLogger(),
 		tx: &transport{
@@ -206,7 +199,7 @@ func TestIsSumCommandUnsupportedError(t *testing.T) {
 		{ReturnCodeGlobalUnknownAdsCommand, true},
 		{ReturnCodeDeviceBusy, false},
 		{ReturnCodeDeviceTimeout, false},
-		{fmt.Errorf("network error"), false},
+		{errors.New("network error"), false},
 		{nil, false},
 	}
 	for _, tt := range tests {
@@ -226,32 +219,32 @@ func TestSumProbeStateTransitions(t *testing.T) {
 	conn.client.Store(&Client{})
 
 	// sumWriteState: 0→1
-	if !conn.client.Load().capabilities.SumWriteStateCAS(0, 1) {
+	if !conn.client.Load().capabilities.sumWriteState.CompareAndSwap(0, 1) {
 		t.Error("CAS 0→1 should succeed")
 	}
-	if conn.client.Load().capabilities.SumWriteStateLoad() != 1 {
+	if conn.client.Load().capabilities.sumWriteState.Load() != 1 {
 		t.Error("state should be 1")
 	}
 	// Second goroutine trying 0→2 should fail
-	if conn.client.Load().capabilities.SumWriteStateCAS(0, 2) {
+	if conn.client.Load().capabilities.sumWriteState.CompareAndSwap(0, 2) {
 		t.Error("CAS 0→2 should fail when state is 1")
 	}
 
 	// sumAddNotifState: 0→2
-	if !conn.client.Load().capabilities.SumAddNotifStateCAS(0, 2) {
+	if !conn.client.Load().capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Error("CAS 0→2 should succeed")
 	}
-	if conn.client.Load().capabilities.SumAddNotifStateLoad() != 2 {
+	if conn.client.Load().capabilities.sumAddNotifState.Load() != 2 {
 		t.Error("state should be 2")
 	}
 	// sumDeleteNotifState independent of sumAddNotifState
-	if conn.client.Load().capabilities.SumDeleteNotifStateLoad() != 0 {
+	if conn.client.Load().capabilities.sumDeleteNotifState.Load() != 0 {
 		t.Error("delete state should still be 0 (independent of add)")
 	}
 
 	// Reset works
-	conn.client.Load().capabilities.SumWriteStateStore(0)
-	if conn.client.Load().capabilities.SumWriteStateLoad() != 0 {
+	conn.client.Load().capabilities.sumWriteState.Store(0)
+	if conn.client.Load().capabilities.sumWriteState.Load() != 0 {
 		t.Error("reset should set state to 0")
 	}
 }
@@ -273,7 +266,7 @@ func TestSumProbeStateConcurrent(t *testing.T) {
 			if id%2 == 0 {
 				val = 2
 			}
-			if conn.client.Load().capabilities.SumWriteStateCAS(0, val) {
+			if conn.client.Load().capabilities.sumWriteState.CompareAndSwap(0, val) {
 				wins <- val
 			}
 		}(i)
@@ -290,9 +283,8 @@ func TestSumProbeStateConcurrent(t *testing.T) {
 	}
 }
 
-// seedSymbol installs a minimal cache symbol entry so getSymbol short-circuits.
-// Length=1 + DataType="BOOL" parses cleanly; Handle is non-zero so getSymbol
-// skips the PLC GetHandleByName roundtrip.
+// seedSymbol installs a minimal BOOL cache entry (Length 1) with a non-zero handle, so
+// getSymbol skips the GetHandleByName roundtrip.
 func seedSymbol(sess *Session, name string, handle uint32) {
 	sym := &symbol{
 		FullName: name,
@@ -303,11 +295,8 @@ func seedSymbol(sess *Session, name string, handle uint32) {
 	sess.cache.symbols[symbolKey(name)] = sym
 }
 
-// TestSession_ReadMultipleSymbols_StaleDetection validates R-CACHE-009
-// detection in the sum-batch decode path: a per-item ReturnCode in the
-// stale-cache set (e.g. 0x711 SymbolVersionInvalid) must trigger
-// handleStaleDetection through the configured strategy callback even when
-// the batched roundtrip itself succeeded.
+// TestSession_ReadMultipleSymbols_StaleDetection: a per-item stale-cache code (e.g. 0x711) must
+// trigger handleStaleDetection via the strategy callback even if the roundtrip succeeded.
 //
 // Validates: R-CACHE-009 (sum-batch per-item detection wiring).
 func TestSession_ReadMultipleSymbols_StaleDetection(t *testing.T) {
@@ -359,11 +348,8 @@ func TestSession_ReadMultipleSymbols_StaleDetection(t *testing.T) {
 	}
 }
 
-// TestSession_ReadMultipleSymbols_FiresCallbackOncePerBatch validates that
-// when N>1 items in a single batched response carry stale codes, the
-// strategy callback fires exactly ONCE (R-SES-011 "once per detection").
-// Verified via a buffered channel of size 1 and a drain check after a
-// short settle window.
+// TestSession_ReadMultipleSymbols_FiresCallbackOncePerBatch: N>1 stale items in one batched
+// response fire the strategy callback exactly ONCE (R-SES-011 "once per detection").
 //
 // Validates: R-CACHE-009 + R-SES-011 (no callback amplification on batched ops).
 func TestSession_ReadMultipleSymbols_FiresCallbackOncePerBatch(t *testing.T) {
@@ -394,10 +380,8 @@ func TestSession_ReadMultipleSymbols_FiresCallbackOncePerBatch(t *testing.T) {
 		)
 	})
 
-	// All three items carry a failing code, so the call now reports an
-	// all-failed batch (DECISIONS.md Decision 1) — asserted here rather than
-	// ignored, so this test still notices if the read path stops reporting it.
-	// The subject of the test is unchanged: detection fires exactly once.
+	// All three items fail, so the call reports an all-failed batch; asserted so the test notices
+	// if that stops. The subject is unchanged: detection fires exactly once.
 	_, err := sess.ReadMultipleSymbols(context.Background(), []string{"MAIN.a", "MAIN.b", "MAIN.c"})
 	batchErr := batchErrorFor(t, err)
 	if len(batchErr.Items) != 3 || batchErr.Succeeded != 0 {
@@ -421,10 +405,8 @@ func TestSession_ReadMultipleSymbols_FiresCallbackOncePerBatch(t *testing.T) {
 	}
 }
 
-// TestSession_WriteMultipleSymbols_StaleDetection validates R-CACHE-009
-// detection in the SumWrite batch decode: a stale per-item code triggers
-// the strategy callback. SumWrite response is [N × error(4)] with no data
-// section, so this also exercises the bare-error-array decode path.
+// TestSession_WriteMultipleSymbols_StaleDetection: a stale per-item code in the SumWrite decode
+// triggers the strategy callback. The response is [N x error(4)] with no data section.
 //
 // Validates: R-CACHE-009 (SumWrite batch wiring).
 func TestSession_WriteMultipleSymbols_StaleDetection(t *testing.T) {
@@ -478,11 +460,8 @@ func TestSession_WriteMultipleSymbols_StaleDetection(t *testing.T) {
 	}
 }
 
-// TestSumReadFallback_PreservesADSReturnCode validates that sumReadFallback
-// propagates the real ADS ReturnCode from c.Read rather than masking it
-// with ReturnCodeDeviceError. This is required so that
-// readMultipleSymbolsRetry can detect stale-cache codes (e.g.
-// ReturnCodeDeviceSymbolVersionInvalid) in per-item results.
+// TestSumReadFallback_PreservesADSReturnCode: sumReadFallback must propagate c.Read's real
+// ReturnCode, not mask it as DeviceError, so readMultipleSymbolsRetry can see stale-cache codes.
 //
 // Validates: fallback error preservation (fix for sumReadFallback masking).
 func TestSumReadFallback_PreservesADSReturnCode(t *testing.T) {
@@ -491,7 +470,7 @@ func TestSumReadFallback_PreservesADSReturnCode(t *testing.T) {
 
 	// Register a Read handler for an arbitrary group that returns the stale code.
 	const testGroup Group = 0xABCD1234
-	srv.onRead(testGroup, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(testGroup, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeDeviceSymbolVersionInvalid, nil
 	})
 
@@ -514,20 +493,14 @@ func TestSumReadFallback_PreservesADSReturnCode(t *testing.T) {
 	}
 }
 
-// TestParseSumReadResponse_ErroredItemAdvancesOffset pins the deliberate
-// behaviour that an errored item still consumes its declared length in the
-// response data section so subsequent items remain aligned. Without this,
-// a successful follow-up item parses the wrong bytes and silently corrupts
-// the caller's data. A regression that skips dataOffset += lengths[i] for
-// errored items would break this test on item 2's payload comparison.
+// TestParseSumReadResponse_ErroredItemAdvancesOffset: an errored item still consumes its declared
+// length so later items stay aligned. Skipping dataOffset += lengths[i] fails item 2's comparison.
 func TestParseSumReadResponse_ErroredItemAdvancesOffset(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
-	conn := &Session{logger: logger}
+	conn := &Session{}
 	conn.client.Store(&Client{logger: logger})
 
-	// Three items: OK(4 bytes), ERR(declared 4 bytes), OK(4 bytes).
-	// If alignment regresses, item 2 reads bytes 4..7 (item 1's payload)
-	// instead of bytes 8..11.
+	// Items: OK(4), ERR(4), OK(4). A misalignment makes item 2 read bytes 4..7, not 8..11.
 	item1 := []byte{0xAA, 0xAA, 0xAA, 0xAA}
 	item1Err := []byte{0xBB, 0xBB, 0xBB, 0xBB} // PLC may or may not send these
 	item2 := []byte{0xCC, 0xCC, 0xCC, 0xCC}
@@ -569,7 +542,7 @@ func TestParseSumReadResponse_ErroredItemAdvancesOffset(t *testing.T) {
 func TestParseSumReadResponse_ErroredItemOverflowsRemaining(t *testing.T) {
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
-	conn := &Session{logger: logger}
+	conn := &Session{}
 	conn.client.Store(&Client{logger: logger})
 
 	// Two items, second errored with absurd declared length, only 4 actual data bytes.
@@ -592,16 +565,9 @@ func TestParseSumReadResponse_ErroredItemOverflowsRemaining(t *testing.T) {
 	}
 }
 
-// TestAMSRouterErrorIsNotADeviceVerdict pins the provenance invariant at the one
-// line where it used to be lost: amsReply.payload() wraps the AMS header's
-// ErrorCode, and the result must not look like something the PLC said about an
-// item. Every abort guard in this package (cmd_sum.go's notification fallbacks
-// among them) decides "transport failure" vs "device verdict" with
-// errors.As(err, &ReturnCode), so a router code that satisfies errors.As is
-// silently promoted to a per-item PLC verdict.
-//
-// The code itself must stay readable through errors.Is — client_test.go's AMS
-// test and every consumer branching on a named router condition depend on that.
+// TestAMSRouterErrorIsNotADeviceVerdict: amsReply.payload() wraps the AMS header ErrorCode and must
+// not satisfy errors.As(err, &ReturnCode), which abort guards use to tell a device verdict from a
+// transport failure. The code must stay readable through errors.Is.
 func TestAMSRouterErrorIsNotADeviceVerdict(t *testing.T) {
 	_, err := amsReply{amsErr: ReturnCodeGlobalTargetPortNotFound}.payload()
 	if err == nil {
@@ -633,16 +599,12 @@ func TestAMSRouterErrorIsNotADeviceVerdict(t *testing.T) {
 			if !strings.Contains(tc.err.Error(), "target port") {
 				t.Errorf("error text lost the code name: %q", tc.err.Error())
 			}
-			// A router rejection IS an answer from the far side. startRuntimeStateWatch
-			// retires the system-service poll on a run of answers; if this reads false,
-			// a device with no system service port never retires and the watcher polls
-			// for the life of the session.
+			// A router rejection IS an answer. If this reads false, startRuntimeStateWatch never
+			// retires the system-service poll on a device without that port.
 			if !isDeviceAnswer(tc.err) {
 				t.Error("isDeviceAnswer = false for an AMS router rejection, want true")
 			}
-			// The reconnect loop's unserved cooldown must stay out of this: the
-			// router answered, so this is not "accepted the connection then said
-			// nothing".
+			// The router answered, so the reconnect loop's unserved cooldown must not apply.
 			if isUnservedError(tc.err) {
 				t.Error("isUnservedError = true for an AMS router rejection, want false")
 			}
@@ -655,12 +617,8 @@ func TestAMSRouterErrorIsNotADeviceVerdict(t *testing.T) {
 	}
 }
 
-// --- batch error contract (DECISIONS.md Decision 1) ---
-//
-// The contract these pin: a batch call returns the values it obtained plus a
-// *BatchError naming every item that produced none. A bare error is reserved
-// for a transport failure, where no item's outcome is known. Batch size does
-// not change the shape of any of this.
+// --- batch error contract: values obtained plus a *BatchError naming every failed item;
+// a bare error only for transport failure, where no item's outcome is known ---
 
 // batchErrorFor extracts the *BatchError from err, failing the test if err is
 // nil or is a different kind of error.
@@ -688,10 +646,8 @@ func itemFor(t *testing.T, batchErr *BatchError, symbol string) BatchItemError {
 	return BatchItemError{}
 }
 
-// TestReadMultipleSymbols_AllItemsFailedIsNotSuccess pins the measured TC3
-// failure: after a runtime restart every cached handle is refused, so every
-// item comes back 0x710. Before the batch error contract this returned an
-// empty map with err == nil — total data loss reported as success.
+// TestReadMultipleSymbols_AllItemsFailedIsNotSuccess: after a TC3 runtime restart every item
+// returns 0x710; that must be an error, not an empty map with err == nil.
 //
 // Validates: DECISIONS.md Decision 1 (per-item status, PLC-verdict state).
 func TestReadMultipleSymbols_AllItemsFailedIsNotSuccess(t *testing.T) {
@@ -727,9 +683,8 @@ func TestReadMultipleSymbols_AllItemsFailedIsNotSuccess(t *testing.T) {
 			batchErr.Requested, batchErr.Succeeded, len(batchErr.Items))
 	}
 	for _, item := range batchErr.Items {
-		// A refused handle is a device verdict, not a library-side skip: the
-		// caller must be able to tell those apart to know whether retrying
-		// the same request could ever work.
+		// A refused handle is a device verdict, not a library skip: callers need the difference
+		// to know whether a retry could work.
 		if item.Skipped != nil {
 			t.Errorf("item %s: Skipped = %v, want nil (the PLC gave a verdict)", item.Symbol, item.Skipped)
 		}
@@ -739,9 +694,8 @@ func TestReadMultipleSymbols_AllItemsFailedIsNotSuccess(t *testing.T) {
 	}
 }
 
-// TestReadMultipleSymbols_OneAbsentSymbolKeepsTheRest pins the constraint that
-// one misspelled tag must not stop the other values flowing: the successful
-// items stay in the map and only the failed one is named.
+// TestReadMultipleSymbols_OneAbsentSymbolKeepsTheRest: one misspelled tag must not stop the other
+// values; successes stay in the map and only the failed item is named.
 //
 // Validates: DECISIONS.md Decision 1 (partial success stays usable).
 func TestReadMultipleSymbols_OneAbsentSymbolKeepsTheRest(t *testing.T) {
@@ -783,9 +737,8 @@ func TestReadMultipleSymbols_OneAbsentSymbolKeepsTheRest(t *testing.T) {
 	}
 }
 
-// TestReadMultipleSymbols_UnresolvedSymbolIsReported covers the drop site where
-// getSymbol fails, so the item never reaches the wire. Previously the name was
-// dropped from the result map with no error whenever any other item decoded.
+// TestReadMultipleSymbols_UnresolvedSymbolIsReported: when getSymbol fails the item never reaches
+// the wire, and its name must be reported rather than silently dropped.
 //
 // Validates: DECISIONS.md Decision 1 (Skipped state, resolve-time drop).
 func TestReadMultipleSymbols_UnresolvedSymbolIsReported(t *testing.T) {
@@ -827,11 +780,8 @@ func TestReadMultipleSymbols_UnresolvedSymbolIsReported(t *testing.T) {
 	}
 }
 
-// TestReadMultipleSymbols_VanishedAndUnparsableAreReported covers the two
-// post-roundtrip drop sites: the cache entry disappearing mid-roundtrip
-// (live == nil) and the payload failing to decode against the cached type,
-// which is what an undetected INT→LREAL online change looks like. Both used to
-// leave the name missing from the map with err == nil, permanently.
+// TestReadMultipleSymbols_VanishedAndUnparsableAreReported: post-roundtrip drops (cache entry
+// vanished, payload undecodable as after an INT->LREAL online change) must be reported.
 //
 // Validates: DECISIONS.md Decision 1 (Skipped state, decode-time drops).
 func TestReadMultipleSymbols_VanishedAndUnparsableAreReported(t *testing.T) {
@@ -843,10 +793,8 @@ func TestReadMultipleSymbols_VanishedAndUnparsableAreReported(t *testing.T) {
 	seedSymbol(sess, "MAIN.gone", 0x4302)
 	seedSymbol(sess, "MAIN.widened", 0x4303)
 
-	// The handler runs after the requests are on the wire and before the decode
-	// loop takes cache.lock, so it can stage exactly the two races: drop one
-	// entry from the cache, and widen another's Length past the payload the PLC
-	// is about to return.
+	// The handler runs after the send and before the decode loop takes cache.lock, so it can
+	// stage both races: drop one cache entry, widen another's Length past the payload.
 	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
 		sess.cache.lock.Lock()
 		delete(sess.cache.symbols, symbolKey("MAIN.gone"))
@@ -874,10 +822,8 @@ func TestReadMultipleSymbols_VanishedAndUnparsableAreReported(t *testing.T) {
 	}
 }
 
-// TestReadMultipleSymbols_TransportFailureIsABareError pins the other half of
-// the contract: a router-level rejection is not a per-item verdict, so it must
-// NOT arrive as a *BatchError. A caller that unwraps one and reads the map
-// would be trusting values that were never fetched.
+// TestReadMultipleSymbols_TransportFailureIsABareError: a router-level rejection is not a per-item
+// verdict, so it must NOT be a *BatchError, or callers would trust values never fetched.
 //
 // Validates: DECISIONS.md Decision 1 (bare error reserved for transport).
 func TestReadMultipleSymbols_TransportFailureIsABareError(t *testing.T) {
@@ -926,10 +872,8 @@ func TestReadMultipleSymbols_EmptyRequestIsNotAnError(t *testing.T) {
 	}
 }
 
-// TestWriteMultipleSymbols_DroppedItemIsNotSuccess pins the write half. A
-// dropped item is absent from the returned map, and ReturnCodeNoErrors is 0, so
-// the idiomatic per-symbol check reads a write that never happened as a write
-// that succeeded. Only the error can distinguish them.
+// TestWriteMultipleSymbols_DroppedItemIsNotSuccess: a dropped item is absent from the map and
+// ReturnCodeNoErrors is 0, so the per-symbol check reads it as success; only the error tells.
 //
 // Validates: DECISIONS.md Decision 1 (write-path dropped item).
 func TestWriteMultipleSymbols_DroppedItemIsNotSuccess(t *testing.T) {
@@ -939,9 +883,8 @@ func TestWriteMultipleSymbols_DroppedItemIsNotSuccess(t *testing.T) {
 	sess, _ := newWiredTestSession(t, srv, WithSymbolVersionStrategy(SymbolVersionIgnore))
 	seedSymbol(sess, "MAIN.a", 0x4501)
 	seedSymbol(sess, "MAIN.bad", 0x4502)
-	// MAIN.typo is not seeded: getSymbol fails and the setpoint never reaches
-	// the PLC. MAIN.bad is a BOOL handed a non-boolean, the shape a type change
-	// under an online change takes, and it dies at serialization instead.
+	// MAIN.typo is not seeded, so getSymbol fails. MAIN.bad is a BOOL given a non-boolean (as
+	// after an online type change) and dies at serialization.
 
 	srv.onWriteRead(GroupSumupWrite, func(_ []byte) []byte {
 		buf := make([]byte, 4)
@@ -1003,10 +946,8 @@ func TestWriteMultipleSymbols_PerItemRejectionIsAnError(t *testing.T) {
 	}
 }
 
-// TestBatchSymbols_FullSuccessIsNotAnError guards the other end of the
-// contract: when every item succeeds there is no error at all. Without this,
-// nothing stops the batch error from firing on a healthy batch — every caller
-// would see a permanent failure.
+// TestBatchSymbols_FullSuccessIsNotAnError: when every item succeeds there is no error at all,
+// or the batch error would fire on a healthy batch.
 //
 // Validates: DECISIONS.md Decision 1 (error only when an item failed).
 func TestBatchSymbols_FullSuccessIsNotAnError(t *testing.T) {
@@ -1133,7 +1074,7 @@ func TestSumRead_WithoutEx2UsesSumRead(t *testing.T) {
 		ex.Add(1)
 		return ReturnCodeDeviceServiceNotSupported, nil
 	})
-	srv.onWriteReadCode(GroupSumupRead, func(req []byte) (ReturnCode, []byte) {
+	srv.onWriteReadCode(GroupSumupRead, func(_ []byte) (ReturnCode, []byte) {
 		plain.Add(1)
 		out := binary.LittleEndian.AppendUint32(nil, 0)
 		out = binary.LittleEndian.AppendUint32(out, uint32(ReturnCodeDeviceSymbolVersionInvalid))
@@ -1149,7 +1090,7 @@ func TestSumRead_WithoutEx2UsesSumRead(t *testing.T) {
 	reqs := []SumReadRequest{{Length: 4}, {Length: 4}, {Length: 2}}
 
 	for call := 1; call <= 2; call++ {
-		res, err := c.SumRead(context.Background(), reqs)
+		res, err := c.sumReadWithFallback(context.Background(), reqs)
 		if err != nil {
 			t.Fatalf("call %d: SumRead: %v", call, err)
 		}
@@ -1166,7 +1107,7 @@ func TestSumRead_WithoutEx2UsesSumRead(t *testing.T) {
 	if ex.Load() != 0 || plain.Load() != 2 {
 		t.Errorf("0xF083 tried %d times, 0xF080 %d times; want 0 and 2", ex.Load(), plain.Load())
 	}
-	if got := c.capabilities.SumReadCmdLoad(); got != uint32(GroupSumupRead) {
+	if got := c.capabilities.sumReadCmd.Load(); got != uint32(GroupSumupRead) {
 		t.Errorf("cached command 0x%X, want 0xF080", got)
 	}
 }
@@ -1215,13 +1156,13 @@ func TestSumRead_PrefersSumRead(t *testing.T) {
 // answering, the way a PLC behind a dead link does.
 func silentAfterFirst(srv *scriptableServer, group Group) {
 	var calls atomic.Int32
-	srv.onRead(group, func(_, _, length uint32) (ReturnCode, []byte) {
+	srv.onRead(group, func(_ uint32, _ uint32, length uint32) (ReturnCode, []byte) {
 		if calls.Add(1) > 1 {
 			time.Sleep(2 * time.Second)
 		}
 		return ReturnCodeNoErrors, make([]byte, length)
 	})
-	srv.onWrite(group, func(_, _ uint32, _ []byte) ReturnCode {
+	srv.onWrite(group, func(_ uint32, _ uint32, _ []byte) ReturnCode {
 		if calls.Add(1) > 1 {
 			time.Sleep(2 * time.Second)
 		}

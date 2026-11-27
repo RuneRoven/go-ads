@@ -15,16 +15,11 @@ import (
 	"time"
 )
 
-// symbolCache owns the connection-level symbol metadata: the symbol map, the
-// datatype table, the reported symbol version, and which load function was used.
-// The lock also covers parse(), which rewrites symbols in place.
-//
-// Lock ordering: NEVER hold cache.lock and notifications.lock at once.
-//
-// Generation tracking lives on sessionFSM.epoch: a symbols swap bumps it, an
-// on-demand insert does not. Publishing a *symbol obtained pre-roundtrip elsewhere
-// MUST capture the epoch before resolve and recheck before commit.
+// symbolCache holds the connection-level symbol map, datatype table and load state.
+// lock also covers parse(), which rewrites symbols in place.
 type symbolCache struct {
+	// Never hold with notifications.lock. Publishing a *symbol resolved before a roundtrip MUST
+	// capture sessionFSM.epoch first, then recheck (a swap bumps it, an on-demand insert does not).
 	lock               sync.Mutex
 	symbols            map[string]*symbol
 	datatypes          map[string]SymbolUploadDataType
@@ -38,10 +33,8 @@ type symbolCache struct {
 	missingTypes map[string]bool
 }
 
-// symbolKey normalizes a symbol name for use as an internal map key.
-// TwinCAT treats symbol names case-insensitively (IEC 61131-3).
-// TC2 returns uppercase, TC3 preserves original casing — lowercasing
-// ensures consistent lookups regardless of caller or PLC casing.
+// symbolKey lowercases a symbol name for map lookup: TwinCAT names are case-insensitive;
+// TC2 returns uppercase, TC3 preserves casing.
 func symbolKey(name string) string { return strings.ToLower(name) }
 
 // cString cuts b at its first NUL. TC2 2.11 counts the terminator in
@@ -53,12 +46,8 @@ func cString(b []byte) string {
 	return string(b)
 }
 
-// normalizeStringDataType strips trailing array/length suffixes from STRING
-// and WSTRING type names. The PLC reports types like "STRING(80)" or
-// "WSTRING(255)"; the library treats all string variants of the same kind
-// uniformly, so we collapse to the bare "STRING" or "WSTRING" prefix.
-//
-// Returns the input unchanged if it is neither a STRING nor a WSTRING.
+// normalizeStringDataType collapses "STRING(80)"/"WSTRING(255)" to "STRING"/"WSTRING";
+// any other name is returned unchanged.
 func normalizeStringDataType(dt string) string {
 	switch {
 	case len(dt) >= 7 && dt[:7] == "WSTRING":
@@ -128,13 +117,8 @@ type SymbolUploadInfo struct {
 	ExtraLength    uint32
 }
 
-// symbol is the internal cache record; external callers use SymbolView.
-//
-// Field guards: the metadata (FullName, DataType, Group, Offset, Length,
-// BaseType, Flags, Parent, Children) is immutable after construction and needs no
-// lock. Value, Valid, ValueParsed and LastUpdateTime are guarded by cache.lock, as
-// is Handle -- zeroed on reload, and an observed zero simply fails the next PLC
-// call and prompts a re-resolve. Parent/Children form a tree fixed at discovery.
+// symbol is the cache record (callers see SymbolView). Metadata and the Parent/Children tree are
+// immutable; Value, Valid, ValueParsed, LastUpdateTime and Handle (zeroed on reload) need the lock.
 type symbol struct {
 	FullName       string
 	LastUpdateTime time.Time
@@ -156,34 +140,21 @@ type symbol struct {
 	Parent   *symbol
 	Children map[string]*symbol
 
-	// The session's logger, stamped on as the symbol enters the cache; nil falls
-	// back to the package default. Carried here rather than threaded through
-	// parse/writeToNode, whose ~70 call sites would otherwise bypass WithLogger --
-	// unmutable, unroutable, and stripped of the host's structured fields.
+	// The session's logger, stamped on as the symbol enters the cache; nil falls back to the
+	// package default. Carried here so parse/writeToNode honor WithLogger without a new parameter.
 	logger *slog.Logger
 
-	// inferenceWarned latches the "inferring base type from size" warning, which
-	// reports a STATIC property of the symbol — its width and the absence of a
-	// datatype table — and so says nothing new on the second poll. It fired once
-	// per symbol per poll: measured on TC2 with loadSymbols false, 44 of the 61
-	// lines in a 25 s run. Latched per symbol, so the first one still tells the
-	// operator to call LoadSymbols.
+	// inferenceWarned latches the "inferring base type from size" warning, a static property of the
+	// symbol, so it fires once per symbol, not per poll.
 	inferenceWarned bool
 
-	// baseTypeWarned latches the "base type unresolvable" warning from
-	// SymbolView.BaseTypeName. Same reasoning as inferenceWarned: the condition is
-	// a static property of the symbol, so repeating it per call says nothing — and
-	// a consumer may call BaseTypeName once per sample.
+	// baseTypeWarned latches the "base type unresolvable" warning from SymbolView.BaseTypeName,
+	// which a consumer may call once per sample.
 	baseTypeWarned bool
 }
 
-// warnInferenceOnce logs the base-type inference warning the first time it
-// applies to this symbol and stays quiet afterwards.
-//
-// Not atomic: symbols are parsed under cache.lock (see the F-39 note in
-// improvements.md), so this field has the same protection every other field on
-// symbol has. If that ever changes, this becomes a race — and a benign one, since
-// the worst outcome is a duplicate warning.
+// warnInferenceOnce logs the inference warning once per symbol. Not atomic: callers hold
+// cache.lock; without it a race would only duplicate the warning.
 func (s *symbol) warnInferenceOnce(msg string, args ...any) {
 	if s.inferenceWarned {
 		return
@@ -192,10 +163,8 @@ func (s *symbol) warnInferenceOnce(msg string, args ...any) {
 	logCode(context.Background(), s.log(), slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, msg, args...)
 }
 
-// logOr returns lg, or the package default when a caller has none to give (a
-// test-built fixture, or a parse that runs before a session owns the result).
-// Lets the discovery-path free functions take a logger without every call site
-// having to invent one.
+// logOr returns lg, or the package default when it is nil (test fixtures, or a parse that
+// runs before a session owns the result).
 func logOr(lg *slog.Logger) *slog.Logger {
 	if lg == nil {
 		return getDefaultLogger()
@@ -203,9 +172,8 @@ func logOr(lg *slog.Logger) *slog.Logger {
 	return lg
 }
 
-// connLogger returns a session's logger, or the package default for a nil or
-// detached session. Free functions that receive a *Session use this so their
-// records reach the caller's handler like everything else.
+// connLogger returns the session's logger, or the package default for a nil or detached
+// session.
 func connLogger(conn *Session) *slog.Logger {
 	if conn == nil || conn.logger == nil {
 		return getDefaultLogger()
@@ -225,13 +193,8 @@ func (s *symbol) log() *slog.Logger {
 	return s.logger
 }
 
-// stampLogger attaches lg to a symbol and everything below it, so records
-// produced while parsing or serialising a symbol reach the caller's logger.
-//
-// Called at the points where a session takes ownership of symbols, which is the
-// only place that knows both the tree and the logger. Depth-bounded for the same
-// reason collectSubtreeDepth is: a malformed PLC response can present a cycle,
-// and a stack overflow is a worse outcome than an unstamped subtree.
+// stampLogger attaches lg to a symbol and its subtree, so parse/serialize records reach the
+// caller's logger. Depth-bounded like collectSubtreeDepth: a malformed response can form a cycle.
 func stampLogger(s *symbol, lg *slog.Logger, depth int) {
 	if s == nil || lg == nil || depth >= collectSubtreeMaxDepth {
 		return
@@ -249,15 +212,10 @@ func stampLoggerOnAll(symbols map[string]*symbol, lg *slog.Logger) {
 	}
 }
 
-// SymbolView is a read-only snapshot of a symbol's metadata and cached value,
-// captured under cache.lock at creation. It does not track later updates -- call
-// GetSymbol again or subscribe for fresh data.
-//
-// The snapshot model buys lock-free field access and internal consistency (Parsed
-// and Value captured together), at the cost of going stale after a concurrent
-// reload. IsValid() is false for the zero value. Children() and ChildrenWalk()
-// release the lock before calling the iterator, so any Session method is safe
-// inside a walk.
+// SymbolView is a read-only snapshot of a symbol's metadata and cached value, taken under
+// cache.lock; it goes stale after a concurrent reload (call GetSymbol again or subscribe).
+// IsValid() is false for the zero value. Children() and ChildrenWalk() release the lock before
+// calling the iterator, so any Session method is safe inside a walk.
 type SymbolView struct {
 	Name        string
 	FullName    string
@@ -282,15 +240,10 @@ type SymbolView struct {
 // true (until the connection is closed).
 func (v SymbolView) IsValid() bool { return v.conn != nil && v.FullName != "" }
 
-// BaseTypeName returns the IEC 61131-3 primitive underlying this symbol, for
-// consumers that need the storage layout without tracking user-defined names.
-// Resolved from the protocol ADST_ code, else the datatype table, else inferred
-// from size -- inference is limited to 1- and 2-byte widths, since 4 and 8 are
-// REAL/LREAL ambiguous.
-//
-// Returns "" when none resolve -- no symbol has "" legitimately, so callers branch
-// on it -- and warns once per symbol naming the remedy. Never fetches the table
-// itself: a getter with no ctx and no error has no business doing I/O.
+// BaseTypeName returns the IEC 61131-3 primitive underlying this symbol. Resolved from the
+// protocol ADST_ code, else the datatype table, else size (1- and 2-byte only; 4 and 8 are
+// REAL/LREAL ambiguous). Returns "" when none resolve and warns once per symbol; it never
+// fetches the table, since a getter has no ctx for I/O.
 func (v SymbolView) BaseTypeName() string {
 	// parse() switches on the declared name first, so it wins: TC3 stamps DT
 	// with the ADST_ code for its storage type and still parses a timestamp.
@@ -315,15 +268,8 @@ func (v SymbolView) BaseTypeName() string {
 	if inferred := inferBaseType(v.Length, v.BaseType); inferred != "" {
 		return inferred
 	}
-	// Unresolvable, and until now silently so: a 4- or 8-byte user-defined type
-	// (typically a DINT-backed enum) with no datatype table loaded returned "" with
-	// nothing logged and nothing in the return to distinguish it from a symbol that
-	// genuinely has no base type. Downstream that shipped as a quoted string and was
-	// never repaired.
-	//
-	// Deliberately does NOT fetch the datatype table: a caller running with symbol
-	// loading off has declined that upload, and this getter has no context to do I/O
-	// with anyway. Say what is missing and what fixes it; the caller decides.
+	// Unresolvable: warn once, naming the remedy. Deliberately no datatype fetch -- the caller may
+	// have declined that upload, and this getter has no context for I/O.
 	v.warnUnresolvedBaseType()
 	return ""
 }
@@ -336,11 +282,8 @@ func (v SymbolView) warnUnresolvedBaseType() {
 	v.conn.warnUnresolvedBaseType(v.FullName)
 }
 
-// warnUnresolvedBaseType reports once per symbol that the base type needs the
-// datatype table. Called from BaseTypeName and from the subscribe paths, where it
-// is actionable before samples arrive; one latch serves both. The latch lives on
-// the cached *symbol, since a SymbolView is a per-call copy and would latch
-// nothing. Logged after the lock is released -- the handler is user-supplied.
+// warnUnresolvedBaseType warns once per symbol that the base type needs the datatype table. The
+// latch lives on the cached *symbol (a SymbolView is a copy); logged after unlock.
 func (sess *Session) warnUnresolvedBaseType(symbolName string) {
 	sess.cache.lock.Lock()
 	sym, ok := sess.cache.symbols[symbolKey(symbolName)]
@@ -384,11 +327,8 @@ func (v SymbolView) GetJSON() string {
 		v.conn.cache.lock.Unlock()
 		return ""
 	}
-	// parseTree walks Children + reads Value; both require cache.lock.
-	// json.Marshal is the expensive part and operates on the produced
-	// interface tree, which has no further cache dependencies — run it
-	// outside the lock so notification handling + cache-backed APIs are
-	// not blocked on large struct/array marshaling.
+	// parseTree reads Children + Value under cache.lock; json.Marshal runs outside it so large
+	// struct/array marshaling does not block notification handling.
 	data := sym.parseTree()
 	name := sym.Name
 	v.conn.cache.lock.Unlock()
@@ -401,14 +341,9 @@ func (v SymbolView) GetJSON() string {
 	return string(jsonData)
 }
 
-// Children returns SymbolViews for struct/array members captured at view
-// creation time. Returns nil for scalars and for symbols whose subtree has
-// not been populated by full discovery. The map is freshly allocated per
-// call; callers can mutate it without affecting library state.
-//
-// Each child is a freshly-snapshotted SymbolView (lookups walk the cache
-// under cache.lock once per call, then release). Caller code in a walk loop
-// is free to call any Session method - no lock held.
+// Children returns SymbolViews for struct/array members, snapshotted under cache.lock once per
+// call. Returns nil for scalars and symbols whose subtree full discovery has not populated. The
+// map is freshly allocated, so callers can mutate it. No lock is held while the caller uses it.
 func (v SymbolView) Children() map[string]SymbolView {
 	if v.conn == nil {
 		return nil
@@ -430,13 +365,9 @@ func (v SymbolView) Children() map[string]SymbolView {
 	return out
 }
 
-// ChildrenWalk visits every symbol in the subtree rooted at this view in
-// depth-first order. Snapshots the entire subtree under cache.lock once,
-// releases the lock, then invokes fn for each entry. fn is free to call
-// any Session method (Value field reads are lock-free, GetSymbol etc.
-// take their own locks - no deadlock risk).
-//
-// Walk terminates early if fn returns false.
+// ChildrenWalk visits every symbol in the subtree depth-first, stopping early if fn returns false.
+// The subtree is snapshotted under cache.lock, then fn runs with no lock held, so it may call any
+// Session method.
 func (v SymbolView) ChildrenWalk(fn func(SymbolView) bool) {
 	if v.conn == nil || fn == nil {
 		return
@@ -447,10 +378,8 @@ func (v SymbolView) ChildrenWalk(fn func(SymbolView) bool) {
 		v.conn.cache.lock.Unlock()
 		return
 	}
-	// Snapshot the subtree under cache.lock so the slice is internally
-	// consistent, then release the lock BEFORE invoking the caller's fn —
-	// fn may call other Session methods that take their own locks, and the
-	// lock-ordering rule forbids holding cache.lock across user callbacks.
+	// Snapshot under cache.lock, release BEFORE calling fn: lock ordering forbids holding
+	// cache.lock across user callbacks.
 	var snapshots []SymbolView
 	collectSubtree(root, v.conn, &snapshots)
 	v.conn.cache.lock.Unlock()
@@ -461,9 +390,8 @@ func (v SymbolView) ChildrenWalk(fn func(SymbolView) bool) {
 	}
 }
 
-// collectSubtreeMaxDepth caps recursion depth as defense against malformed
-// data forming a Children cycle. Real PLC struct nesting is at most a few
-// dozen levels.
+// collectSubtreeMaxDepth caps recursion as defense against a malformed Children cycle; real
+// nesting is a few dozen levels.
 const collectSubtreeMaxDepth = 256
 
 func collectSubtree(s *symbol, conn *Session, out *[]SymbolView) {
@@ -588,10 +516,8 @@ func addSymbol(uploadSym symbolUploadSymbol, datatypes map[string]SymbolUploadDa
 	return sym
 }
 
-// addOffsetMaxDepth caps recursion depth in datatype tree expansion. Real
-// PLC nesting is at most a few dozen levels; the cap defends against a
-// malformed datatype table forming a self-cycle (forbidden by IEC 61131-3
-// but not enforced over the wire).
+// addOffsetMaxDepth caps datatype tree expansion against a malformed self-cycle (forbidden by
+// IEC 61131-3 but not enforced over the wire).
 const addOffsetMaxDepth = 256
 
 func (data *SymbolUploadDataType) addOffset(parent *symbol, datatypes map[string]SymbolUploadDataType, group uint32, lg *slog.Logger) (children map[string]*symbol) {
@@ -617,11 +543,8 @@ func (data *SymbolUploadDataType) addOffsetDepth(parent *symbol, datatypes map[s
 		}
 
 		child := symbol{
-			// Children built here reach the cache through their parent, so the
-			// stamping at ingest never sees them — and rebuildSymbolChildren runs
-			// this path again when the datatype table arrives after the symbol list.
-			// Without this their parse and serialise warnings fall back to the
-			// package default logger, which is the bypass this change set removes.
+			// Children built here bypass the ingest stamping, and rebuildSymbolChildren re-runs this path;
+			// stamp the logger so their warnings reach the session's handler.
 			logger:         lg,
 			Name:           segment.Name,
 			LastUpdateTime: time.Now(),
@@ -638,9 +561,7 @@ func (data *SymbolUploadDataType) addOffsetDepth(parent *symbol, datatypes map[s
 			Parent: parent,
 		}
 
-		// Check if subitems exist — but skip enum types.
-		// Enums have children (enum constants) but should be parsed as
-		// their base type (e.g. INT), not expanded as struct fields.
+		// Skip enum types: their children are constants, and they parse as their base type (e.g. INT).
 		if dt, ok := datatypes[segment.DataType]; ok && !isEnumDataType(&dt) {
 			child.Children = dt.addOffsetDepth(&child, datatypes, child.Group, depth+1, lg)
 		}
@@ -651,10 +572,8 @@ func (data *SymbolUploadDataType) addOffsetDepth(parent *symbol, datatypes map[s
 	return
 }
 
-// isEnumDataType returns true if a datatype represents an enum.
-// Enums have a parseable base type (e.g. INT, UINT), children
-// (enum constants), and ArrayDim == 0. Arrays of parseable types
-// also have children and a parseable base type but have ArrayDim > 0.
+// isEnumDataType reports whether dt is an enum: parseable base type, children (constants) and
+// ArrayDim == 0; arrays of parseable types also have children but ArrayDim > 0.
 func isEnumDataType(dt *SymbolUploadDataType) bool {
 	return len(dt.Children) > 0 &&
 		dt.DatatypeEntry.ArrayDim == 0 &&
@@ -837,11 +756,8 @@ func (s *symbol) getJSON() string {
 
 var stringsList = map[string]struct{}{"STRING": {}, "WSTRING": {}, "TIME": {}, "TOD": {}, "TIME_OF_DAY": {}, "DATE": {}, "DT": {}, "DATE_AND_TIME": {}}
 
-// signedIntTypes / unsignedIntTypes / floatTypes are the IEC 61131-3 base
-// type names that symbol_codec.parse writes into s.Value as decimal
-// strings. parseTree dispatches on these so 64-bit integers (LINT/ULINT)
-// retain full precision in the resulting JSON instead of being rounded
-// through float64's 53-bit mantissa.
+// signedIntTypes / unsignedIntTypes / floatTypes are the base types parse writes into s.Value as
+// decimal strings; parseTree keeps LINT/ULINT exact instead of rounding through float64.
 var (
 	signedIntTypes = map[string]struct{}{
 		"SINT": {}, "INT": {}, "DINT": {}, "LINT": {},
@@ -887,10 +803,8 @@ func (s *symbol) parseTree() (rData interface{}) {
 			}
 			rData = v
 		default:
-			// Unknown / user-defined scalar (enum alias, TIME-derived,
-			// pointer, REFERENCE TO, etc.). Fall back to float64 to
-			// preserve prior behaviour for values that historically
-			// parsed cleanly under ParseFloat.
+			// Unknown/user-defined scalar (enum alias, TIME-derived, pointer, REFERENCE TO): fall back to
+			// float64 via ParseFloat.
 			v, err := strconv.ParseFloat(s.Value, 64)
 			if err != nil {
 				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "parseTree: invalid numeric value, defaulting to 0", "symbol", s.Name, "dataType", s.DataType, "value", s.Value)

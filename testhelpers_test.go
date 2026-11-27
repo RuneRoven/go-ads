@@ -32,14 +32,14 @@ func requireNoError(t *testing.T, err error) {
 	}
 }
 
-func assertEqual(t *testing.T, got, want string) {
+func assertEqual(t *testing.T, got string, want string) {
 	t.Helper()
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
-func assertFloatApprox(t *testing.T, got, want, tol float64) {
+func assertFloatApprox(t *testing.T, got float64, want float64, tol float64) {
 	t.Helper()
 	if want == 0 {
 		if math.Abs(got) > tol {
@@ -158,10 +158,8 @@ func buildNotificationPacketMultiSample(stamps []struct {
 	return buf.Bytes()
 }
 
-// testEndpoint returns the conventional AMSEndpoint used by unit tests:
-// loopback IP, TwinCAT TCP default port, fixed AMS NetID 1.2.3.4.1.1,
-// AMS port 851 (PortR0PlcTc3). Tests that need a different target should
-// build their own AMSEndpoint inline.
+// testEndpoint returns the unit-test AMSEndpoint: loopback, default TCP port,
+// NetID 1.2.3.4.1.1, AMS port 851 (PortR0PlcTc3). Other targets: build inline.
 func testEndpoint() AMSEndpoint {
 	return AMSEndpoint{
 		IP:   "127.0.0.1",
@@ -170,10 +168,8 @@ func testEndpoint() AMSEndpoint {
 	}
 }
 
-// newTestConnection creates a minimal Session for unit testing notification parsing.
-// The Session has a synthetic *Client wired with its handleNotification installed
-// so packet-level tests can drive `conn.client.Load().deviceNotification(ctx, packet)`
-// and exercise the cache-aware handler.
+// newTestConnection creates a minimal Session whose synthetic *Client has handleNotification
+// installed, so packet tests can drive client.deviceNotification and the cache-aware handler.
 func newTestConnection() *Session {
 	ctx, cancel := context.WithCancel(context.Background())
 	closed := make(chan struct{})
@@ -197,23 +193,16 @@ func newTestConnection() *Session {
 	return conn
 }
 
-// drivePacket feeds a wire-format DeviceNotification packet into the
-// Client.deviceNotification decoder, which then dispatches to
-// Session.handleNotification via the installed callback.
-func (conn *Session) drivePacket(ctx context.Context, packet []byte) error {
-	return conn.client.Load().deviceNotification(ctx, packet)
+// drivePacket feeds a wire-format DeviceNotification packet into Client.deviceNotification,
+// which dispatches to Session.handleNotification via the installed callback.
+func (sess *Session) drivePacket(ctx context.Context, packet []byte) error {
+	return sess.client.Load().deviceNotification(ctx, packet)
 }
 
 // --- testLogHandler — captures slog records for assertions ---
 
-// logRecord captures a single log entry for test assertions.
-//
-// Attrs is rendered with %v rather than kept as `any`: every assertion this
-// suite makes on an attribute is "is it there, and does it say what I expect",
-// and comparing strings keeps those assertions readable. Attributes used to be
-// discarded entirely, which made a whole class of log content — the local port
-// on a drop, the frame counts behind a drop verdict — untestable, so an empty
-// field was indistinguishable from a correct one.
+// logRecord captures one log entry for test assertions. Attrs is rendered with %v, not kept
+// as `any`, so "present and says what I expect" is a plain string comparison.
 type logRecord struct {
 	Level   slog.Level
 	Message string
@@ -224,19 +213,15 @@ type logRecord struct {
 // carry it. The two cases are distinguished by hasAttr.
 func (r *logRecord) attr(key string) string { return r.Attrs[key] }
 
-// hasAttr reports whether the record carries the named attribute at all, so a
-// test can tell "absent" from "present but empty" — the difference between a log
-// site that was never reached and one that logged a zero value.
+// hasAttr reports whether the record carries the named attribute at all, telling
+// "absent" (log site not reached) from "present but empty" (a zero value logged).
 func (r *logRecord) hasAttr(key string) bool {
 	_, ok := r.Attrs[key]
 	return ok
 }
 
-// testLogHandler is a minimal slog.Handler that captures log records for testing.
-//
-// WithAttrs returns a derived handler that records into the same store, so
-// attributes attached by the library through logger.With() (which is how the
-// session tags records) survive into the assertions instead of being dropped.
+// testLogHandler is a minimal slog.Handler that captures records. WithAttrs returns a
+// handler recording into the same store, so logger.With() attributes reach the assertions.
 type testLogHandler struct {
 	records []logRecord
 	mu      sync.Mutex
@@ -248,13 +233,8 @@ type testLogHandler struct {
 	groups []string
 }
 
-// attrBatch is the attributes from one WithAttrs call together with the group
-// prefix that was open when it was made.
-//
-// The prefix has to travel with the batch rather than being read from the
-// handler at Handle time: slog's contract is that a group qualifies only the
-// attributes added after it, so logger.With("request_id", x).WithGroup("net")
-// must still record "request_id", not "net.request_id".
+// attrBatch is one WithAttrs call's attributes plus the group prefix open then. The prefix
+// travels with the batch: a group qualifies only later attributes, per slog's contract.
 type attrBatch struct {
 	prefix []string
 	attrs  []slog.Attr
@@ -270,17 +250,11 @@ func (h *testLogHandler) root() *testLogHandler {
 
 func (h *testLogHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
 
-// collectAttr records one attribute under its group-qualified key, flattening
-// slog.Group values recursively.
-//
-// Groups are qualified rather than dropped because a handler that silently
-// flattens them can make a test pass on a key the real handler would have
-// written as "group.key" — the kind of green that means nothing. Nothing in the
-// library groups attributes today; this keeps the helper honest if that changes.
+// collectAttr records one attribute under its group-qualified key, flattening slog.Group
+// recursively, so a test cannot pass on a key the real handler writes as "group.key".
 func collectAttr(dst map[string]string, prefix []string, a slog.Attr) {
-	// Resolve before the kind check. A slog.LogValuer — secret in this package is
-	// one — may return a group, and an unresolved value would land in the map as a
-	// single opaque scalar instead of its children.
+	// Resolve before the kind check: a slog.LogValuer (secret is one) may return a group,
+	// which would otherwise land in the map as one opaque scalar.
 	a.Value = a.Value.Resolve()
 	if a.Value.Kind() == slog.KindGroup {
 		inner := a.Value.Group()
@@ -405,12 +379,11 @@ func testWriteRoundTrip(t *testing.T, dataType string, length uint32, value stri
 
 // --- helpers for the AMS peer-listener tests ---
 
-// freeLocalPort reserves and releases a loopback port, returning its number. The
-// small race (something else could take it) is acceptable in tests and keeps the
-// stub and the listener agreeing on one number.
+// freeLocalPort reserves and releases a loopback port, returning its number.
+// The small race with other takers is accepted in tests.
 func freeLocalPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("reserve port: %v", err)
 	}
@@ -435,10 +408,8 @@ type routeResponder struct {
 	// dropFirst silently swallows this many registration datagrams before
 	// answering, so a test can tell a retransmit from a single-shot send.
 	dropFirst atomic.Int32
-	// noiseFirst sends this many junk datagrams BEFORE the real reply. Injected
-	// here rather than from a third party because the client dials a connected UDP
-	// socket, which only ever receives from this responder's address — noise sent
-	// from anywhere else cannot reach the code that is supposed to skip it.
+	// noiseFirst sends this many junk datagrams BEFORE the real reply. It must come from here:
+	// the client's connected UDP socket only receives from this responder's address.
 	noiseFirst atomic.Int32
 
 	pc    *net.UDPConn
@@ -448,10 +419,8 @@ type routeResponder struct {
 	wg    sync.WaitGroup
 	reply atomic.Int64 // result code to answer with (0 = success)
 
-	// netIDMu guards netIDs, the source NetID carried by each registration. Kept
-	// so a test can assert on the identity that went on the wire and not only on
-	// how many datagrams did — a torn read of Session.source shows up here as a
-	// NetID that was never written.
+	// netIDMu guards netIDs, the source NetID of each registration, so tests assert the wire
+	// identity; a torn read of Session.source shows up as a NetID never written.
 	netIDMu sync.Mutex
 	netIDs  [][6]byte
 }
@@ -558,9 +527,8 @@ func (h *testLogHandler) recordsByLevel(level slog.Level) []logRecord {
 	return out
 }
 
-// countByMessage reports how many records contain msg. Separate from
-// findByMessage because "did this happen at all" and "did this happen once
-// rather than every tick" are different questions.
+// countByMessage reports how many records contain msg, to tell "happened at all"
+// from "happened once rather than every tick".
 func (h *testLogHandler) countByMessage(msg string) int {
 	root := h.root()
 	root.mu.Lock()

@@ -5,6 +5,7 @@ package ads
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"strconv"
@@ -13,24 +14,14 @@ import (
 	"time"
 )
 
-// linkloss_integration_test.go — link faults against a real PLC, automated.
-//
-// This is the cable-pull scenario without the cable: a loopback proxy in front of
-// the PLC's ADS port, severed and restored by the test. The PLC itself is never
-// disturbed, so unlike a power cycle its notification table, route entry and
-// symbol version all survive the outage — which is precisely the case where the
-// reconnect path has to delete handles that still exist rather than getting
-// 0x715 from a rebooted device.
-//
-// Runs unattended, so it belongs in the normal integration sweep. The manual test
-// still covers what a proxy cannot fake: the PLC actually restarting.
+// linkloss_integration_test.go — automated cable pull: a loopback proxy fronts the PLC's ADS port
+// and the test severs it. The PLC stays intact, so reconnect must delete live handles.
 
-// linkLossSession builds a session that reaches the PLC only through the proxy.
-//
-// No WithRoute and TargetCheckOff on purpose: both would send UDP to sess.ip,
-// which is the proxy. The route for this host already exists on the lab devices,
-// and since the proxy runs locally the PLC still sees this machine's IP as the
-// TCP source, so that route matches.
+// Runs unattended in the integration sweep; the manual test covers a real PLC restart, which a
+// proxy cannot fake.
+
+// linkLossSession reaches the PLC only through the proxy. No WithRoute or TargetCheckOff: both
+// send UDP to sess.ip (the proxy); the host's route exists and the proxy keeps the TCP source IP.
 func linkLossSession(t *testing.T, p *tcpProxy, target AMSAddress) *Session {
 	t.Helper()
 	opts := []SessionOption{
@@ -47,6 +38,10 @@ func linkLossSession(t *testing.T, p *tcpProxy, target AMSAddress) *Session {
 			SlowAttempts:    6,
 			MaxInterval:     3 * time.Second,
 		}),
+	}
+	if os.Getenv("ADS_TEST_DEBUG") != "" { // as setupConnectionWithDefaults
+		opts = append(opts, WithLogger(slog.New(slog.NewTextHandler(os.Stderr,
+			&slog.HandlerOptions{Level: slog.LevelDebug}))))
 	}
 	if localAMS := os.Getenv("ADS_LOCAL_AMS"); localAMS != "" {
 		local, err := NewAMSAddress(localAMS, 10600)
@@ -135,7 +130,7 @@ func drainUpdates(ch <-chan *Update, d time.Duration) int {
 	}
 }
 
-func awaitQuiet(ch <-chan *Update, quiet, limit time.Duration) bool {
+func awaitQuiet(ch <-chan *Update, quiet time.Duration, limit time.Duration) bool {
 	deadline := time.After(limit)
 	for {
 		select {
@@ -157,11 +152,9 @@ func awaitUpdate(ch <-chan *Update, limit time.Duration) bool {
 	}
 }
 
-// TestIntegrationLinkLossBlackhole is the pulled-cable shape: the wire goes quiet
-// with the sockets still open, so requests time out rather than being refused,
-// and a redial hangs instead of failing fast. The PLC keeps everything — its
-// notification table still holds our handles when we come back inside the
-// route-idle timeout.
+// TestIntegrationLinkLossBlackhole is the pulled-cable shape: the wire goes quiet with sockets
+// open, so requests time out rather than being refused and a redial hangs. The PLC keeps its
+// notification table, so our handles are still there if we return inside the route-idle timeout.
 func TestIntegrationLinkLossBlackhole(t *testing.T) {
 	host, target := linkLossTarget(t)
 	p := startTCPProxy(t, net.JoinHostPort(host, "48898"))
@@ -186,11 +179,8 @@ func TestIntegrationLinkLossBlackhole(t *testing.T) {
 	darkAt := time.Now()
 	p.blackhole()
 	if !awaitQuiet(ch, 3*time.Second, 30*time.Second) {
-		// A device that answers on a connection IT opens to us bypasses the proxy
-		// entirely: the proxy only fronts the connection WE opened, so blackholing it
-		// cannot stop a stream arriving on the device's own socket. Measured against
-		// 192.168.3.224 in that state. Nothing is wrong here — the scenario simply
-		// cannot be staged for such a device with this proxy.
+		// A device that answers on a connection IT opens to us bypasses the proxy, so blackholing ours
+		// cannot stop its stream: the scenario cannot be staged for such a device with this proxy.
 		sess.peerMu.Lock()
 		viaPeer := sess.peerLn != nil
 		sess.peerMu.Unlock()
@@ -201,14 +191,11 @@ func TestIntegrationLinkLossBlackhole(t *testing.T) {
 		t.Fatal("updates never stopped after blackholing the link")
 	}
 	downAt := time.Now()
-	// Measured from when the link was blackholed, not from now: time.Since(downAt)
-	// on the line after downAt is assigned always printed ~0, which made the one
-	// number this phase produces useless.
+	// Measured from when the link was blackholed, not from now: time.Since right after downAt is ~0.
 	t.Logf("stream stopped %v after the link went dark", downAt.Sub(darkAt).Round(time.Millisecond))
 
-	// Stay down long enough for the library to notice and start retrying, but
-	// well inside the PLC's route-idle timeout so its handle table still holds
-	// our registrations when we return.
+	// Stay down long enough for the library to notice and retry, but inside the PLC's route-idle
+	// timeout so its handle table still holds our registrations on return.
 	time.Sleep(10 * time.Second)
 	if sess.IsClosed() {
 		t.Fatal("session closed itself during a transient outage; unbounded retries must keep it alive")
@@ -320,9 +307,8 @@ func TestIntegrationLinkLossFlapping(t *testing.T) {
 	}
 }
 
-// assertHealthyAfterRecovery checks the session is genuinely usable again, not
-// merely emitting samples: right state, every symbol re-bound and streaming, and
-// the request path working.
+// assertHealthyAfterRecovery checks the session is usable again, not merely emitting samples:
+// right state, every symbol re-bound and streaming, request path working.
 func assertHealthyAfterRecovery(t *testing.T, sess *Session, ch <-chan *Update, want int) {
 	t.Helper()
 	if sess.IsClosed() {

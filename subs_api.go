@@ -4,6 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -329,17 +332,20 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 
 // refusalTally sums one chunk's refused items for a single log line.
 type refusalTally struct {
-	count int
-	level slog.Level
-	first string
-	code  ReturnCode
+	count  int
+	level  slog.Level
+	first  string
+	code   ReturnCode
+	byCode map[ReturnCode]int
 }
 
 func (t *refusalTally) add(level slog.Level, symbol string, code ReturnCode) {
 	if t.count == 0 {
 		t.first, t.code, t.level = symbol, code, level
+		t.byCode = map[ReturnCode]int{}
 	}
 	t.count++
+	t.byCode[code]++
 	t.level = max(t.level, level)
 }
 
@@ -347,28 +353,23 @@ func (t *refusalTally) log(ctx context.Context, logger *slog.Logger) {
 	if t.count == 0 {
 		return
 	}
+	parts := make([]string, 0, len(t.byCode))
+	for _, rc := range slices.Sorted(maps.Keys(t.byCode)) {
+		parts = append(parts, fmt.Sprintf("0x%04X=%d", uint32(rc), t.byCode[rc]))
+	}
 	logCode(ctx, logger, t.level, CodeNotifAddRefused, t.code, "notification batch: items rejected",
-		"refused", t.count, "first", t.first)
+		"refused", t.count, "by_code", strings.Join(parts, " "), "first", t.first)
 }
 
 // closeSubsGrace bounds how long Close waits for the subs table to release.
 const closeSubsGrace = 10 * time.Second
 
-// closeSubscriptions takes the subs table to Closed: it waits for the chunk in
-// flight and releases every handle it holds. A shell never started holds none.
-func (sess *Session) closeSubscriptions() {
-	sh := sess.sh.Load()
-	if sh == nil {
-		return
-	}
-	reply := make(chan actReply, 1)
-	if !sh.send(shellMsg{subs: &subsEvent{Kind: subsKindClose, ReqID: sess.nextReq.Add(1)}, reply: reply}) {
-		return
-	}
-	select {
-	case <-reply:
-	case <-sh.done:
-	case <-time.After(closeSubsGrace):
+// closeConnTable closes the conn table, which closes subs first; its own
+// budget bounds the wait, this one only guards against a stuck shell.
+func (sess *Session) closeConnTable() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*closeSubsGrace)
+	defer cancel()
+	if err := sess.connCall(ctx, connKindClose); err != nil && ctx.Err() != nil {
 		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionCloseTimeout, nil, "Close proceeded before the subscriptions were released", "grace", closeSubsGrace)
 	}
 }

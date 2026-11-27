@@ -29,8 +29,8 @@ func TestEventKinds_FailureKindsHaveCodes(t *testing.T) {
 			t.Errorf("failure event %s has no code", k)
 			continue
 		}
-		if _, ok := catalogue[code]; !ok {
-			t.Errorf("event %s carries %s, which is not in the catalogue", k, code)
+		if _, ok := catalog[code]; !ok {
+			t.Errorf("event %s carries %s, which is not in the catalog", k, code)
 		}
 	}
 	if len(eventCodes) != len(failures) {
@@ -60,7 +60,7 @@ func TestEventKind_StringIsSnakeCase(t *testing.T) {
 	}
 }
 
-// Every Reason the package declares maps to a catalogued code, and a stale
+// Every Reason the package declares maps to a cataloged code, and a stale
 // sample carries that code next to its Reason.
 func TestStaleInfo_CodeMatchesReason(t *testing.T) {
 	reasons := declaredReasons(t)
@@ -73,8 +73,8 @@ func TestStaleInfo_CodeMatchesReason(t *testing.T) {
 			t.Errorf("Reason %q has no code", r)
 			continue
 		}
-		if _, ok := catalogue[code]; !ok {
-			t.Errorf("Reason %q maps to %s, which is not in the catalogue", r, code)
+		if _, ok := catalog[code]; !ok {
+			t.Errorf("Reason %q maps to %s, which is not in the catalog", r, code)
 		}
 		if info := staleInfo(r); info.Reason != r || info.Code != code {
 			t.Errorf("staleInfo(%q) = %+v, want Reason %q and Code %s", r, info, r, code)

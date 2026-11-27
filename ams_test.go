@@ -85,9 +85,8 @@ func TestParseAMSHeader_IgnoresTrailingBytes(t *testing.T) {
 }
 
 func TestEncodeAMSHeader_WireFormat(t *testing.T) {
-	// Verify wire-level field layout against Beckhoff spec:
-	// offset 0-7  target, 8-15 source, 16-17 command, 18-19 state,
-	// offset 20-23 length, 24-27 errorcode, 28-31 invokeID.
+	// Wire layout per the Beckhoff spec: offsets 0-7 target, 8-15 source, 16-17 command, 18-19
+	// state, 20-23 length, 24-27 errorcode, 28-31 invokeID.
 	h := AMSHeader{
 		Target:    AMSAddress{NetID: [6]byte{1, 2, 3, 4, 5, 6}, Port: 0x0851},
 		Source:    AMSAddress{NetID: [6]byte{0xA, 0xB, 0xC, 0xD, 0xE, 0xF}, Port: 0x9C40},

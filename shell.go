@@ -2,11 +2,12 @@ package ads
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
-// shell runs the session's state tables on one goroutine: it takes one event at
-// a time, steps its table and runs the actions. It hosts runtime and subs.
+// shell runs the session's state tables on one goroutine, one event at a time. It hosts
+// runtime, subs and, once initConn ran, conn.
 type shell struct {
 	sess   *Session
 	events chan shellMsg
@@ -31,6 +32,20 @@ type shell struct {
 	retired    []retiredBatch // replaced symbol handles waiting for a pass to end
 	counter    bool           // a counter registration runs
 	counterRe  bool           // a rewatch arrived while it ran
+	rtLater    []rtEvent      // runtime events raised while running actions
+
+	conn        *connMachine // nil until initConn
+	connState   connState
+	connDef     *fsmDef[connMachine, connState, connEvent]
+	connTimers  map[timerKind]*time.Timer
+	connReplies map[uint64]chan error // Connect, Reconnect and Close calls waiting
+	connCancel  context.CancelFunc    // the conn worker in flight
+	connLater   []connEvent           // conn events raised while running actions
+	connDialed  bool                  // a dial ran since the last Ready
+	connFirst   bool                  // it was Connect's first connection
+	teardown    chan struct{}         // closed when the last teardown ended
+	lateReplies sync.WaitGroup        // replies waiting for a teardown
+	steps       connSteps
 }
 
 // shellMsg is one event for the shell; ack, when set, is closed once it ran.
@@ -42,14 +57,17 @@ type shellMsg struct {
 	ch     chan *Update    // subs add: the caller's channel
 	settle chan struct{}   // subs restore: closed once subs settles
 	do     func(sh *shell) // runs on the shell, for reads of its state
-	ack    chan struct{}
+	conn   *connEvent
+	// connReply is where a conn request's answer goes (cap 1).
+	connReply chan error
+	ack       chan struct{}
 }
 
 // shellQueue bounds the events waiting for the shell; senders wait beyond it.
 const shellQueue = 64
 
 func newShell(sess *Session) *shell {
-	return &shell{
+	sh := &shell{
 		sess:       sess,
 		events:     make(chan shellMsg, shellQueue),
 		done:       make(chan struct{}),
@@ -64,6 +82,8 @@ func newShell(sess *Session) *shell {
 		replies:    map[uint64]chan actReply{},
 		resolved:   map[uint32]resolvedItem{},
 	}
+	sh.initConn(sess.connOpts(), &sessSteps{sess: sess})
+	return sh
 }
 
 // startShell starts the shell once, unless the session is closed; it returns
@@ -71,7 +91,7 @@ func newShell(sess *Session) *shell {
 func (sess *Session) startShell() *shell {
 	sess.shellOnce.Do(func() {
 		sh := newShell(sess)
-		if sess.trackGoroutineOn(&sess.shellWG, sh.loop) {
+		if sess.trackGoroutineOn(&sess.wg, sh.loop) {
 			sess.sh.Store(sh)
 		}
 	})
@@ -88,6 +108,11 @@ func (sess *Session) post(ev rtEvent) {
 
 // send queues msg; false when the shell has ended.
 func (sh *shell) send(msg shellMsg) bool {
+	select {
+	case <-sh.done:
+		return false // its buffer may have room, but nothing reads it
+	default:
+	}
 	select {
 	case sh.events <- msg:
 		return true
@@ -119,6 +144,7 @@ func (sh *shell) loop() {
 		select {
 		case <-closed:
 			sh.stopWorker()
+			sh.stopConnWorker()
 			return
 		case msg := <-sh.events:
 			sh.handle(msg)
@@ -135,10 +161,14 @@ func (sh *shell) handle(msg shellMsg) {
 		sh.stepRuntime(*msg.rt)
 	case msg.subs != nil:
 		sh.handleSubs(msg)
-	case msg.do != nil:
-		msg.do(sh)
+	case msg.conn != nil:
+		sh.handleConn(msg)
 	default:
 	}
+	if msg.do != nil {
+		msg.do(sh) // after the event, so it reads the state the event left
+	}
+	sh.drainLater()
 }
 
 func (sh *shell) stepRuntime(ev rtEvent) {
@@ -149,7 +179,9 @@ func (sh *shell) stepRuntime(ev rtEvent) {
 		sh.runRuntime(a)
 	}
 	sh.runtimeMoved(from, sh.rtState)
-	sh.drainLater()
+	if sh.conn != nil && from != sh.rtState {
+		sh.connLater = append(sh.connLater, connEvent{Kind: connKindRuntime, Runtime: sh.rtState})
+	}
 }
 
 func (sh *shell) runRuntime(a action) {
@@ -164,7 +196,7 @@ func (sh *shell) runRuntime(a action) {
 	case actStopTimer:
 		disarm(sh.rtTimers, a.Kind)
 	case actReadState:
-		sess.trackGoroutineOn(&sess.shellWG, func() { sh.pollState(a.Gen) })
+		sess.trackGoroutineOn(&sess.wg, func() { sh.pollState(a.Gen) })
 	case actRuntimeChanged:
 		sess.runtimeChanged(a.From, a.To)
 	case actZeroSymbolHandles:
@@ -187,7 +219,7 @@ func (sh *shell) runRuntime(a action) {
 
 // runtimeMoved pauses subs while the runtime is known not to serve, also on a
 // first reading. It resumes in RUN only: an add in STOP dies at RUN.
-func (sh *shell) runtimeMoved(from, to rtState) {
+func (sh *shell) runtimeMoved(from rtState, to rtState) {
 	switch {
 	case from == to:
 	case to == rtNotServing:
@@ -212,7 +244,7 @@ func disarm(timers map[timerKind]*time.Timer, kind timerKind) {
 }
 
 func (sh *shell) stopTimers() {
-	for _, timers := range []map[timerKind]*time.Timer{sh.rtTimers, sh.subsTimers} {
+	for _, timers := range []map[timerKind]*time.Timer{sh.rtTimers, sh.subsTimers, sh.connTimers} {
 		for k := range timers {
 			disarm(timers, k)
 		}
@@ -253,7 +285,7 @@ func (sh *shell) pollState(gen uint64) {
 }
 
 // runtimeChanged reports a change the PLC answered, and acts on a return to RUN.
-func (sess *Session) runtimeChanged(from, to ADSState) {
+func (sess *Session) runtimeChanged(from ADSState, to ADSState) {
 	sess.logger.Info("PLC runtime state changed", "from", from, "to", to)
 	switch {
 	case from == ADSStateRun:
@@ -264,7 +296,7 @@ func (sess *Session) runtimeChanged(from, to ADSState) {
 	}
 	if to == ADSStateRun && sess.reloadOnRun.CompareAndSwap(true, false) &&
 		sess.reloadInProgress.CompareAndSwap(false, true) {
-		go sess.autoReloadOnStaleDetection(ReasonSymbolVersionInvalid)
+		sess.startAutoReload(ReasonSymbolVersionInvalid)
 	}
 }
 
@@ -292,7 +324,7 @@ func (sh *shell) runCounter(rewatch bool) {
 		return // no connection: the next one triggers it
 	}
 	sh.counter = true
-	started := sess.trackGoroutineOn(&sess.shellWG, func() {
+	started := sess.trackGoroutineOn(&sess.wg, func() {
 		// Each request carries the client's timeout; parent ends with the connection.
 		if rewatch {
 			sess.rewatchOnlineChanges(parent)

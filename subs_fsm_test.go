@@ -488,6 +488,28 @@ func TestPass_OwedDeletedBeforeFirstAdd(t *testing.T) {
 	}
 }
 
+// R-RECON-018: owed deletes the conn worker sent early are not sent again; an
+// unreached one stays owed and costs a try.
+func TestPass_EarlyReleaseSettlesOwed(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.m.owed = []owedHandle{{handle: 1}, {handle: 2}, {handle: 3, tries: owedTries - 1}}
+	r.step(subsEvent{Kind: subsKindReleased, Codes: map[uint32]ReturnCode{1: ReturnCodeNoErrors}, Unreached: []uint32{2, 3}})
+	if want := []owedHandle{{handle: 2, tries: 1}}; !slices.Equal(r.m.owed, want) {
+		t.Errorf("owed after the early release = %v, want %v (3 is out of tries)", r.m.owed, want)
+	}
+	r.acts = nil
+	r.restore(1)
+	var deleted []uint32
+	for _, a := range r.acts {
+		if d, ok := a.(actDeleteHandles); ok {
+			deleted = append(deleted, d.Handles...)
+		}
+	}
+	if !slices.Equal(deleted, []uint32{2}) {
+		t.Errorf("the pass deletes %v, want only the unreached 2", deleted)
+	}
+}
+
 // Validates: H1. A chunk that fails keeps the chunks committed before it; the
 // failed keys stay requested and pending.
 func TestPass_FailedChunkKeepsCommitted(t *testing.T) {

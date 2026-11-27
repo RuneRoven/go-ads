@@ -41,12 +41,6 @@ func (sh *shell) handleSubs(msg shellMsg) {
 	case subsKindBeat:
 		ev.Beat = sh.beatSnapshot()
 		sh.keepBeat()
-	case subsKindRestore:
-		// Re-read per connection; without sum commands a pass is slower, so the
-		// ceiling of its backoff is higher.
-		sh.subs.opts = sh.sess.subsOpts()
-		sh.subs.opts.ceiling = sh.sess.recoveryBackoffCeiling(0)
-		sh.subs.streak.stableTicks = 2 * max(sh.subs.opts.baseTicks, 1)
 	case subsKindCancel:
 		delete(sh.replies, ev.ReqID)
 	default:
@@ -61,22 +55,46 @@ func (sh *shell) handleSubs(msg shellMsg) {
 	if ev.Kind == subsKindItem {
 		delete(sh.resolved, ev.Item.Handle) // not bound: released or collided
 	}
-	sh.drainLater()
 }
 
 func (sh *shell) stepSubs(ev subsEvent) {
+	if ev.Kind == subsKindRestore {
+		// Re-read per connection; without sum commands a pass is slower, so the
+		// ceiling of its backoff is higher.
+		sh.subs.opts = sh.sess.subsOpts()
+		sh.subs.opts.ceiling = sh.sess.recoveryBackoffCeiling(0)
+		sh.subs.streak.stableTicks = 2 * max(sh.subs.opts.baseTicks, 1)
+	}
+	from := sh.subsState
 	for _, a := range fsmStep(sh.subsDef, sh.subs, &sh.subsState, time.Now(), ev) {
 		sh.runSubs(a)
 	}
 	sh.afterSubs()
+	if sh.conn != nil && from != sh.subsState {
+		sh.connLater = append(sh.connLater, connEvent{Kind: connKindSubs, Subs: sh.subsState})
+	}
 }
 
-// drainLater steps the subs events raised while actions ran.
+// drainLater steps the events the tables raised for each other while their
+// actions ran, runtime first, until none is left.
 func (sh *shell) drainLater() {
-	for len(sh.later) > 0 {
-		ev := sh.later[0]
-		sh.later = sh.later[1:]
-		sh.stepSubs(ev)
+	for {
+		switch {
+		case len(sh.rtLater) > 0:
+			ev := sh.rtLater[0]
+			sh.rtLater = sh.rtLater[1:]
+			sh.stepRuntime(ev)
+		case len(sh.later) > 0:
+			ev := sh.later[0]
+			sh.later = sh.later[1:]
+			sh.stepSubs(ev)
+		case len(sh.connLater) > 0:
+			ev := sh.connLater[0]
+			sh.connLater = sh.connLater[1:]
+			sh.stepConn(ev)
+		default:
+			return
+		}
 	}
 }
 
@@ -189,9 +207,7 @@ func (sh *shell) runSubs(a action) {
 	case actChannelFree:
 		sh.freeChannel()
 	case actVersionCallback:
-		if cb := sess.versionCallback; cb != nil {
-			go cb(a.Reason)
-		}
+		sess.tellVersion(a.Reason)
 	case actLogUnexpected:
 		sess.logger.Debug("state table: unexpected event", "reason", a.Reason)
 	default:
@@ -221,7 +237,7 @@ func (sh *shell) startWorker(fn func(ctx context.Context)) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	sh.cancel = cancel
-	if !sh.sess.trackGoroutineOn(&sh.sess.shellWG, func() { defer cancel(); fn(ctx) }) {
+	if !sh.sess.trackGoroutineOn(&sh.sess.wg, func() { defer cancel(); fn(ctx) }) {
 		cancel()
 	}
 }
@@ -244,8 +260,8 @@ func (sh *shell) beatSnapshot() beatSnapshot {
 	return beatSnapshot{Beats: sess.notifications.heartbeatBeats.Load(), Stalled: sess.stalledHandles(floor)}
 }
 
-// beatKeeper notices a dead link from frames, until liveness is a conn timer
-// (step 2.2).
+// beatKeeper notices a dead link from frames and beats; it needs the subs
+// state to tell expected silence from a dead link.
 type beatKeeper struct {
 	frames    uint64
 	beats     uint64
@@ -272,7 +288,7 @@ func (sh *shell) keepBeat() {
 	case b.frameless >= base*heartbeatFailuresBeforeReconnect:
 		sh.linkDead()
 	case b.frameless%base == 0:
-		sess.trackGoroutineOn(&sess.shellWG, func() { probeLink(sess, c, cycle) })
+		sess.trackGoroutineOn(&sess.wg, func() { probeLink(sess, c, cycle) })
 	default:
 	}
 }
@@ -302,7 +318,7 @@ func (sh *shell) linkDead() {
 	sh.beat.frameless = 0
 	logCode(context.Background(), sh.sess.logger, slog.LevelError, CodeTCPLinkSilent, nil, "no frame has arrived on either socket; treating the transport as dead and reconnecting",
 		"windows", heartbeatFailuresBeforeReconnect, "detail", "re-subscribing cannot fix a link that is gone, and retrying on it keeps TCP from noticing")
-	go sh.sess.triggerReconnect()
+	sh.connLater = append(sh.connLater, connEvent{Kind: connKindTransportError, Gen: sh.conn.gen, Err: newError(CodeTCPLinkSilent, "", nil)})
 }
 
 // bindNotification makes a handle deliver to the caller's channel.
@@ -358,29 +374,35 @@ func (sess *Session) addBeat(ctx context.Context, sh *shell, a actAddBeat) {
 // deleteHandles is the worker of actDeleteHandles: it reports the PLC's answer
 // per handle and which handles no delete reached.
 func (sess *Session) deleteHandles(ctx context.Context, sh *shell, a actDeleteHandles) {
-	ev := subsEvent{Kind: subsKindDeleteDone, Gen: a.Gen, Codes: map[uint32]ReturnCode{}}
+	ev := subsEvent{Kind: subsKindDeleteDone, Gen: a.Gen}
 	defer func() { sh.postWait(shellMsg{subs: &ev}) }()
+	ev.Codes, ev.Unreached = sess.deleteOnPLC(ctx, a.Handles)
+}
+
+// deleteOnPLC deletes hs and returns the PLC's answer per handle, and the
+// handles no delete reached.
+func (sess *Session) deleteOnPLC(ctx context.Context, hs []uint32) (map[uint32]ReturnCode, []uint32) {
+	answers := map[uint32]ReturnCode{}
 	c := sess.client.Load()
 	if c == nil {
-		ev.Unreached = slices.Clone(a.Handles)
-		return
+		return answers, slices.Clone(hs)
 	}
-	codes, err := c.SumDeleteDeviceNotification(ctx, a.Handles)
+	codes, err := c.sumDeleteWithFallback(ctx, hs)
 	for i, code := range codes {
-		if i < len(a.Handles) {
-			ev.Codes[a.Handles[i]] = code
+		if i < len(hs) {
+			answers[hs[i]] = code
 		}
 	}
-	if err == nil || len(codes) >= len(a.Handles) {
-		return
+	if err == nil || len(codes) >= len(hs) {
+		return answers, nil
 	}
-	rest := a.Handles[len(codes):]
+	rest := hs[len(codes):]
 	var rc ReturnCode
 	if !errors.As(err, &rc) {
-		ev.Unreached = slices.Clone(rest)
-		return
+		return answers, slices.Clone(rest)
 	}
 	for _, h := range rest {
-		ev.Codes[h] = rc
+		answers[h] = rc
 	}
+	return answers, nil
 }

@@ -49,11 +49,8 @@ func (sess *Session) writeToSymbol(ctx context.Context, symbolName string, value
 		return plcVerdict(CodeWriteItemFailed, "WriteToSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
 
-	// Invalidate cached value so the next ReadFromSymbol fetches fresh data.
-	// Re-resolve via cache.symbols: the symbol pointer captured at the top of
-	// this function may be stranded if loadSymbols swapped the cache during
-	// the Write roundtrip. writeMultipleSymbols uses the same pattern at
-	// the per-item commit site; symmetric here.
+	// Re-resolve via cache.symbols: the captured symbol may be stranded if loadSymbols swapped the
+	// cache during the Write; invalidate the live entry so the next read is fresh.
 	sess.cache.lock.Lock()
 	if live := sess.cache.symbols[symbolKey(symbolName)]; live != nil {
 		live.Value = ""
@@ -111,15 +108,8 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 		return "", plcVerdict(CodeReadItemFailed, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
 
-	// R-CACHE-009 supplementary detection: the cached symbol.Length disagreeing
-	// with the PLC-returned payload length indicates an online change (e.g.
-	// operator toggled nProbeA INT↔LREAL). The PLC ships data of the new size,
-	// but our cache still has the old size — parse() would fail with
-	// "symbol.Length N exceeds data buffer size M" and never surface a
-	// ReturnCode, so handleStaleDetection would be bypassed. Detect here
-	// (Session-wrapper layer where sess is in scope) and dispatch the
-	// configured strategy. Returns a ReturnCode-typed error so chained
-	// errors.As on the caller side keeps matching.
+	// R-CACHE-009: cached symbol.Length differing from the payload length means an online change;
+	// parse() would fail without a ReturnCode and bypass handleStaleDetection. Return a ReturnCode.
 	if data != nil && length > 0 && uint32(len(data)) != length {
 		sess.handleStaleDetection(ReturnCodeDeviceInvalidSize)
 		return "", newError(CodeSymbolStaleDetected, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, ReturnCodeDeviceInvalidSize))
@@ -144,12 +134,9 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 	return value, nil
 }
 
-// symbolSumAddress returns the group and offset for a symbol inside a sum command.
-// Prefers handle-based addressing, because direct group/offset with process image
-// groups does not work inside sum reads on some TwinCAT versions even with correct
-// offsets; falls back to direct when no handle exists yet. Caller MUST hold
-// cache.lock -- it reads sym.Handle.
-func symbolSumAddress(sym *symbol) (group, offset uint32) {
+// symbolSumAddress returns the group and offset for a symbol in a sum command. Prefers the handle:
+// process-image group/offset fails in sum reads on some TwinCAT. Caller MUST hold cache.lock.
+func symbolSumAddress(sym *symbol) (group uint32, offset uint32) {
 	if sym.Handle != 0 {
 		return uint32(GroupSymbolValueByHandle), sym.Handle
 	}
@@ -165,11 +152,9 @@ func symbolSumAddress(sym *symbol) (group, offset uint32) {
 	return uint32(GroupSymbolValueByHandle), sym.Handle
 }
 
-// ReadMultipleSymbols reads several symbols in one round-trip, returning a map of
-// name to parsed value for those that succeeded. Failures are named in a
-// *BatchError (errors.As), and the map stays usable -- one absent symbol in forty
-// leaves thirty-nine present. Any other error means the transport failed and no
-// outcome is known. Reading none returns nil, nil.
+// ReadMultipleSymbols reads several symbols in one round-trip into a name to value map. Failures
+// are named in a *BatchError (errors.As), the map stays usable; other errors mean no outcome is
+// known. Reading none returns nil, nil.
 func (sess *Session) ReadMultipleSymbols(ctx context.Context, names []string) (map[string]string, error) {
 	if err := sess.requireClient(); err != nil {
 		return nil, err
@@ -182,7 +167,7 @@ func (sess *Session) ReadMultipleSymbols(ctx context.Context, names []string) (m
 
 func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []string, retriesLeft int) (map[string]string, error) {
 	if len(names) == 0 {
-		return nil, nil
+		return nil, nil //nolint:nilnil // public contract: an empty request has a nil result
 	}
 
 	gen := sess.epoch()
@@ -194,10 +179,8 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 	}
 	var infos []symbolInfo
 	var requests []SumReadRequest
-	// failed accumulates one entry per symbol that yields no value, from every
-	// site that can drop one: resolve failure here, then per-item PLC code,
-	// cache swap and parse failure in the decode loop below. All of them ride
-	// out in a single *BatchError so a dropped name is never silent.
+	// failed collects every symbol that yields no value (resolve, per-item PLC code, cache swap,
+	// parse) into one *BatchError so a dropped name is never silent.
 	var failed []BatchItemError
 
 	sess.prefetchHandles(ctx, names)
@@ -211,10 +194,8 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			})
 			continue
 		}
-		// Snapshot Handle under cache.lock — autoReload's zeroOldSymbolHandles
-		// writes symbol.Handle under cache.lock, so racing reads here without
-		// the lock would trip -race and could see an in-flight zero. Length is
-		// write-once at construction; snapshot it together for symmetry.
+		// Snapshot Handle under cache.lock: autoReload's zeroOldSymbolHandles writes it there. Length is
+		// write-once at construction.
 		sess.cache.lock.Lock()
 		group, offset := symbolSumAddress(symbol)
 		length := symbol.Length
@@ -224,9 +205,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 	}
 
 	if len(requests) == 0 {
-		// Every name failed to resolve. Same shape as any other all-failed
-		// batch: the contract must not depend on where in the call the items
-		// died, nor on how many were asked for.
+		// Every name failed to resolve; the all-failed contract must not depend on where the items died.
 		return nil, newBatchError("read", len(names), 0, failed)
 	}
 
@@ -241,7 +220,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 	// without it a session that only polls has nothing watching for those.
 	requests = append(requests, SumReadRequest{Group: uint32(GroupSymbolVersion), Length: 1})
 
-	results, err := sess.client.Load().SumRead(ctx, requests)
+	results, err := sess.client.Load().sumReadWithFallback(ctx, requests)
 	if err != nil {
 		// If a reconnect happened during our operation, retry once with fresh handles
 		sess.waitForReconnect()
@@ -284,10 +263,8 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		}
 	}
 
-	// R-CACHE-009: fire online-change detection for first stale per-item code.
-	// Once-per-batch semantics avoid callback amplification when N items in
-	// the same response carry the same stale code (R-SES-011 "once per
-	// detection").
+	// R-CACHE-009: fire online-change detection once per batch for the first stale per-item code
+	// (R-SES-011 "once per detection").
 	for _, r := range results {
 		if r.Error == ReturnCodeNoErrors {
 			continue
@@ -313,10 +290,8 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			failed = append(failed, BatchItemError{Symbol: infos[i].name, Error: result.Error})
 			continue
 		}
-		// Re-resolve via cache.symbols: infos[i].symbol may be stranded if
-		// loadSymbols swapped the cache during the SumRead roundtrip. Parse
-		// + Value mutation must target the live entry, otherwise
-		// ReadFromSymbol returns "" while parse silently writes the orphan.
+		// Re-resolve via cache.symbols: infos[i].symbol may be stranded by a cache swap during the
+		// SumRead; parse and Value must hit the live entry or ReadFromSymbol returns "".
 		live := sess.cache.symbols[symbolKey(infos[i].name)]
 		if live == nil {
 			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "batch read result for symbol no longer in cache; skipping", "symbol", infos[i].name)
@@ -348,13 +323,9 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 	return values, newBatchError("read", len(names), len(values), failed)
 }
 
-// WriteMultipleSymbols writes several symbols in one round-trip, returning a map
-// of name to per-symbol code for those that reached the PLC.
-//
-// Do not read success from the map alone: NoErrors is 0, so a symbol that was
-// never written is indistinguishable from one that succeeded. Failures are named
-// in a *BatchError (errors.As), which says whether the PLC rejected it or the
-// library never sent it; any other error means the transport failed and no
+// WriteMultipleSymbols writes several symbols in one round-trip into a name to code map. NoErrors
+// is 0, so an unwritten symbol is absent, not failed: read failures from the *BatchError
+// (errors.As), which says whether the PLC rejected it or it was never sent. Other errors mean no
 // outcome is known. Writing none returns nil, nil.
 func (sess *Session) WriteMultipleSymbols(ctx context.Context, values map[string]string) (map[string]ReturnCode, error) {
 	if err := sess.requireClient(); err != nil {
@@ -369,7 +340,7 @@ func (sess *Session) WriteMultipleSymbols(ctx context.Context, values map[string
 // writeMultipleSymbols sends the batch once, like writeToSymbol.
 func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string]string) (map[string]ReturnCode, error) {
 	if len(values) == 0 {
-		return nil, nil
+		return nil, nil //nolint:nilnil // public contract: an empty request has a nil result
 	}
 
 	// Snapshot datatypes under lock
@@ -383,10 +354,8 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 	}
 	var infos []symbolInfo
 	var requests []SumWriteRequest
-	// failed accumulates one entry per symbol that was not written: the two
-	// pre-flight drops here, plus the per-item PLC codes below. Without it a
-	// dropped write is absent from codes and reads as the zero value, i.e. as
-	// success — the one finding in this API that can move a physical output.
+	// failed collects every symbol not written (pre-flight drops, per-item PLC codes); an absent code
+	// would read as NoErrors, i.e. success.
 	var failed []BatchItemError
 
 	names := make([]string, 0, len(values))
@@ -432,7 +401,7 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 		return nil, newBatchError("write", len(values), 0, sortBatchItems(failed))
 	}
 
-	results, err := sess.client.Load().SumWrite(ctx, requests)
+	results, err := sess.client.Load().sumWriteWithFallback(ctx, requests)
 	if err != nil {
 		return nil, fmt.Errorf("batch write failed: %w", err)
 	}
@@ -462,10 +431,8 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 		} else {
 			failed = append(failed, BatchItemError{Symbol: infos[i].name, Error: result.Error})
 		}
-		// Invalidate cached value for successful writes so next read is fresh.
-		// Re-resolve via cache.symbols: infos[i].symbol may be stranded if
-		// loadSymbols swapped during the SumWrite roundtrip; clearing the
-		// orphan would leave the live entry showing stale Value.
+		// Invalidate the cached value of successful writes. Re-resolve via cache.symbols: infos[i].symbol
+		// may be stranded by a cache swap during the SumWrite.
 		if result.Error == ReturnCodeNoErrors {
 			if live := sess.cache.symbols[symbolKey(infos[i].name)]; live != nil {
 				live.Value = ""

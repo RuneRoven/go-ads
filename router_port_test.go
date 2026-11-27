@@ -10,13 +10,8 @@ import (
 	"time"
 )
 
-// router_port_test.go — AMSEndpoint.RouterPort.
-//
-// A PLC behind NAT is reached on forwarded ports, and NAT maps one external
-// port per internal port: the forwarded UDP port is a different number than the
-// forwarded TCP port and cannot be derived from it. So the router port has to be
-// independently settable, and the UDP calls (route registration, identify) have
-// to use it rather than the protocol constant.
+// router_port_test.go — AMSEndpoint.RouterPort: behind NAT the forwarded UDP port is independent
+// of the TCP one, so UDP calls (route registration, identify) must use it, not the constant.
 
 // TestNewSession_RouterPortDefaultsToProtocolPort: leaving it unset keeps the
 // TwinCAT default, so nothing changes for a directly-reachable PLC.
@@ -58,16 +53,10 @@ func TestNewSession_RouterPortIndependentOfTCPPort(t *testing.T) {
 	}
 }
 
-// TestSplitHostRouterPort: the standalone IdentifyRemote / AddRemoteRoute
-// helpers take no port argument, so a NAT-forwarded router is only reachable
-// through them if they read the port off the host string.
-//
-// A port that is present but unusable has to be an error. Folding it back into
-// the hostname — the first shape of this helper — meant "10.0.0.5:99999" was
-// handed to LookupIPAddr as a hostname and surfaced as "no such host", naming an
-// address the user never typed and never mentioning the port. Worse for a NAT
-// feature: a mistyped forwarded port silently fell back to 48899, which on the
-// NAT host may well answer for a different device.
+// TestSplitHostRouterPort: the standalone IdentifyRemote / AddRemoteRoute helpers take no port
+// argument, so a NAT-forwarded router is reachable only via the host string. An unusable port
+// must be an error: folded into the hostname it surfaced as "no such host", and a mistyped port
+// fell back to 48899, which may answer for another device.
 func TestSplitHostRouterPort(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -117,10 +106,8 @@ func TestSplitHostRouterPort(t *testing.T) {
 // UDP half: a responder on an arbitrary port is found only if the session
 // actually probes RouterPort rather than the constant.
 func TestSessionUsesRouterPortForIdentify(t *testing.T) {
-	// Keep re-binding until the stub owns a port that is NOT the protocol
-	// default: on the default port the test would pass even if the session
-	// ignored RouterPort entirely. Skipping instead of retrying would silently
-	// turn the only end-to-end proof of this plumbing into a no-op.
+	// Re-bind until the stub owns a non-default port: on the default the test passes even if
+	// RouterPort is ignored; skipping would silently turn this end-to-end proof into a no-op.
 	var pc *net.UDPConn
 	var addr *net.UDPAddr
 	for attempt := 0; ; attempt++ {

@@ -7,18 +7,15 @@ import (
 	"strings"
 )
 
-// Reasons the library itself, rather than the PLC, produced no value for an
-// item of a batch read or write. They appear in BatchItemError.Skipped, wrapped
-// around the underlying cause where there is one, so both errors.Is(err,
-// ErrBatchSymbolUnresolved) and errors.Is(err, theUnderlyingCause) hold.
+// Reasons the library, not the PLC, produced no value for a batch item. They sit in
+// BatchItemError.Skipped, wrapping any cause, so errors.Is matches both.
 var (
 	// ErrBatchSymbolUnresolved: the symbol could not be resolved to an address,
 	// so the item was never put on the wire.
 	ErrBatchSymbolUnresolved = errors.New("symbol could not be resolved for batch")
 
-	// ErrBatchValueUnserializable: the value could not be encoded for this
-	// symbol's data type, so the write was never put on the wire. A type change
-	// under an online change produces this.
+	// ErrBatchValueUnserializable: the value could not be encoded for the symbol's type,
+	// so the write never hit the wire (e.g. a type change under an online change).
 	ErrBatchValueUnserializable = errors.New("value could not be serialized for batch write")
 
 	// ErrBatchValueUnparsable: the PLC answered but the bytes did not decode
@@ -34,11 +31,9 @@ var (
 	ErrBatchNoResult = errors.New("no result returned for symbol")
 )
 
-// BatchItemError is the per-item failure of a batch read or write, carrying the
-// same three-state contract as SumNotificationResult so a device verdict is
-// distinguishable from a library-side drop: Skipped != nil means the library never
-// sent it or could not use the answer and Error is meaningless, otherwise Error is
-// the PLC's own return code. Only failures appear.
+// BatchItemError is the per-item failure of a batch read or write, with the same contract as
+// SumNotificationResult: Skipped != nil means the library never sent it or could not use the
+// answer and Error is meaningless; otherwise Error is the PLC's return code. Only failures appear.
 type BatchItemError struct {
 	// Symbol is the symbol name as the caller passed it.
 	Symbol string
@@ -56,11 +51,9 @@ func (i BatchItemError) String() string {
 	return fmt.Sprintf("%s (code 0x%X)", i.Symbol, uint32(i.Error))
 }
 
-// BatchError reports the items of a batch read or write that produced no value,
-// while the successful ones stay in the call's map. It is the only error from
-// these calls that leaves the map usable -- any other means the transport failed
-// and no outcome is known. Recover it with errors.As. Batch size does not change
-// the contract: one absent symbol alone or among forty reads the same.
+// BatchError reports the items of a batch read or write that produced no value; successes stay
+// in the call's map. It is the only error that leaves the map usable; any other means the
+// transport failed and no outcome is known. Recover it with errors.As.
 type BatchError struct {
 	// Op is "read" or "write".
 	Op string
@@ -72,9 +65,7 @@ type BatchError struct {
 	Items []BatchItemError
 }
 
-// maxNamedBatchItems caps how many symbols an Error() string names, so a
-// 500-symbol batch that failed wholesale does not produce a 20KB log line. The
-// full set is always in Items.
+// maxNamedBatchItems caps the symbols an Error() string names; the full set is in Items.
 const maxNamedBatchItems = 8
 
 // Error names the failed symbols and their reasons.
@@ -108,17 +99,16 @@ func (e *BatchError) Unwrap() []error {
 	return errs
 }
 
-// sortBatchItems orders items by symbol name and returns them. The write path
-// iterates the caller's map, so without this the error message — and any log
-// line built from it — differs run to run for the same failure.
+// sortBatchItems orders items by symbol name; the write path iterates a map, so otherwise
+// the error text differs run to run.
 func sortBatchItems(items []BatchItemError) []BatchItemError {
-	sort.Slice(items, func(i, j int) bool { return items[i].Symbol < items[j].Symbol })
+	sort.Slice(items, func(i int, j int) bool { return items[i].Symbol < items[j].Symbol })
 	return items
 }
 
 // newBatchError builds the error for a batch that had at least one failure.
 // Returns nil when items is empty, so call sites can return it unconditionally.
-func newBatchError(op string, requested, succeeded int, items []BatchItemError) error {
+func newBatchError(op string, requested int, succeeded int, items []BatchItemError) error {
 	if len(items) == 0 {
 		return nil
 	}

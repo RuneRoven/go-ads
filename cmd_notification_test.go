@@ -103,9 +103,7 @@ func TestDeliverNotification_DropsWhenChannelFull(t *testing.T) {
 	}
 }
 
-// ==========================================================================
 // DeviceNotification parsing — binary packet tests
-// ==========================================================================
 
 // Validates: R-NOT-005, R-NOT-012.
 func TestDeviceNotification_SingleSample(t *testing.T) {
@@ -181,7 +179,7 @@ func TestDeviceNotification_UnknownHandleDuringClose(t *testing.T) {
 	defer conn.lifecycle.shutdown()
 
 	// Mark connection as closed via the FSM (flag removed in Phase 3.b).
-	conn.lifecycle.state.transitionTo(SessionStateClosed)
+	conn.lifecycle.state.set(SessionStateClosed)
 	close(conn.lifecycle.closedCh)
 
 	data := make([]byte, 2)
@@ -393,22 +391,11 @@ func TestDeviceNotification_StringType(t *testing.T) {
 	}
 }
 
-// ==========================================================================
 // Notification timestamp conversion
-// ==========================================================================
 
-// TestWindowsFiletimeConversion drives hard-coded raw Windows FILETIME
-// values through the production deviceNotification → handleNotification
-// path and asserts the resulting Update.TimeStamp.
-//
-// The previous version computed the encoding (filetime = (unixSec +
-// secToUnixEpoch) * windowsTick) and then immediately reversed it with
-// the same constants — neither side touched the production handler, so
-// a constant drift in the production code would shift both sides in
-// lockstep and the test would still pass. This rewrite pins literal
-// FILETIME values from external authority (Wolfram Alpha / Boost
-// reference) so a constant drift surfaces here as an explicit failure.
-//
+// TestWindowsFiletimeConversion drives literal Windows FILETIME values (external references)
+// through deviceNotification → handleNotification and asserts Update.TimeStamp. Re-deriving the
+// encoding from the same constants would let a constant drift shift both sides and still pass.
 // Validates: R-NOT-012 (Windows-100ns to time.Time conversion).
 func TestWindowsFiletimeConversion(t *testing.T) {
 	tests := []struct {
@@ -461,21 +448,10 @@ func TestWindowsFiletimeConversion(t *testing.T) {
 	}
 }
 
-// TestNotification_TerminalZeroByteSample_TriggersDetection validates that
-// the notification listener intercepts a 0-byte terminal sample (TwinCAT
-// signal that the symbol is gone post-online-change) BEFORE the
-// parse-error log path executes, classifying it as a R-CACHE-009
-// supplementary signal and firing the configured online-change callback
-// with ReasonSymbolNotFound.
-//
-// Hardware finding (TC3 sweep): symbol deletion via online change → PLC
-// drops the old notification handle silently and emits one terminal
-// 0-byte sample on the now-dead handle. Without interception, the parser
-// errors with "symbol.Length 4 exceeds data buffer size 0" and the user
-// gets noise instead of a structured stale-cache signal.
-//
-// Validates: R-CACHE-009 supplementary detection + R-NOT-016 (callback
-// reason) + no Update delivered for the dead handle.
+// TestNotification_TerminalZeroByteSample_TriggersDetection: after an online change TC3 drops the
+// old handle silently and sends one 0-byte terminal sample; the listener must intercept it BEFORE
+// the parse-error log and fire the online-change callback with ReasonSymbolNotFound, delivering
+// no Update. Validates: R-CACHE-009 supplementary detection + R-NOT-016 (callback reason).
 func TestNotification_TerminalZeroByteSample_TriggersDetection(t *testing.T) {
 	conn := newTestConnection()
 	defer conn.lifecycle.shutdown()
@@ -498,8 +474,7 @@ func TestNotification_TerminalZeroByteSample_TriggersDetection(t *testing.T) {
 	conn.notifications.activeNotifications[42] = activeNotification{Sym: sym, Ch: ch}
 	conn.cache.symbols[symbolKey(sym.FullName)] = sym
 
-	// Inject 0-byte terminal sample. drivePacket may or may not return an
-	// error from the now-skipped parse path — what matters is the callback
+	// Inject a 0-byte terminal sample. drivePacket may or may not error; what matters is the callback
 	// firing with ReasonSymbolNotFound BEFORE the (downgraded) parse log.
 	packet := buildNotificationPacket(42, 0, []byte{})
 	if err := conn.drivePacket(conn.lifecycle.ctx, packet); err != nil {
@@ -607,19 +582,10 @@ func TestNotification_StaleFlag_IgnoreMarksAllHandles(t *testing.T) {
 	}
 }
 
-// TestNotification_ListenerPathTriggersIgnoreMarksOtherHandles validates
-// the END-TO-END wire from listener-path 0-byte terminal detection through
-// the Ignore branch: a 0-byte terminal sample on handle Hdead must mark
-// every OTHER active handle stale so its next delivery carries Stale=true.
-//
-// Hardware regression target: TestSymbolVersionIgnore_RemovedSymbolStops
-// (symbol_version_hardware_test.go) couldn't observe Stale via the dead
-// handle (terminal sample is suppressed by design — see
-// TestNotification_TerminalZeroByteSample_TriggersDetection). This test
-// proves the marking still propagates to surviving subscriptions.
-//
-// Validates: R-CACHE-009 (listener-path detection) + R-CACHE-012 +
-// R-NOT-016 (callback) + R-NOT-017 (Ignore branch marks all handles).
+// TestNotification_ListenerPathTriggersIgnoreMarksOtherHandles: end-to-end from listener-path
+// 0-byte terminal detection through the Ignore branch; a terminal sample on Hdead marks every
+// OTHER active handle stale (Stale=true on next delivery). Validates: R-CACHE-009 + R-CACHE-012 +
+// R-NOT-016 + R-NOT-017.
 func TestNotification_ListenerPathTriggersIgnoreMarksOtherHandles(t *testing.T) {
 	conn := newTestConnection()
 	defer conn.lifecycle.shutdown()
@@ -880,12 +846,10 @@ func TestOrphanDelete_SuppressedDuringReconnect(t *testing.T) {
 	}
 }
 
-// TestOrphanDelete_AbortsWhenHandleReappearsInActiveNotifications guards
-// against the critical race: between scheduling and firing the Delete RPC,
-// a concurrent AddSymbolNotification commits the same handle. The re-check
-// just before the RPC must abort then. It is tested directly: racing the
-// orphan goroutine against a test that stages the handle failed 2-5 % of runs
-// when the re-check ran before the staging.
+// TestOrphanDelete_AbortsWhenHandleReappearsInActiveNotifications guards the race where a
+// concurrent AddSymbolNotification commits the same handle between scheduling and firing the
+// Delete RPC; the re-check before the RPC must abort. Tested directly: racing the orphan
+// goroutine was flaky.
 func TestOrphanDelete_AbortsWhenHandleReappearsInActiveNotifications(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()

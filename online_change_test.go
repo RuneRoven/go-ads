@@ -36,7 +36,7 @@ func newFakeCounterPLC(t *testing.T, srv *scriptableServer, names ...string) *fa
 	t.Helper()
 	f := &fakeCounterPLC{srv: srv, plc: newFakeHandlePLC(t, srv, append(names, onlineChangeCounters[0])...), nextID: 0x6000}
 	counter := f.plc.handleFor(onlineChangeCounters[0])
-	srv.onRead(GroupSymbolValueByHandle, func(_, offset, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolValueByHandle, func(_ uint32, offset uint32, _ uint32) (ReturnCode, []byte) {
 		if offset != counter {
 			return ReturnCodeDeviceSymbolNoFound, nil
 		}
@@ -84,7 +84,7 @@ func (f *fakeCounterPLC) change() {
 }
 
 // seedAt caches name with the address the fake reports, so only the type differs.
-func (f *fakeCounterPLC) seedAt(sess *Session, name, dataType string, length uint32) {
+func (f *fakeCounterPLC) seedAt(sess *Session, name string, dataType string, length uint32) {
 	h := f.plc.handleFor(name)
 	sess.cache.lock.Lock()
 	sess.cache.symbols[symbolKey(name)] = &symbol{
@@ -99,8 +99,17 @@ func newCounterSession(t *testing.T, srv *scriptableServer, opts ...SessionOptio
 	t.Helper()
 	sess, c := newWiredTestSession(t, srv, opts...)
 	c.SetNotificationHandler(sess.handleNotification)
-	t.Cleanup(sess.onlineChangeWG.Wait)
+	t.Cleanup(func() { sess.markClosed(); sess.wg.Wait() }) // the shell lives until closed
+	readyConnTable(sess)
 	return sess
+}
+
+// readyConnTable puts a hand-wired session's conn table where Connect leaves
+// it, so online-change checks run.
+func readyConnTable(sess *Session) {
+	if sh := sess.sh.Load(); sh != nil {
+		sh.postWait(shellMsg{do: func(sh *shell) { sh.connState, sh.conn.everReady = connReady, true }})
+	}
 }
 
 func waitCheckDone(t *testing.T, sess *Session) {
@@ -255,7 +264,7 @@ func TestOnlineChange_UsesTheTwinCAT2Counter(t *testing.T) {
 	srv.onWriteReadCode(GroupSymbolHandleByName, func([]byte) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, binary.LittleEndian.AppendUint32(nil, 0x77)
 	})
-	srv.onRead(GroupSymbolValueByHandle, func(_, _, length uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolValueByHandle, func(_ uint32, _ uint32, length uint32) (ReturnCode, []byte) {
 		if length != 2 {
 			t.Errorf("counter read as %d bytes, want 2", length)
 		}
@@ -604,16 +613,16 @@ func TestPoll_SymbolVersionMoveRunsTheStrategy(t *testing.T) {
 	var withVersion atomic.Int32
 	srv.onWriteRead(GroupSumupRead, func(req []byte) []byte {
 		n := len(req) / 12
-		out := make([]byte, n*4)
+		var data []byte
 		for i := range n {
 			if binary.LittleEndian.Uint32(req[i*12:]) == uint32(GroupSymbolVersion) {
 				withVersion.Add(1)
-				out = append(out, byte(version.Load()))
+				data = append(data, byte(version.Load()))
 				continue
 			}
-			out = append(out, make([]byte, binary.LittleEndian.Uint32(req[i*12+8:]))...)
+			data = append(data, make([]byte, binary.LittleEndian.Uint32(req[i*12+8:]))...)
 		}
-		return out
+		return slices.Concat(make([]byte, n*4), data) // n return codes, then the data
 	})
 	reasons := make(chan Reason, 4)
 	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat(), WithSymbolVersionStrategy(SymbolVersionIgnore),
@@ -659,7 +668,7 @@ func TestReadMultiple_OnlineChangeRetryIsBounded(t *testing.T) {
 	f := newFakeCounterPLC(t, srv, "MAIN.b")
 	counter := f.plc.handleFor(onlineChangeCounters[0])
 	b := f.plc.handleFor("MAIN.b")
-	srv.onRead(GroupSymbolValueByHandle, func(_, offset, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolValueByHandle, func(_ uint32, offset uint32, _ uint32) (ReturnCode, []byte) {
 		switch offset {
 		case counter:
 			return ReturnCodeNoErrors, binary.LittleEndian.AppendUint32(nil, f.count.Add(1))
@@ -669,7 +678,7 @@ func TestReadMultiple_OnlineChangeRetryIsBounded(t *testing.T) {
 			return ReturnCodeDeviceSymbolNoFound, nil
 		}
 	})
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, []byte{1} })
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, []byte{1} })
 	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
 	f.seedAt(sess, "MAIN.b", "DINT", 4)
 	sess.watchOnlineChanges(context.Background())
@@ -819,5 +828,87 @@ func TestCounter_RewatchDuringARegistrationRunsAgain(t *testing.T) {
 	time.Sleep(200 * time.Millisecond)
 	if n := f.counterAdds.Load(); n != 2 {
 		t.Errorf("counter registered %d times, want 2", n)
+	}
+}
+
+// A drop during the check after an online change leaves the reload to the
+// reconnect: no reload on the dead link, and no report of one.
+func TestOnlineChange_DropDuringCheckLeavesTheReloadToTheReconnect(t *testing.T) {
+	srv := startPipeServer(t)
+	f := newFakeCounterPLC(t, srv, "MAIN.x")
+	events := make(chan Event, 64)
+	sess := pipeSession(t, srv, WithAutoReconnect(true), WithoutNotificationHeartbeat(),
+		WithOnEvent(func(e Event) { events <- e }))
+	t.Cleanup(func() { _ = sess.Close() })
+	if err := sess.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	cfg := NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerOnChange, MaxDelay: 10 * time.Millisecond}
+	if _, err := sess.AddSymbolNotifications(context.Background(), []NotificationConfig{cfg}, make(chan *Update, 8)); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	for deadline := time.Now().Add(5 * time.Second); f.counterAdds.Load() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the counter was never registered")
+		}
+	}
+	srv.dropConnAfter(CommandIDReadWrite, 1) // the check's first request
+	f.change()
+
+	var before []EventKind
+	for deadline := time.After(10 * time.Second); ; {
+		select {
+		case e := <-events:
+			if e.Kind == EventReconnected {
+				for _, k := range before {
+					if k == EventSymbolsReloaded || k == EventOnlineChangeApplied {
+						t.Errorf("events before the reconnect finished: %v; want no reload or applied change on the dead link", before)
+						break
+					}
+				}
+				if sess.onlineChangeChecking() {
+					t.Error("reads still wait for a check the reconnect replaced")
+				}
+				return
+			}
+			before = append(before, e.Kind)
+		case <-deadline:
+			t.Fatalf("no reconnect; events so far: %v", before)
+		}
+	}
+}
+
+// A drop during an auto-reload leaves the reload to the reconnect: one
+// onReconnect, and reads stop waiting for the reload the drop ended.
+func TestAutoReload_DropDuringReloadLeavesItToTheReconnect(t *testing.T) {
+	srv := startPipeServer(t)
+	newFakeCounterPLC(t, srv, "MAIN.x")
+	var ups atomic.Int32
+	sess := pipeSession(t, srv, WithAutoReconnect(true), WithoutNotificationHeartbeat(),
+		WithSymbolVersionStrategy(SymbolVersionAutoReload), WithOnReconnect(func() { ups.Add(1) }))
+	t.Cleanup(func() { _ = sess.Close() })
+	if err := sess.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	cfg := NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerOnChange, MaxDelay: 10 * time.Millisecond}
+	if _, err := sess.AddSymbolNotifications(context.Background(), []NotificationConfig{cfg}, make(chan *Update, 8)); err != nil {
+		t.Fatalf("subscribe: %v", err)
+	}
+	srv.dropConnAfter(CommandIDReadWrite, 1) // the reload's first request
+	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+
+	for deadline := time.Now().Add(5 * time.Second); ups.Load() == 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no reconnect after the drop")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := sess.awaitReload(ctx); err != nil {
+		t.Errorf("reads still wait for the reload after the reconnect: %v", err)
+	}
+	time.Sleep(8 * time.Second) // past the old retries (1, 2 and 4 s)
+	if n := ups.Load(); n != 1 {
+		t.Errorf("onReconnect fired %d times, want 1: the reload ran again beside the reconnect", n)
 	}
 }

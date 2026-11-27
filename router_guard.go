@@ -32,7 +32,7 @@ const routerBufferCap = 8 << 10
 const routerReserveMin = 128 << 10
 
 // routerMemory reads the router's size and free memory (AMS port 1, IG 1, IO 1).
-func (c *Client) routerMemory(ctx context.Context) (maxMem, avail uint32, err error) {
+func (c *Client) routerMemory(ctx context.Context) (maxMem uint32, avail uint32, err error) {
 	router := c.target
 	router.Port = 1
 	data, err := c.readOn(ctx, router, 1, 1, 32)
@@ -45,23 +45,20 @@ func (c *Client) routerMemory(ctx context.Context) (maxMem, avail uint32, err er
 	return binary.LittleEndian.Uint32(data), binary.LittleEndian.Uint32(data[4:]), nil
 }
 
-// routerMemoryAnswered reads the router, and once more if the first read got
-// no answer within the request timeout: one answer lost on a bad network is not
-// an overloaded PLC. unanswered is true only when neither read was answered.
-func (c *Client) routerMemoryAnswered(ctx context.Context) (maxMem, avail uint32, err error, unanswered bool) {
+// routerMemoryAnswered reads the router, retrying once on no answer (one lost answer is not an
+// overloaded PLC). unanswered is true only when neither read was answered.
+func (c *Client) routerMemoryAnswered(ctx context.Context) (maxMem uint32, avail uint32, unanswered bool, err error) {
 	for range 2 {
 		maxMem, avail, err = c.routerMemory(ctx)
 		if !isUnservedError(err) || ctx.Err() != nil {
-			return maxMem, avail, err, false
+			return maxMem, avail, false, err
 		}
 	}
-	return 0, 0, err, true
+	return 0, 0, true, err
 }
 
-// routerCost estimates the router memory one subscription takes, as the most
-// the lab PLCs used: up to twice the data, plus on TwinCAT 3 the samples held
-// while MaxDelay exceeds CycleTime. Beckhoff's sizing rule counts every
-// buffered sample; the PLCs held far fewer for large symbols.
+// routerCost estimates router memory per subscription: up to twice the data, plus on TC3 the
+// samples held while MaxDelay exceeds CycleTime. Beckhoff's rule counts every buffered sample.
 func (sess *Session) routerCost(r SumNotificationRequest) int64 {
 	onChange := r.TransmissionMode == TransModeServerOnChange || r.TransmissionMode == TransModeServerOnChange2
 	tc2 := sess.target.Port >= 800 && sess.target.Port < 850
@@ -87,18 +84,14 @@ func (sess *Session) routerCost(r SumNotificationRequest) int64 {
 	return cost + min(2*samples*(8+size), max(3*size, routerBufferCap))
 }
 
-// routerBudget reads the router and returns how many of reqs, in order, fit
-// while leaving the reserve free, and why the rest may not be sent. On
-// TwinCAT 2 a full router stopped the whole runtime in tests, so the rest is
-// not sent. A router that answers with an error (no router status) is not a
-// reason to refuse; one that does not answer at all is an overloaded PLC, and
-// nothing is sent.
+// routerBudget returns how many reqs fit leaving the reserve free; the rest are not sent (a full
+// TC2 router stops the runtime). A router error is no reason to refuse; no answer sends nothing.
 func (sess *Session) routerBudget(ctx context.Context, reqs []SumNotificationRequest) (int, error) {
 	c := sess.client.Load()
 	if c == nil || len(reqs) == 0 {
 		return len(reqs), nil
 	}
-	maxMem, avail, err, unanswered := c.routerMemoryAnswered(ctx)
+	maxMem, avail, unanswered, err := c.routerMemoryAnswered(ctx)
 	if unanswered {
 		logCode(ctx, sess.logger, slog.LevelError, CodeRouterUnresponsive, nil, "not subscribing: the PLC answered neither of two router reads; it is overloaded or unreachable",
 			"subscriptions", len(reqs), "requestTimeout", c.requestTimeout,
@@ -147,10 +140,8 @@ type routerWatch struct {
 	free []uint32
 }
 
-// watchRouter reads the router while subscriptions run. A notification load the
-// PLC cannot send piles up there: in tests a router went from 2 MB to 714 KB free
-// in seconds and the PLC stopped answering. Each finding is logged once per
-// connection; a router that cannot be read is skipped.
+// watchRouter reads the router while subscriptions run: a notification load the PLC cannot send
+// piles up there. Each finding is logged once per connection; an unreadable router is skipped.
 func (sess *Session) watchRouter(ctx context.Context, w *routerWatch) {
 	c := sess.client.Load()
 	if c == nil {

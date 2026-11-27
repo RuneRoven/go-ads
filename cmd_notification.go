@@ -10,14 +10,8 @@ import (
 	"time"
 )
 
-// Single-symbol device-notification raw RPCs on *Client:
-// AddDeviceNotification, DeleteDeviceNotification. Notification persistence
-// and activeNotifications cleanup is the Session's wrapper concern (see
-// Session.DeleteDeviceNotification below). The cache-aware
-// handleNotification dispatcher also lives in this file because it shares
-// Update / handle bookkeeping; it is wired into the Client via
-// Client.SetNotificationHandler at Session.Connect and Session.dialAndStart
-// (the two Client-allocation sites in session.go).
+// Raw single-symbol notification RPCs on *Client; the Session wrappers own persistence and
+// activeNotifications cleanup. handleNotification lives here for its Update/handle bookkeeping.
 
 // durationToADSTicks converts a time.Duration to ADS 100ns tick units (uint32).
 // Returns an error if d is negative or exceeds the ADS 32-bit limit (~429.5 s).
@@ -85,17 +79,13 @@ func (c *Client) AddDeviceNotification(
 	respBuffer := bytes.NewBuffer(resp)
 	notificationResponse := addDeviceNotificationResponse{}
 	if err = binary.Read(respBuffer, binary.LittleEndian, &notificationResponse); err != nil {
-		// Error stays: a response that will not decode is broken framing, not a PLC
-		// saying no. Retrying cannot fix it and someone has to look.
-		logCode(ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "failed to parse notification response")
+		// Debug: the caller gets the error (R-CL-014).
+		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifDecodeFailed, err, "failed to parse notification response")
 		return 0, err
 	}
 	if notificationResponse.Error != 0 {
-		// Warn, not Error: the PLC refusing an Add is the normal answer while the
-		// runtime is in CONFIG, and the heartbeat watcher retries on a cadence — an
-		// Error per attempt is what produced 28% of one integration log. The code is
-		// returned to the caller either way, so nothing loses its signal.
-		logCode(ctx, c.logger, slog.LevelWarn, CodeNotifAddRefused, notificationResponse.Error, "failed to add notification handler")
+		// Debug: the caller gets the code and decides what it means (R-CL-014).
+		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifAddRefused, notificationResponse.Error, "failed to add notification handler")
 		return 0, newError(CodeNotifAddRefused, "AddDeviceNotification", notificationResponse.Error)
 	}
 	c.logger.Log(context.Background(), LevelTrace, "added notification handler", "handle", notificationResponse.Handle)
@@ -117,7 +107,7 @@ func (c *Client) DeleteDeviceNotification(ctx context.Context, handle uint32) er
 	}
 	resp, err := c.sendRequest(ctx, CommandIDDeleteDeviceNotification, request.Bytes())
 	if err != nil {
-		logCode(ctx, c.logger, slog.LevelWarn, CodeNotifReleaseFailed, err, "error deleting handle", "handle", handle)
+		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifReleaseFailed, err, "error deleting handle", "handle", handle)
 		return err
 	}
 	respBuffer := bytes.NewBuffer(resp)
@@ -126,19 +116,15 @@ func (c *Client) DeleteDeviceNotification(ctx context.Context, handle uint32) er
 		return newError(CodeNotifDecodeFailed, "DeleteDeviceNotification", err)
 	}
 	if adsError > 0 {
-		level := slog.LevelWarn
-		if isBestEffortDeleteSuccess(adsError) {
-			level = slog.LevelDebug // already gone PLC-side; the caller decides what it means
-		}
-		logCode(ctx, c.logger, level, CodeNotifReleaseFailed, adsError, "error deleting handle", "handle", handle)
+		// Debug: the caller gets the code and decides what it means (R-CL-014).
+		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifReleaseFailed, adsError, "error deleting handle", "handle", handle)
 		if adsError == ReturnCodeDeviceClientUnknown {
 			return newError(CodeNotifClientUnknown, "DeleteDeviceNotification", adsError)
 		}
 		return newError(CodeNotifReleaseFailed, "DeleteDeviceNotification", adsError)
 	}
-	// Debug, not Info: at this layer there is no symbol name to report, and
-	// teardown of an N-symbol subscription would print N unhelpful lines. The
-	// Session wrappers log the named line and the summary.
+	// Debug, not Info: no symbol name at this layer, and teardown of N symbols would print N lines.
+	// The Session wrappers log the named line and the summary.
 	c.logger.Debug("deleted notification handle", "handle", handle)
 	return nil
 }
@@ -150,7 +136,7 @@ func (sess *Session) sumDeleteDeviceNotification(ctx context.Context, handles []
 	if c == nil {
 		return nil, newError(CodeSessionNotConnected, "", nil)
 	}
-	return c.SumDeleteDeviceNotification(ctx, handles)
+	return c.sumDeleteWithFallback(ctx, handles)
 }
 
 const (
@@ -158,43 +144,39 @@ const (
 	secToUnixEpoch int64 = 11644473600
 )
 
-// NotificationStream is the outer header of an ADS DeviceNotification
-// payload: Length is the total payload length in bytes, Stamps is the
-// number of StampHeader records that follow.
+// NotificationStream is the outer header of a DeviceNotification payload.
+//
+// Deprecated: a wire detail the library decodes itself. It goes unexported in v3.
 type NotificationStream struct {
 	Length uint32
 	Stamps uint32
 }
 
-// StampHeader prefixes the samples that share a single PLC sample
-// timestamp. Timestamp is in Windows FILETIME ticks (100 ns since 1601-01-01
-// UTC). Samples is the count of NotificationSample records that follow.
+// StampHeader prefixes the samples that share one PLC timestamp (FILETIME ticks).
+//
+// Deprecated: a wire detail the library decodes itself. It goes unexported in v3.
 type StampHeader struct {
 	Timestamp uint64
 	Samples   uint32
 }
 
-// NotificationSample is the per-handle prefix inside a stamp record:
-// Handle identifies the subscription that produced the value; Size is the
-// byte length of the value bytes that follow.
+// NotificationSample is the per-handle prefix of one value in a stamp record.
+//
+// Deprecated: a wire detail the library decodes itself. It goes unexported in v3.
 type NotificationSample struct {
 	Handle uint32
 	Size   uint32
 }
 
-// DeviceNotification (ADS cmd 8) packet decoder lives on *Client — see
-// Client.deviceNotification. Session.handleNotification below is the
-// cache-aware handler installed via Client.SetNotificationHandler from
-// Session.Connect.
+// The ADS cmd 8 packet decoder is Client.deviceNotification; handleNotification is the cache-aware
+// handler installed through Client.SetNotificationHandler.
 
 func (sess *Session) handleNotification(ctx context.Context, handle uint32, timestamp uint64, content []byte) {
 	sess.dispatchSample(ctx, handle, timestamp, content, true)
 }
 
-// dispatchSample is the body of handleNotification. buffer controls whether an
-// unknown handle may be parked in earlySamples: true on the live path, false
-// when replayEarlySamples is re-dispatching a buffered sample, so a handle
-// whose subscribe never committed cannot bounce between buffer and replay.
+// dispatchSample is the body of handleNotification. buffer is false when replaying a buffered
+// sample, so a handle that never committed cannot bounce between buffer and replay.
 func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestamp uint64, content []byte, buffer bool) {
 	// The heartbeat is ours, not the caller's: consume it before the
 	// unknown-handle path can mistake it for a leaked subscription.
@@ -206,33 +188,20 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 	entry, ok := sess.notifications.activeNotifications[handle]
 	if !ok {
 		sess.notifications.lock.Unlock()
-		// Stale notifications are expected during:
-		// - Close(): handles deleted from activeNotifications while listen() still drains
-		// - Reconnect: Session.Reconnect clears activeNotifications before new subscriptions
-		// - first-sample race — the PLC fires the first notification before our
-		//   activeNotifications insert completes. The PLC-side handle exists the
-		//   moment Add returns, so this window is unavoidable; it is wide enough
-		//   to matter whenever a subscribe is still in flight.
-		// The buffer case precedes reconnecting: the resubscribe after a reconnect
-		// runs in that state, and its first samples race their handles' commit too.
+		// Unknown handles are expected during Close, during Reconnect, and in the first-sample race:
+		// the PLC handle exists once Add returns, before our activeNotifications insert.
 		switch {
 		case sess.isClosed():
 			sess.logger.Debug("received notification for deleted handle (expected during close)", "handle", handle)
 		case buffer && sess.subscribeRaceActive():
-			// Our own subscribe is mid-flight, so this handle is almost
-			// certainly one we are about to commit. Park the sample instead of
-			// dropping it: a static symbol (constant string/bool) emits exactly
-			// one sample, at subscribe time, and dropping it means the consumer
-			// never sees that tag at all.
+			// Our subscribe is mid-flight: park the sample, as a static symbol emits only one, at subscribe
+			// time. Precedes reconnecting because the post-reconnect resubscribe races its commits too.
 			sess.bufferEarlySample(ctx, handle, timestamp, content)
 		case sess.isReconnecting():
 			sess.logger.Debug("received notification for deleted handle (expected during reconnect)", "handle", handle)
 		default:
-			// Genuine orphan: registered on the PLC, not in our map -- usually a
-			// prior process with the same source NetID+port. Delete it, or the
-			// router accumulates entries until it crashes (Beckhoff #268). One Warn
-			// per interval with a count, the rest Debug: the PLC pushes one per
-			// cycle per handle, interleaved with healthy samples after a reconnect.
+			// Genuine orphan: on the PLC, not in our map (usually a prior process on our source
+			// NetID+port). Delete it or the router crashes (Beckhoff #268); Warn once per interval.
 			if ok, held := sess.gate.every("orphanSample", orphanReportInterval, time.Now()); ok {
 				logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifOrphanHandle, nil, "received notification for unknown handle", "handle", handle, "sinceLastReport", held+1, "detail", "a previous session's subscriptions are still registered on the PLC; deleting them")
 			} else {
@@ -277,28 +246,17 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 		timeStamp := int64(timestamp)/windowsTick - secToUnixEpoch
 		notificationTime = time.Unix(timeStamp, int64(timestamp)%windowsTick*100)
 	}
-	// cache.lock for parse() — symbol fields live in cache.symbols and parse
-	// mutates Value/Valid. Lock ordering: cache after notifications release
-	// (never both held).
-	// Re-resolve via cache.symbols[FullName]: the symbol fetched from
-	// activeNotifications may be stranded post-reload (loadSymbols swapped
-	// the cache between subscribe and now), in which case parse with the
-	// FRESH cache.datatypes against the OLD symbol's DataType key may
-	// mismatch. If the symbol is gone from the live cache, log + skip.
+	// cache.lock for parse(), which mutates Value/Valid; only after notifications.lock is released.
 	sess.cache.lock.Lock()
+	// Re-resolve: a reload since subscribe may have swapped the cache, stranding the old symbol.
 	live := sess.cache.symbols[symbolKey(fullName)]
 	if live == nil {
 		sess.cache.lock.Unlock()
 		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "notification target symbol no longer in cache; skipping parse", "handle", handle, "symbol", fullName)
 		return
 	}
-	// R-CACHE-009 supplementary detection: 0-byte terminal sample =
-	// symbol gone post-online-change. TwinCAT drops the old handle
-	// silently after the symbol is deleted and emits one final 0-byte
-	// sample on the now-dead handle. Intercept BEFORE the parse path so
-	// the configured strategy fires (Ignore: log + callback; Close:
-	// terminate; AutoReload: re-discover) and no spurious Update is
-	// delivered for the dead handle.
+	// R-CACHE-009: a 0-byte terminal sample on the dead handle means the symbol is gone after an
+	// online change. Intercept before parse so the strategy fires and no spurious Update goes out.
 	if len(content) == 0 && live.Length > 0 {
 		dataType := live.DataType
 		length := live.Length
@@ -337,23 +295,15 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 	sess.deliverNotification(ctx, notification, updateStruct, handle, fullName)
 }
 
-// deliverNotification performs a non-blocking send on the caller-owned channel.
-// Guards against the caller closing the channel: a select with default does NOT
-// prevent panics on send-to-closed-channel — Go runtime always panics in that case.
-// Recovers and logs an Error instead of crashing the listen goroutine.
-//
-// Caller must NOT close the update channel while subscriptions exist on this
-// connection; see AddSymbolNotification(s) godoc for the ownership rule.
+// deliverNotification sends without blocking and recovers from a send on a channel the caller
+// closed (select/default does not prevent that panic). Callers must not close it.
 func (sess *Session) deliverNotification(ctx context.Context, ch chan<- *Update, update *Update, handle uint32, fullName string) {
 	defer func() {
 		if r := recover(); r != nil {
 			logCode(ctx, sess.logger, slog.LevelError, CodeNotifChannelClosed, nil, "notification send panicked — caller closed the update channel?", "handle", handle, "symbol", fullName, "panic", r)
 		}
 	}()
-	// Non-blocking send: deliver notification instantly or drop if channel full.
-	// Caller controls backpressure by sizing the channel buffer appropriately
-	// (e.g. make(chan *Update, 1024) for burst absorption).
-	// This prevents goroutine accumulation and never blocks the receive pipeline.
+	// Drop if the channel is full: callers size the buffer for bursts; the pipeline never blocks.
 	select {
 	case <-ctx.Done():
 	case ch <- update:
@@ -366,13 +316,8 @@ func (sess *Session) deliverNotification(ctx context.Context, ch chan<- *Update,
 	}
 }
 
-// Subscribe race window: the PLC-side notification handle exists from the
-// moment AddDeviceNotification returns, but our activeNotifications insert
-// happens afterwards — and on TC2, which answers 0x0701 to the sum command,
-// AddSymbolNotifications degrades to one Add per symbol, so the last symbol
-// of a 40-entry batch commits hundreds of milliseconds after the first
-// symbol started streaming. Samples arriving in that window must be neither
-// dropped nor mistaken for leaked handles.
+// Subscribe race: the PLC handle exists before our insert, and on TC2 (sum command answers
+// 0x0701) a batch commits one Add per symbol over hundreds of ms. Do not drop or reap those.
 const (
 	// subscribeRaceWindow extends the guard past the last commit, covering
 	// the gap between the insert and the in-flight counter reaching zero.
@@ -383,26 +328,18 @@ const (
 	// subscribeRaceMaxOpen caps how long an in-flight subscribe may keep the
 	// reaper suppressed, so a wedged one cannot disable it indefinitely.
 	subscribeRaceMaxOpen = 30 * time.Second
-	// earlySampleMaxBytes bounds the buffer in memory as well as in entries.
-	// Generous for its purpose — one sample per symbol being subscribed — while
-	// keeping a flood of large unknown-handle samples from growing without limit.
+	// earlySampleMaxBytes bounds the buffer in memory: generous for one sample per subscribed symbol,
+	// but a flood of large unknown-handle samples cannot grow it without limit.
 	earlySampleMaxBytes = 8 << 20
 )
 
-// subscribeRaceActive reports whether an unknown handle is presumed one of ours
-// mid-registration rather than leaked. The in-flight counter is authoritative but
-// not unconditional -- a wedged subscribe would otherwise disable the orphan reaper
-// for the session's life -- so the window expires once a subscribe has made no
-// progress for subscribeRaceMaxOpen. Age alone is not wedged: a TwinCAT 2 batch
-// registers one symbol at a time and can take minutes under load.
+// subscribeRaceActive reports whether an unknown handle is presumed ours, mid-registration. It
+// expires after subscribeRaceMaxOpen without progress; age alone is not wedged (TC2 takes minutes).
 func (sess *Session) subscribeRaceActive() bool {
 	mgr := sess.notifications
 	now := monoNanos()
-	// Judged on the MOST RECENTLY opened subscribe still in flight: its handles are
-	// what the PLC may be streaming now, so the window stays open even if an older
-	// sibling wedged -- and a wedged one alone cannot hold it open, since nothing
-	// younger vouches for it. A single timestamp answers neither question; only
-	// per-subscribe starts do.
+	// Judge the newest in-flight subscribe: its handles are what the PLC may be streaming, and a
+	// wedged older one alone cannot hold the window open.
 	if newest, open := mgr.newestOpenSubscribe(); open {
 		return now-newest < subscribeRaceMaxOpen.Nanoseconds()
 	}
@@ -445,11 +382,8 @@ func (sess *Session) subscribeProgress(tok subscribeToken) {
 	}
 }
 
-// beginSubscribe marks a subscribe in flight and returns the token that closes it;
-// every call pairs with endSubscribe, which is why callers defer it at once. The
-// token tracks each subscribe individually: one shared counter and timestamp were
-// not atomic across goroutines, and the resulting "in flight but no clock" state
-// suppressed the orphan reaper permanently.
+// beginSubscribe marks a subscribe in flight; callers defer endSubscribe with the token at once.
+// Tracked per subscribe: a shared counter and timestamp are not atomic across goroutines.
 func (sess *Session) beginSubscribe() subscribeToken {
 	mgr := sess.notifications
 	now := monoNanos()
@@ -467,20 +401,15 @@ func (sess *Session) beginSubscribe() subscribeToken {
 	return tok
 }
 
-// endSubscribe replays samples buffered for committed handles, then discards what
-// remains once nothing is in flight -- a leftover belongs to a handle that never
-// committed, and if it really is leaked PLC-side its next sample takes the orphan
-// path. MUST run after notifications.lock is released, since the replay takes
-// cache.lock; deferring it before the unlock defer gives that ordering for free.
+// endSubscribe replays buffered samples for committed handles, then drops leftovers once nothing
+// is in flight. MUST run after notifications.lock is released (replay takes cache.lock).
 func (sess *Session) endSubscribe(ctx context.Context, tok subscribeToken, committed []uint32) {
 	mgr := sess.notifications
 	mgr.lastSubscribeNs.Store(monoNanos())
 	sess.replayEarlySamples(ctx, committed)
 
-	// Closing this subscribe and deciding whether anything may be discarded is one
-	// critical section. Split apart, a subscribe beginning between them would see
-	// the window still open, buffer a sample, and have this call throw it away.
-	// Both locks are leaves and are always taken in this order, openMu first.
+	// Closing and deciding to discard is one critical section: split, a subscribe beginning between
+	// would buffer a sample this call then drops. Both locks are leaves, taken openMu first.
 	mgr.openMu.Lock()
 	delete(mgr.openSubscribes, tok)
 	remaining := len(mgr.openSubscribes)
@@ -538,23 +467,13 @@ func (sess *Session) bufferEarlySample(ctx context.Context, handle uint32, times
 	}
 	sess.logger.Debug("buffered early notification sample (handle registration still in flight)", "handle", handle)
 
-	// The commit can land between the map miss that sent us here and the insert
-	// above. If it did, the replay that would have collected this sample has
-	// already run, and no later one will look for a handle that is already
-	// bound — so the sample would sit parked until some unrelated subscribe
-	// discarded it. For a static symbol that is the only sample it will ever
-	// send. Whoever loses that race cleans up after itself: replayEarlySamples
-	// takes the sample only if the handle is bound by now, so this is a no-op
-	// in the common case.
+	// A commit between the map miss and the insert above has already replayed, so nothing would
+	// collect this sample (a static symbol's only one). Replay here; it needs the handle bound.
 	sess.replayEarlySamples(ctx, []uint32{handle})
 }
 
-// replayEarlySamples dispatches buffered samples for handles that are bound in
-// activeNotifications, removing them from the buffer as it goes.
-//
-// A handle that is NOT bound is left parked on purpose: its commit may still be
-// coming, and dispatching it would take the unknown-handle path and schedule an
-// orphan delete for a handle we may be about to own.
+// replayEarlySamples dispatches and removes buffered samples for bound handles. Unbound ones stay
+// parked: their commit may be coming, and dispatching would schedule an orphan delete.
 func (sess *Session) replayEarlySamples(ctx context.Context, handles []uint32) {
 	if len(handles) == 0 {
 		return
@@ -596,10 +515,8 @@ func (sess *Session) replayEarlySamples(ctx context.Context, handles []uint32) {
 	}
 }
 
-// Orphan-Delete frees handles left by a prior process sharing our source
-// NetID+port; uncleaned they fill the PLC's handle table (Beckhoff #268).
-// Throttled per handle, concurrency-bounded, and re-checked against
-// activeNotifications before firing so we never delete our own subscription.
+// Orphan-delete frees handles left by a prior process on our source NetID+port (Beckhoff #268).
+// Throttled per handle, concurrency-bounded, and re-checked against activeNotifications.
 const (
 	orphanDeleteThrottle       = 60 * time.Second
 	orphanDeleteMaxConcurrency = 10
@@ -607,22 +524,16 @@ const (
 	orphanDeleteRPCTimeout     = 5 * time.Second
 )
 
-// isBestEffortDeleteSuccess reports whether the handle is gone, which is all
-// best-effort cleanup wants: deleted, 0x714 (already gone), or 0x715 (client
-// identity dropped, so our handles went with it). Beckhoff's AdsLib refuses
-// 0x715; here it is routine on reconnect and counting it as failure is spam.
+// isBestEffortDeleteSuccess reports whether the handle is gone: deleted, 0x714 (already gone) or
+// 0x715 (client identity dropped with its handles; routine on reconnect, so not a failure).
 func isBestEffortDeleteSuccess(code ReturnCode) bool {
 	return code == ReturnCodeNoErrors ||
 		code == ReturnCodeDeviceNotifyHandleInvalid ||
 		code == ReturnCodeDeviceClientUnknown
 }
 
-// isBestEffortDeleteSuccessErr is the error-wrapped variant of
-// isBestEffortDeleteSuccess for call sites that receive a Go error rather
-// than a bare ReturnCode (e.g., orphan-Delete's RPC return). Unwraps the
-// error chain via errors.Is for ReturnCodeDeviceNotifyHandleInvalid and
-// ReturnCodeDeviceClientUnknown — the two codes that mean "PLC has
-// nothing of yours to free".
+// isBestEffortDeleteSuccessErr is isBestEffortDeleteSuccess for a Go error: errors.Is on 0x714
+// and 0x715, the two that mean the PLC has nothing of ours to free.
 func isBestEffortDeleteSuccessErr(err error) bool {
 	if err == nil {
 		return true
@@ -631,15 +542,12 @@ func isBestEffortDeleteSuccessErr(err error) bool {
 		errors.Is(err, ReturnCodeDeviceClientUnknown)
 }
 
-// orphanDeleteAbortReason re-checks, immediately before the RPC, whether the
-// handle is ours after all: both windows open between scheduling and firing, and
-// deleting a live subscription is the failure this area exists to prevent. Named
-// so it can be tested directly rather than raced against inside a goroutine.
+// orphanDeleteAbortReason re-checks just before the RPC whether the handle is ours after all;
+// deleting a live subscription must never happen. Separate so tests can call it directly.
 func (sess *Session) orphanDeleteAbortReason(handle uint32) (string, bool) {
 	mgr := sess.notifications
-	// A concurrent subscribe may have committed this very handle since the delete
-	// was scheduled: handle IDs are not recycled (allocation is monotonic on both
-	// TC2 and TC3), but a sample can arrive before its own commit lands.
+	// A concurrent subscribe may have committed this handle since scheduling: IDs are not recycled
+	// (monotonic on TC2 and TC3), but a sample can arrive before its own commit.
 	mgr.lock.Lock()
 	_, present := mgr.activeNotifications[handle]
 	mgr.lock.Unlock()
@@ -661,18 +569,14 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 		return
 	}
 
-	// Throttle map + bounded sem may be uninitialised on Session{} struct
-	// literals used in some tests. Skip silently — these tests don't
-	// exercise the orphan path.
+	// orphanSeen and orphanSem are nil on the Session{} literals of tests that skip the orphan path.
 	mgr := sess.notifications
 	if mgr.orphanSeen == nil || mgr.orphanSem == nil {
 		return
 	}
 
-	// Throttle check + GC old entries under orphanMu. Don't write the
-	// throttle entry yet — only commit it after we've successfully
-	// acquired a sem slot, otherwise a sem-full drop would 60s-lock the
-	// handle even though no RPC fired.
+	// Throttle check and GC under orphanMu. Write the entry only after taking a sem slot, or a
+	// sem-full drop would lock the handle out though no RPC fired.
 	mgr.orphanMu.Lock()
 	now := time.Now()
 	cutoff := now.Add(-orphanDeleteSeenMaxAge)
@@ -690,9 +594,7 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 	}
 	mgr.orphanMu.Unlock()
 
-	// Bounded concurrency: non-blocking acquire. If sem full, drop this
-	// attempt without writing throttle entry; the next orphan sample
-	// retries immediately rather than waiting out a 60s throttle window.
+	// Non-blocking acquire; if full, drop with no throttle entry so the next sample retries at once.
 	select {
 	case mgr.orphanSem <- struct{}{}:
 	default:
@@ -702,18 +604,14 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 		return
 	}
 
-	// Record the attempt now, before scheduling: a high-rate orphan stream would
-	// otherwise slip several deletes through the gap before the goroutine runs.
-	// The goroutine clears it again if it aborts, so an attempt that sends no RPC
-	// does not lock the handle out for the throttle window.
+	// Record the attempt before scheduling, or a high-rate orphan stream slips several deletes through
+	// before the goroutine runs. The goroutine clears it if it aborts without an RPC.
 	mgr.orphanMu.Lock()
 	mgr.orphanSeen[handle] = now
 	mgr.orphanMu.Unlock()
 
-	// Track the goroutine so Close waits for in-flight orphan deletes. Via
-	// trackGoroutine, because the isClosed() check far above is a TOCTOU: Close can
-	// finish in the gap and its Wait return before this Add lands, which panics the
-	// process. Refusal means releasing what was reserved for the goroutine.
+	// Via trackGoroutine so Close waits: the isClosed() check above is a TOCTOU, and an Add after
+	// Close's Wait returned panics. A refusal means releasing what was reserved.
 	started := sess.trackGoroutine(func() {
 		defer func() { <-mgr.orphanSem }()
 		defer func() {
@@ -723,9 +621,7 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 		}()
 
 		if reason, abort := sess.orphanDeleteAbortReason(handle); abort {
-			// No RPC went out, so do not hold the throttle: a genuinely leaked
-			// handle would otherwise go unreaped for the whole window because it
-			// happened to fire while someone was subscribing.
+			// No RPC went out, so release the throttle or a leaked handle stays unreaped for the window.
 			mgr.orphanMu.Lock()
 			delete(mgr.orphanSeen, handle)
 			mgr.orphanMu.Unlock()
@@ -735,17 +631,11 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 
 		c := sess.client.Load()
 		if c == nil {
-			sess.logger.Debug("orphan delete aborted: client not initialised", "handle", handle)
+			sess.logger.Debug("orphan delete aborted: client not initialized", "handle", handle)
 			return
 		}
 
-		// Snapshot lifecycle.ctx under ctxMu.RLock — Reconnect replaces it
-		// via tearDownAndReset under ctxMu.Lock, so a raw read races with
-		// the swap. RLock + snapshot matches the pattern at session.go's
-		// Close/triggerReconnect call sites.
-		sess.lifecycle.ctxMu.RLock()
-		parentCtx := sess.lifecycle.ctx
-		sess.lifecycle.ctxMu.RUnlock()
+		parentCtx := sess.currentLifecycleCtx()
 		if err := parentCtx.Err(); err != nil {
 			sess.logger.Debug("orphan delete aborted: lifecycle context done", "handle", handle, "error", err)
 			return
@@ -754,9 +644,8 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 		ctx, cancel := context.WithTimeout(parentCtx, orphanDeleteRPCTimeout)
 		defer cancel()
 		if err := c.DeleteDeviceNotification(ctx, handle); err != nil {
-			// 0x714 (already reaped) and 0x715 (client identity dropped, so the handle
-			// went with it) are expected and stay at Debug, or they flood under a
-			// high-rate orphan stream. Everything else is a real failure at Warn.
+			// 0x714 (already reaped) and 0x715 (client identity dropped) are expected: Debug, or they flood
+			// under a high-rate orphan stream. Anything else is a real failure at Warn.
 			if isBestEffortDeleteSuccessErr(err) {
 				sess.logger.Debug("orphan delete RPC: handle already gone PLC-side (expected)",
 					"handle", handle, "error", err)
@@ -765,13 +654,8 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifOrphanDeleteFailed, err, "orphan delete RPC failed", "handle", handle)
 			return
 		}
-		// State the observation, not a guess at the cause. The old wording
-		// claimed the handle "was leaked by a prior session/process" — during
-		// the v2.2.0 subscribe-race regression it was saying that about
-		// subscriptions this very session had created milliseconds earlier,
-		// which sent the diagnosis in the wrong direction for months.
-		// Rate-limited with a count: a reconnect leaves one orphan per handle, so
-		// this arrives 40-odd at a time and one line per handle says nothing extra.
+		// State the observation, not a guess at the cause. Rate-limited with a count: a reconnect leaves
+		// one orphan per handle, so these arrive in bursts.
 		if ok, held := sess.gate.every("orphanDelete", orphanReportInterval, time.Now()); ok {
 			sess.logger.Info("deleted a PLC notification handle this session does not own",
 				"handle", handle, "deletedSinceLastReport", held+1,
@@ -781,9 +665,8 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 		}
 	})
 	if !started {
-		// Release what was reserved for a goroutine that will not run: the semaphore
-		// slot, and the throttle entry — a genuinely leaked handle should not be
-		// locked out for the whole window because it fired as the session closed.
+		// Release what a goroutine that will not run reserved: the sem slot and the throttle entry,
+		// so a leaked handle is not locked out because it fired as the session closed.
 		<-mgr.orphanSem
 		mgr.orphanMu.Lock()
 		delete(mgr.orphanSeen, handle)
@@ -792,28 +675,21 @@ func (sess *Session) tryOrphanDelete(handle uint32) {
 	}
 }
 
-// Heartbeat: proving the caller's subscriptions are alive without asking the PLC.
-// A runtime restart kills subscriptions while leaving the connection, symbol
-// version and ADS state unchanged, so one cyclic subscription of our own turns
-// silence into proof. See notificationManager.heartbeatHandle.
-//
-// HeartbeatRecovery selects what happens when it goes silent. Recovery is not
-// free -- a delete and an add per handle, 82 requests on a 41-symbol session --
-// but Immediate stays the default as the behaviour that has been in the field.
+// HeartbeatRecovery selects what happens when the heartbeat goes silent. The heartbeat is one
+// cyclic subscription of our own (notificationManager.heartbeatHandle): a runtime restart kills
+// subscriptions leaving connection and symbol version unchanged. Recovery costs a delete and
+// an add per handle (82 requests for 41 symbols); Immediate is the default.
 type HeartbeatRecovery int
 
 const (
 	// HeartbeatRecoveryImmediate re-subscribes as soon as the silence window is
 	// exceeded. The default.
 	HeartbeatRecoveryImmediate HeartbeatRecovery = iota + 1
-	// HeartbeatRecoveryConfirm requires two consecutive silent windows before
-	// re-subscribing, trading time-to-notice for not firing the burst at a device
-	// that was merely late.
+	// HeartbeatRecoveryConfirm requires two consecutive silent windows, trading time-to-notice for not
+	// firing the burst at a device that was merely late.
 	HeartbeatRecoveryConfirm
-	// HeartbeatRecoveryObserve never re-subscribes. The silence is reported (log
-	// plus the WithOnSymbolVersionChanged callback) and left to the consumer, for
-	// a caller that would rather rebuild the session itself than have handles
-	// churned underneath it.
+	// HeartbeatRecoveryObserve never re-subscribes: the silence is logged and reported through
+	// WithOnSymbolVersionChanged, for callers who would rather rebuild the session themselves.
 	HeartbeatRecoveryObserve
 )
 
@@ -834,21 +710,15 @@ const (
 	defaultHeartbeatInterval = 2 * time.Second
 	defaultHeartbeatMissed   = 5
 
-	// heartbeatFailuresBeforeReconnect is how many silent windows may pass, with
-	// no frame arriving on either socket, before the transport itself is treated
-	// as the fault. Re-subscribing cannot fix a link that is gone, and repeated
-	// attempts against one keep the socket busy enough that TCP's keepalive timer
-	// never runs -- measured, the session then survives the whole outage and only
-	// reconnects when the peer's RST arrives. Two is roughly 20-30s, against 107s
-	// observed without this.
+	// heartbeatFailuresBeforeReconnect is the silent windows, with no frame on either socket,
+	// before the transport is blamed: retries on a dead link starve TCP keepalive. Two is ~20-30s.
 	heartbeatFailuresBeforeReconnect = 2
 	// maxADSCycleTime is the longest cycle an ADS notification can carry: the
 	// wire field is 32-bit 100ns ticks.
 	maxADSCycleTime = 400 * time.Second
 
-	// maxHeartbeatRecoveryBackoff caps the wait between failing recovery attempts
-	// on a PLC without sum commands: each attempt re-subscribes everything, up to
-	// ~1,500 requests, so a PLC that cannot carry the load is not hammered with it.
+	// maxHeartbeatRecoveryBackoff caps the wait between failing recoveries on a PLC without sum
+	// commands, where each attempt re-subscribes everything (up to ~1,500 requests).
 	maxHeartbeatRecoveryBackoff = 5 * time.Minute
 	// sumRecoveryBackoff is the cap where sum commands make an attempt a few
 	// requests, so a recovery is never more than this away.
@@ -859,15 +729,9 @@ const (
 	maxFailureBackoffShift = 6
 )
 
-// heartbeatAllowedTicks reports the silent ticks tolerated before a recovery: the
-// base window doubled per consecutive failure, capped in wall-clock terms. Pure
-// and separate because both ways the arithmetic goes wrong are invisible -- the
-// session just retries at the wrong rate.
-//
-// The cap is a duration in ticks, floored at base: at a long cycle it is fewer
-// ticks than base and would run the backoff backwards, and once the cycle exceeds
-// the budget the division truncates to zero and the window grows unbounded.
-func heartbeatAllowedTicks(base, consecutiveFailures int, cycle, ceiling time.Duration) int {
+// heartbeatAllowedTicks reports the silent ticks tolerated before a recovery: base doubled per
+// failure, capped in wall-clock terms and floored at base so a long cycle cannot invert the cap.
+func heartbeatAllowedTicks(base int, consecutiveFailures int, cycle time.Duration, ceiling time.Duration) int {
 	if consecutiveFailures <= 0 || base <= 0 || cycle <= 0 {
 		return base
 	}
@@ -876,25 +740,20 @@ func heartbeatAllowedTicks(base, consecutiveFailures int, cycle, ceiling time.Du
 	return min(base<<shift, capTicks)
 }
 
-// recoveryBackoffCeiling is the longest wait between recovery attempts:
-// sumRecoveryBackoff, unless the PLC refused sum notification commands or the
-// recoveries keep failing (flapping), where retrying sooner only re-adds a load
-// the PLC has shown it cannot carry.
+// recoveryBackoffCeiling is the longest wait between recoveries: sumRecoveryBackoff, unless sum
+// commands were refused or recoveries keep failing, where sooner retries re-add load it can't take.
 func (sess *Session) recoveryBackoffCeiling(failures int) time.Duration {
 	if failures >= flappingAfter {
 		return maxHeartbeatRecoveryBackoff
 	}
-	if c := sess.client.Load(); c != nil && c.capabilities.SumAddNotifStateLoad() == 2 {
+	if c := sess.client.Load(); c != nil && c.capabilities.sumAddNotifState.Load() == 2 {
 		return maxHeartbeatRecoveryBackoff
 	}
 	return sumRecoveryBackoff
 }
 
-// normalizeHeartbeatOptions resolves the interdependent options once, after the
-// option loop and before any goroutine exists. WithNotificationSilenceTimeout is
-// stated in time but enforced in ticks, so it needs a cycle a later option may
-// change -- and resolving it lazily would be a data race against the watcher.
-// Last-wins between the two ways of saying it.
+// normalizeHeartbeatOptions resolves the silence timeout (time in, ticks enforced) once, before any
+// goroutine exists: it needs a cycle a later option may change, and lazy resolution would race.
 func (sess *Session) normalizeHeartbeatOptions() {
 	if sess.heartbeatSilence <= 0 {
 		return
@@ -911,9 +770,8 @@ func (sess *Session) normalizeHeartbeatOptions() {
 	sess.heartbeatMissed = missed
 }
 
-// heartbeatRecoveryMode reports the configured recovery mode, defaulting to
-// Immediate for a session built without the option (including test fixtures that
-// construct a Session literal).
+// heartbeatRecoveryMode reports the recovery mode, defaulting to Immediate for sessions built
+// without the option (including Session literals in tests).
 func (sess *Session) heartbeatRecoveryMode() HeartbeatRecovery {
 	if sess.heartbeatRecovery == 0 {
 		return HeartbeatRecoveryImmediate
@@ -947,9 +805,8 @@ func (sess *Session) registerBeat(ctx context.Context) (uint32, error) {
 	if c == nil {
 		return 0, newError(CodeSessionDisconnected, "", ErrDisconnected)
 	}
-	// Cyclic, one byte, on the symbol-version group: runtime-served (so it dies
-	// with the runtime's notification table, which is the event being detected),
-	// present regardless of the caller's program, and its payload is the version.
+	// Cyclic, one byte, on the symbol-version group: runtime-served, so it dies with the runtime's
+	// table (the event detected), always present, and its payload is the version.
 	handle, err := c.AddDeviceNotification(ctx, uint32(GroupSymbolVersion), 0, 1,
 		TransModeServerCycle, 0, sess.heartbeatCycle())
 	if err != nil {
@@ -986,12 +843,8 @@ func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
 	// The payload is the symbol version, so the beat carries online-change
 	// detection for free — no extra request needed.
 	if len(content) > 0 {
-		// Record what we saw before acting on it, under the same lock that read the
-		// old value. Without the write-back every following beat re-detects the same
-		// change: under SymbolVersionIgnore that is a markAllHandlesStale and a fresh
-		// versionCallback goroutine per interval, forever, against the documented
-		// once-per-detection contract. AutoReload only escaped it because LoadSymbols
-		// rewrites the field on its way through.
+		// Record before acting, or every later beat re-detects the change: under
+		// SymbolVersionIgnore, a markAllHandlesStale and a callback goroutine per interval.
 		if known, changed := sess.symbolVersionSeen(content[0]); changed {
 			sess.logger.Info("symbol version changed (seen on the heartbeat)", "old", known, "new", content[0])
 			sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
@@ -1000,9 +853,8 @@ func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
 	return true
 }
 
-// symbolVersionSeen records a symbol version read from the PLC and reports the
-// one known before and whether this is a change. Recording it before acting is
-// what keeps one change from being detected again on every later read.
+// symbolVersionSeen records a version read from the PLC and reports the prior one and whether it
+// changed; recording first stops later reads re-detecting the same change.
 func (sess *Session) symbolVersionSeen(v uint8) (known uint8, changed bool) {
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()

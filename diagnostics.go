@@ -14,7 +14,7 @@ type diagnostics struct {
 // startDiagnostics starts the diagnostics goroutine once per session.
 func (sess *Session) startDiagnostics() {
 	sess.diagOnce.Do(func() {
-		if !sess.trackGoroutineOn(&sess.diagWG, sess.runDiagnostics) {
+		if !sess.trackGoroutineOn(&sess.wg, sess.runDiagnostics) {
 			sess.logger.Debug("not starting diagnostics: the session is closed")
 		}
 	})

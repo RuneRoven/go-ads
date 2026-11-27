@@ -14,22 +14,8 @@ import (
 	"time"
 )
 
-// heartbeat_test.go — noticing that subscriptions have died, without asking the
-// PLC anything.
-//
-// Measured on TC3.1.4024 across CONFIG -> RUN with no program change, three runs
-// including a fully passive listener that sent the PLC nothing at all: the TCP
-// connection survives (no drop, no reconnect), the symbol version is unchanged
-// because nothing was recompiled, ADS state reads back identical, no error and no
-// terminal sample arrives — and the caller's subscriptions never deliver again.
-// 210 samples, then silence.
-//
-// So there is no inbound event to react to, and silence alone proves nothing
-// either, because an on-change subscription on a constant symbol is legitimately
-// silent forever. One CYCLIC subscription resolves it: TwinCAT pushes those on a
-// timer regardless of change, and on that same transition the beat and the
-// caller's samples stopped in the same second (heartbeat +1 then +0, symbol +2
-// then +0). Its absence is therefore conclusive, and the PLC does the sending.
+// heartbeat_test.go: noticing dead subscriptions without asking the PLC. TC3 CONFIG -> RUN keeps
+// TCP and symbol version, so a cyclic beat subscription's silence is the conclusive signal.
 
 // TestHeartbeat_ResubscribesWhenBeatsStop is the requirement: data must come back
 // once the PLC serves again, with nobody rebuilding the session.
@@ -49,7 +35,7 @@ func TestHeartbeat_ResubscribesWhenBeatsStop(t *testing.T) {
 	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(150*time.Millisecond, 3))
 	c.SetNotificationHandler(sess.handleNotification)
 	// The stub speaks individual Add/Delete, not the sum groups.
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) || !c.capabilities.sumDeleteNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force the sum commands into the unsupported state")
 	}
 	preSeedTypedSymbol(sess, "MAIN.beat", 0xF300)
@@ -125,10 +111,8 @@ func TestHeartbeat_NotDeliveredToTheCaller(t *testing.T) {
 		t.Fatal("no heartbeat handle")
 	}
 
-	// What matters is not just that the caller is spared the sample, but that the
-	// beat is RECORDED (otherwise the watchdog fires spuriously and churns every
-	// subscription) and that the reaper does not mistake our own handle for a
-	// leaked one and delete it.
+	// The beat must be RECORDED (else the watchdog fires spuriously and churns every
+	// subscription) and the reaper must not delete our own handle as a leaked one.
 	before := sess.notifications.heartbeatBeats.Load()
 	if err := sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(hb, 0, []byte{1})); err != nil {
 		t.Fatalf("drivePacket: %v", err)
@@ -141,11 +125,8 @@ func TestHeartbeat_NotDeliveredToTheCaller(t *testing.T) {
 	if got := sess.notifications.heartbeatBeats.Load(); got <= before {
 		t.Errorf("beat not recorded: beats %d -> %d; the watchdog would conclude the beats had stopped", before, got)
 	}
-	// The reaper must delete a handle that is genuinely nobody's, and must not
-	// delete the heartbeat. The first half is what makes the second half mean
-	// something: asserting only "the heartbeat was not deleted" passed even with the
-	// reaper call removed entirely, because dispatchSample consumes the heartbeat
-	// before the reaper is ever reached — unreachable by construction, not by timing.
+	// The reaper must delete a stray handle and spare the heartbeat. The first half matters:
+	// dispatchSample consumes the heartbeat before the reaper, so the second alone passes vacuously.
 	const strayHandle = uint32(0xBADBEEF)
 	sess.notifications.lastSubscribeNs.Store(0) // no subscribe race to hide behind
 	if err := sess.drivePacket(sess.currentLifecycleCtx(), buildNotificationPacket(strayHandle, 0, []byte{2})); err != nil {
@@ -218,6 +199,7 @@ func TestHeartbeat_CarriesSymbolVersionChange(t *testing.T) {
 		WithMaxSymbolVersionReloadAttempts(5),
 		WithSymbolVersionReloadWindow(time.Minute))
 	c.SetNotificationHandler(sess.handleNotification)
+	readyConnTable(sess)
 	preSeedTypedSymbol(sess, "MAIN.ver", 0xF600)
 	ch := make(chan *Update, 4)
 	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.ver", 0, 0,
@@ -244,21 +226,9 @@ func TestHeartbeat_CarriesSymbolVersionChange(t *testing.T) {
 	t.Error("a heartbeat carrying a different symbol version did not trigger stale-cache handling")
 }
 
-// TestHeartbeat_ReEstablishedAfterReconnect: a reconnect must leave the session
-// with a live heartbeat.
-//
-// The heartbeat lives outside activeNotifications, so the reconnect sweep — which
-// snapshots that map, wipes it and deletes those handles PLC-side — does not touch
-// heartbeatHandle. A stale non-zero handle makes establishHeartbeat a no-op, so
-// from the first drop onward the session has no beat and cannot notice its
-// subscriptions dying quietly. That is the entire feature, off, in the situation
-// most likely to need it.
-//
-// Two more consequences the assertions below cover: the pre-drop registration is
-// never deleted (one leaked PLC handle per reconnect — the Beckhoff #268
-// accumulation this code fights everywhere else), and the stale handle NUMBER
-// stays armed in consumeHeartbeat, so a caller subscription that the PLC later
-// assigns that same number has every sample swallowed as a beat.
+// TestHeartbeat_ReEstablishedAfterReconnect: a reconnect must leave a live heartbeat. The sweep
+// skips heartbeatHandle, and a stale one makes establishHeartbeat a no-op. Also asserted: the
+// pre-drop registration is deleted, and the stale handle number is no longer swallowed as a beat.
 func TestHeartbeat_ReEstablishedAfterReconnect(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -300,7 +270,7 @@ func TestHeartbeat_ReEstablishedAfterReconnect(t *testing.T) {
 		mu.Unlock()
 		return buildSumDeleteNotifPayload(codes)
 	})
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{9}
 	})
 	// A reconnect drops cached handles, so the symbol is looked up again.
@@ -312,7 +282,7 @@ func TestHeartbeat_ReEstablishedAfterReconnect(t *testing.T) {
 	// Long enough that the watchdog never fires during the test: this is about the
 	// reconnect path re-establishing the beat, not about detection.
 	sess.heartbeatInterval = 30 * time.Second
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 
 	// First reconnect just gives us a live Client, so everything below is built by
 	// product code rather than by hand.
@@ -333,7 +303,7 @@ func TestHeartbeat_ReEstablishedAfterReconnect(t *testing.T) {
 	}
 
 	// Now the drop and the reconnect that has to restore everything.
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 	if err := sess.Reconnect(context.Background()); err != nil {
 		t.Fatalf("reconnect: %v", err)
 	}
@@ -359,16 +329,9 @@ func TestHeartbeat_ReEstablishedAfterReconnect(t *testing.T) {
 	}
 }
 
-// TestDeleteNotification_AlreadyGoneStillCleansUpBookkeeping: when the PLC says
-// the registration is already gone, the local bookkeeping must go with it.
-//
-// 0x714 NotifyHandleInvalid and 0x715 DeviceClientUnknown mean the PLC has no such
-// registration — after a runtime restart or a dropped client identity, that is the
-// normal answer. Returning early on it left the entry in activeNotifications
-// forever (every retry gets the same code, so the caller can never delete it) and
-// left the config on file, so the next reconnect re-subscribed a symbol the caller
-// had explicitly deleted, creating a duplicate PLC registration. The batch sibling
-// has always treated these codes as success-equivalent.
+// TestDeleteNotification_AlreadyGoneStillCleansUpBookkeeping: 0x714 NotifyHandleInvalid and
+// 0x715 DeviceClientUnknown mean the registration is gone; the entry and config must go too,
+// else a reconnect re-subscribes a deleted symbol. The batch path already treats them as success.
 func TestDeleteNotification_AlreadyGoneStillCleansUpBookkeeping(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -411,16 +374,9 @@ func TestDeleteNotification_AlreadyGoneStillCleansUpBookkeeping(t *testing.T) {
 	}
 }
 
-// TestDeleteNotification_ForeignHandleKeepsTheSubscriptionChannel: deleting a
-// handle this session does not own must not disturb the ones it does.
-//
-// The clear of notificationChannel was gated on the map being empty rather than on
-// the handle having actually been removed, so a delete for an unknown handle wiped
-// the channel whenever the map happened to be empty — exactly the state a sweep
-// leaves behind. resubscribeNotifications then returns early on a nil channel while
-// the reconnect logs success, and every subscription is silently dropped. This is
-// the single-symbol twin of the sum-path bug that hardware caught: a power cycle
-// left notifications never resuming.
+// TestDeleteNotification_ForeignHandleKeepsTheSubscriptionChannel: deleting an unowned handle must
+// not clear notificationChannel (it is empty after a sweep), or resubscribeNotifications returns
+// early on a nil channel and every subscription is silently dropped.
 func TestDeleteNotification_ForeignHandleKeepsTheSubscriptionChannel(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -448,16 +404,9 @@ func TestDeleteNotification_ForeignHandleKeepsTheSubscriptionChannel(t *testing.
 	}
 }
 
-// TestHeartbeat_SymbolVersionChangeDetectedOnce: the beat carries the symbol
-// version, so a change shows up for free — but it must be detected once, not on
-// every beat forever.
-//
-// consumeHeartbeat compared the beat's payload against cache.symbolVersion and
-// never wrote the new value back, so under SymbolVersionIgnore the same change
-// re-fired handleStaleDetection every interval (2s by default): markAllHandlesStale
-// plus a fresh versionCallback goroutine each time, against the documented
-// once-per-detection contract. Only AutoReload was accidentally safe, because
-// LoadSymbols rewrites the field on its way through.
+// TestHeartbeat_SymbolVersionChangeDetectedOnce: a symbol version change in the beat must fire
+// handleStaleDetection once, not every beat. consumeHeartbeat must write the new version back,
+// else SymbolVersionIgnore re-fires it each interval.
 func TestHeartbeat_SymbolVersionChangeDetectedOnce(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -512,20 +461,9 @@ func TestHeartbeat_SymbolVersionChangeDetectedOnce(t *testing.T) {
 	}
 }
 
-// TestHeartbeat_DoesNotSpinWhenTheTransportIsGone: a dead transport is the
-// reconnect path's problem, not the heartbeat's.
-//
-// Found on hardware, in our own integration run against .224: 1468 copies of the
-// silence warning, 28% of the whole log, each followed by "batch add notification
-// failed: ads: client transport closed". The watcher treated a closed transport
-// exactly like a PLC sitting in CONFIG — worth retrying on the very next tick,
-// forever — so a session whose transport died spun at the heartbeat interval for
-// the rest of the process, re-queueing configs and burning resubscribe attempts
-// every time.
-//
-// Two properties are asserted: silence on a transport that cannot carry a
-// re-subscribe, and an exit once the session is closed. The latter is why the
-// flood in that run outlived its own test by 666 tests.
+// TestHeartbeat_DoesNotSpinWhenTheTransportIsGone: a dead transport is the reconnect path's
+// problem. Asserts no silence warning or retry while it is closed, and watcher exit once the
+// session is closed (else it spins at the heartbeat interval forever).
 func TestHeartbeat_DoesNotSpinWhenTheTransportIsGone(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -554,10 +492,8 @@ func TestHeartbeat_DoesNotSpinWhenTheTransportIsGone(t *testing.T) {
 
 	// ~30 ticks at 50ms. One complaint is fine; one per tick is the bug.
 	time.Sleep(1500 * time.Millisecond)
-	// Zero, not "a few": with the transport gone there is nothing to attempt, so
-	// the watcher should not even reach its complaint. A bounded count here would
-	// be satisfied by the backoff alone and would leave the transport check
-	// untested.
+	// Zero, not "a few": a bounded count would pass on backoff alone and leave the
+	// transport check untested.
 	if got := logs.countByMessage("no notification heartbeat within the allowed window"); got != 0 {
 		t.Errorf("watcher complained %d time(s) in ~30 ticks against a closed transport: it is retrying a resubscribe that cannot "+
 			"work, and would keep doing so for the life of the process", got)
@@ -573,14 +509,9 @@ func TestHeartbeat_DoesNotSpinWhenTheTransportIsGone(t *testing.T) {
 	}
 }
 
-// TestRuntimeState_RefusesSymbolWorkOutsideRun: when the system service says the
-// runtime is not in RUN, symbol and subscription calls must refuse and say why.
-//
-// Measured on TC3.1.4024 in CONFIG: every request to the runtime port 851 came back
-// with AMS ErrorCode 6 (target port not found), while port 10000 answered
-// ADSState=15. The library discarded the AMS error and parsed the response body
-// anyway, so a subscribe failed with "0xF008: unknown error code" — an index group
-// formatted as a return code. Asking the system service turns that into a fact.
+// TestRuntimeState_RefusesSymbolWorkOutsideRun: when the system service says the runtime is not
+// in RUN, symbol and subscription calls must refuse and say why. TC3 in CONFIG answers AMS
+// ErrorCode 6 on port 851 while port 10000 reports ADSState=15.
 func TestRuntimeState_RefusesSymbolWorkOutsideRun(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -637,22 +568,15 @@ func TestRuntimeState_RefusesSymbolWorkOutsideRun(t *testing.T) {
 	}
 }
 
-// TestRuntimeState_PollReportsTheState: the state has to be discovered by the
-// session, not only by a caller who asks.
-//
-// It is a poll on purpose. There is nothing to subscribe to that survives the
-// transition being watched: in CONFIG the runtime port that would carry a
-// notification does not exist. One small request per heartbeat interval to a port
-// that is up whenever the device is.
+// TestRuntimeState_PollReportsTheState: the session must discover the state itself. It polls
+// because in CONFIG the runtime port that would carry a notification does not exist.
 func TestRuntimeState_PollReportsTheState(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	srv.setADSState(ADSStateConfig)
 
-	// WithRuntimeStateWatch, not WithNotificationHeartbeat: the state poll used to
-	// run at the heartbeat cycle, so this test tuned the heartbeat purely to make
-	// the poll fast. The two are independent now (defaultStateWatchInterval), and
-	// this test wants a fast POLL.
+	// WithRuntimeStateWatch, not WithNotificationHeartbeat: the poll interval is independent
+	// of the heartbeat (defaultStateWatchInterval) and this test wants a fast poll.
 	sess, _ := newWiredTestSession(t, srv,
 		WithNotificationHeartbeat(100*time.Millisecond, 3),
 		WithRuntimeStateWatch(100*time.Millisecond))
@@ -689,20 +613,9 @@ func TestRuntimeState_PollReportsTheState(t *testing.T) {
 	}
 }
 
-// TestHeartbeat_DetectionSurvivesABackwardClockStep: silence is measured in ticks,
-// not in wall-clock time.
-//
-// The detector used to compare time.Now().UnixNano() against a stored timestamp,
-// and time.Unix carries no monotonic reading, so a wall-clock STEP was read as
-// elapsed time. Both directions were wrong: a forward step declared every live
-// subscription dead and re-registered all of them for nothing, and a BACKWARD step
-// left time.Since negative, so the watchdog went blind for the length of the step
-// while subscriptions may genuinely have been gone. Not exotic on this hardware —
-// an IPC without a battery-backed RTC steps years forward on its first NTP sync,
-// and a suspended VM resumes with a jump.
-//
-// A future timestamp is exactly what a backward step leaves behind, so setting one
-// reproduces it deterministically.
+// TestHeartbeat_DetectionSurvivesABackwardClockStep: silence is measured in ticks, not wall time,
+// since a clock step would blind the watchdog (backward) or kill live subscriptions (forward).
+// A future timestamp reproduces a backward step deterministically.
 func TestHeartbeat_DetectionSurvivesABackwardClockStep(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -717,7 +630,7 @@ func TestHeartbeat_DetectionSurvivesABackwardClockStep(t *testing.T) {
 
 	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(100*time.Millisecond, 2))
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) || !c.capabilities.sumDeleteNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force the sum commands into the unsupported state")
 	}
 	preSeedTypedSymbol(sess, "MAIN.clock", 0xFD10)
@@ -794,15 +707,9 @@ func TestHeartbeat_OneBeatUnderConcurrentAdds(t *testing.T) {
 	}
 }
 
-// TestHeartbeat_RetriesAfterAFailedEstablish: a first attempt that the PLC refuses
-// must not leave the session without a watchdog for its entire life.
-//
-// startHeartbeatWatch ran only after a SUCCESSFUL establish. So if the very first
-// cyclic subscribe was refused, no watcher existed, nothing ever retried, and a
-// later silent subscription death went unnoticed with one Warn as the only trace.
-// None of the three firmwares on the bench does that — TC2 2.10, TC3.1.4024 and
-// TC3.1.4026 all accept a cyclic subscribe on 0xF008 — so this is a hazard on
-// unobserved firmware, guarded because the failure is silent and the fix is small.
+// TestHeartbeat_RetriesAfterAFailedEstablish: a refused first establish must not leave the session
+// without a watchdog for life, so the watcher must start regardless. No known firmware refuses
+// the cyclic subscribe on 0xF008; the failure is silent, so it is guarded anyway.
 func TestHeartbeat_RetriesAfterAFailedEstablish(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -854,16 +761,9 @@ func TestHeartbeat_RetriesAfterAFailedEstablish(t *testing.T) {
 	}
 }
 
-// TestRuntimeState_RefusesOnlyMeasuredStates: the gate must refuse only where a
-// runtime port provably does not serve.
-//
-// An earlier version refused on anything that was not RUN, then on a list that
-// included STOP and SHUTDOWN by inference. Only CONFIG and RECONFIG are measured
-// (TC3.1.4024 in CONFIG reports 15 and answers AMS ErrorCode 6 for every request to
-// a runtime port). STOP was seen only as a ~4s way-point during a CONFIG -> RUN
-// switch, so whether a device can idle there while serving is unknown — and
-// refusing every subscribe on such a device, with no PLC error to explain it, is
-// worse than attempting the call.
+// TestRuntimeState_RefusesOnlyMeasuredStates: the gate refuses only where a runtime port provably
+// does not serve: CONFIG and RECONFIG. STOP is unmeasured, and refusing there with no PLC error
+// to explain it is worse than attempting the call.
 func TestRuntimeState_RefusesOnlyMeasuredStates(t *testing.T) {
 	refuse := []ADSState{ADSStateConfig, ADSStateReconfig}
 	permit := []ADSState{ADSStateRun, ADSStateStop, ADSStateShutdown, ADSStateIdle, ADSStateStart, ADSStateInvalid, ADSState(99)}
@@ -948,16 +848,9 @@ func TestHeartbeat_ConfigPausesSubscriptions(t *testing.T) {
 	}
 }
 
-// TestHeartbeat_ReconnectDoesNotInheritStaleQuietTicks: the detector state is
-// about the subscriptions that existed before the drop, and a reconnect replaces
-// every one of them. Carrying the silence count across the gap declares a session
-// dead that was rebuilt seconds earlier — and because the declaration empties
-// activeNotifications before it re-adds, a re-add the PLC's router is still too
-// busy to serve leaves the session Connected with no subscriptions and no data.
-//
-// The interval is deliberately short so the watcher is LIVE across the gap.
-// TestHeartbeat_ReEstablishedAfterReconnect neutralises it with 30s, which is
-// exactly why it never saw this.
+// TestHeartbeat_ReconnectDoesNotInheritStaleQuietTicks: a reconnect replaces every subscription, so
+// the silence count must reset, else a just-rebuilt session is declared dead and may end up
+// Connected with no subscriptions. The interval is short so the watcher is live across the gap.
 func TestHeartbeat_ReconnectDoesNotInheritStaleQuietTicks(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -978,7 +871,7 @@ func TestHeartbeat_ReconnectDoesNotInheritStaleQuietTicks(t *testing.T) {
 	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(cycle, allowed))
 	c.SetNotificationHandler(sess.handleNotification)
 	// The stub speaks individual Add/Delete, not the sum groups.
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) || !c.capabilities.sumDeleteNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force the sum commands into the unsupported state")
 	}
 	preSeedTypedSymbol(sess, "MAIN.beat", 0xF300)
@@ -1009,14 +902,13 @@ func TestHeartbeat_ReconnectDoesNotInheritStaleQuietTicks(t *testing.T) {
 	sess.lifecycle.state.value.Store(uint32(SessionStateReconnecting))
 	time.Sleep(3 * cycle)
 
-	// The reconnect completing: production announces Connected through this
-	// helper, which is what advances the generation.
+	// The reconnect completing: the conn table announces Connected and advances
+	// the generation.
 	addsAtReconnect := adds.Load()
-	sess.enterConnected()
+	sess.lifecycle.state.set(SessionStateConnected)
+	sess.lifecycle.connectedGen.Add(1)
 
-	// A session that has just been rebuilt gets its full window of silence before
-	// anything is declared dead. With the stale count inherited, the counter is at
-	// 6 and the second tick here trips it.
+	// A rebuilt session gets its full silence window; an inherited count of 6 trips on tick two.
 	time.Sleep(4 * cycle)
 	if got := adds.Load(); got != addsAtReconnect {
 		t.Fatalf("re-subscribed %d time(s) within %v of a completed reconnect: the silence count survived the gap",
@@ -1036,52 +928,9 @@ func TestHeartbeat_ReconnectDoesNotInheritStaleQuietTicks(t *testing.T) {
 		" a genuinely dead subscription set is no longer recovered", allowed+8, adds.Load())
 }
 
-// TestConnectedGeneration_OnlyAdvancesOnAConnectOrReconnect guards the property
-// the heartbeat reset depends on: the generation must move ONLY when the session
-// really re-entered Connected from a connect or reconnect attempt. Anything else
-// resets the detector while the session sits Connected, which masks a real stall
-// for as long as the other event keeps firing — the reason epoch() cannot be used
-// here (bumpEpoch also fires on symbol-cache swaps).
-func TestConnectedGeneration_OnlyAdvancesOnAConnectOrReconnect(t *testing.T) {
-	tests := []struct {
-		name string
-		from SessionState
-		want uint64
-	}{
-		{name: "a first connect advances it", from: SessionStateConnecting, want: 1},
-		{name: "a reconnect advances it", from: SessionStateReconnecting, want: 1},
-		// Reloading -> Connected is in the FSM table but no production path enters
-		// Reloading today. If one ever does, an AutoReload cycle must still not
-		// advance the generation, or every reload resets the heartbeat detector.
-		{name: "a reload does not advance it", from: SessionStateReloading, want: 0},
-		{name: "an idempotent re-announcement does not advance it", from: SessionStateConnected, want: 0},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			sess := &Session{
-				lifecycle: &sessionLifecycle{closedCh: make(chan struct{})},
-				logger:    getDefaultLogger(),
-			}
-			sess.lifecycle.state.value.Store(uint32(tt.from))
-			sess.enterConnected()
-			if got := sess.lifecycle.state.load(); got != SessionStateConnected {
-				t.Fatalf("state after enterConnected() from %v = %v, want Connected", tt.from, got)
-			}
-			if got := sess.connectedGen(); got != tt.want {
-				t.Errorf("connectedGen() after entering Connected from %v = %d, want %d", tt.from, got, tt.want)
-			}
-		})
-	}
-}
-
-// TestHeartbeatAllowedTicks pins the recovery backoff arithmetic.
-//
-// Both defects it covers are invisible from outside — the session keeps working
-// and just retries at the wrong rate — and an earlier version of this fix was lost
-// because no test held it in place. The cap is a duration turned into ticks, so at
-// long cycles it can be smaller than the base window (first failure SHRINKS the
-// tolerated silence) and at cycles past the budget it truncates to zero (cap
-// skipped, window grows to base*64). Table rows exist for both.
+// TestHeartbeatAllowedTicks pins the recovery backoff arithmetic, invisible from outside. The cap
+// is a duration in ticks: at long cycles it can undercut the base window, and past the budget it
+// truncates to zero (cap skipped, window grows to base*64). Rows cover both.
 func TestHeartbeatAllowedTicks(t *testing.T) {
 	tests := []struct {
 		name                string
@@ -1199,25 +1048,15 @@ func TestHeartbeatAllowedTicks(t *testing.T) {
 	}
 }
 
-// TestHeartbeat_RetriesAfterAHandleCollision: sibling of the test above, for the
-// other branch that abandons the beat.
-//
-// A PLC that hands back a handle already in use by a caller's subscription is
-// refused deliberately — every sample for that subscription would look like a beat
-// and be swallowed. But the collision path returned without starting the watcher,
-// so the outcome was the same failure the establish-failure path was fixed to
-// avoid: heartbeatHandle left at 0, nothing ever retrying, and a later silent
-// subscription death unnoticed for the life of the session.
-//
-// No real firmware issues duplicate handles, which is exactly why this needs a
-// test: the branch is unreachable on the bench and its consequence is permanent.
+// TestHeartbeat_RetriesAfterAHandleCollision: a handle already used by a caller's subscription is
+// refused (its samples would be swallowed as beats), but the watcher must still start. No real
+// firmware does this, so only a test covers the branch.
 func TestHeartbeat_RetriesAfterAHandleCollision(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
-	// The NOTIFICATION handle the caller's subscription is given, which the stub
-	// then hands back for the beat. It has to be the notification handle, not the
-	// symbol handle: the collision check looks in activeNotifications.
+	// The caller's NOTIFICATION handle, which the stub hands back for the beat; the collision
+	// check looks in activeNotifications, so a symbol handle would not do.
 	const collidingHandle = 0xAB01
 
 	var collide atomic.Bool
@@ -1242,10 +1081,8 @@ func TestHeartbeat_RetriesAfterAHandleCollision(t *testing.T) {
 	c.SetNotificationHandler(sess.handleNotification)
 	preSeedTypedSymbol(sess, "MAIN.collide", 0xFF10)
 	ch := make(chan *Update, 4)
-	// A subscription must already be COMMITTED for the collision check to see it:
-	// establishHeartbeat runs immediately after the PLC's Add and before the
-	// caller's own handle reaches activeNotifications, so a first subscribe can
-	// never collide with itself.
+	// The subscription must already be COMMITTED: establishHeartbeat runs before the caller's
+	// own handle reaches activeNotifications, so a first subscribe never collides with itself.
 	seedLiveNotification(sess, "MAIN.already", collidingHandle, ch)
 	if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.collide", 0, 0,
 		TransModeServerOnChange, ch); err != nil {
@@ -1276,13 +1113,9 @@ func TestHeartbeat_RetriesAfterAHandleCollision(t *testing.T) {
 
 // --- P3: silence as a duration, selectable recovery, decoupled state watch ---
 
-// TestNormalizeHeartbeatOptions_SilenceToMissed pins the conversion.
-//
-// Resolved once after the option loop rather than lazily at first use, and that is
-// not a style choice: heartbeatAllowedMisses() is read on EVERY tick by the watcher
-// goroutine, so a lazy write into heartbeatMissed would be a genuine data race —
-// for an ordering problem that is entirely contained in NewSession's
-// single-threaded option loop.
+// TestNormalizeHeartbeatOptions_SilenceToMissed pins the conversion. It is resolved once after the
+// option loop, not lazily: the watcher reads heartbeatAllowedMisses() every tick, so a lazy write
+// would be a data race.
 func TestNormalizeHeartbeatOptions_SilenceToMissed(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -1351,7 +1184,7 @@ func TestWithHeartbeatRecovery_Modes(t *testing.T) {
 			}
 		})
 	}
-	t.Run("an unrecognised mode keeps the default", func(t *testing.T) {
+	t.Run("an unrecognized mode keeps the default", func(t *testing.T) {
 		sess := Session{logger: getDefaultLogger()}
 		WithHeartbeatRecovery(HeartbeatRecovery(99))(&sess)
 		if got := sess.heartbeatRecoveryMode(); got != HeartbeatRecoveryImmediate {
@@ -1360,13 +1193,8 @@ func TestWithHeartbeatRecovery_Modes(t *testing.T) {
 	})
 }
 
-// TestRuntimeStateWatch_DefaultIsIndependentOfTheHeartbeat.
-//
-// The poll used to run at heartbeatCycle(), so WithNotificationHeartbeat(30s, ...)
-// silently made the state poll 30s too — the gate reporting "the runtime is in
-// CONFIG" went stale for half a minute because an unrelated knob moved. This is
-// the only assertion on the default, since the poller's own test now pins an
-// explicit interval.
+// TestRuntimeStateWatch_DefaultIsIndependentOfTheHeartbeat: WithNotificationHeartbeat must not
+// change the state poll interval. The only assertion on the default; the poller test pins its own.
 func TestRuntimeStateWatch_DefaultIsIndependentOfTheHeartbeat(t *testing.T) {
 	var sess Session
 	if got := sess.stateWatchCycle(); got != defaultStateWatchInterval {
@@ -1399,9 +1227,8 @@ func TestWithoutRuntimeStateWatch_StartsNoPoller(t *testing.T) {
 	}
 
 	sess.stateWatchDisabled = false
-	// An explicit fast interval: the default is 5s, so a poller started here would
-	// not have ticked inside this test's deadline whether the Once was consumed or
-	// not — which would make the assertion below vacuous.
+	// An explicit fast interval: the 5s default would not tick before the deadline, making the
+	// assertion below vacuous.
 	sess.stateWatchInterval = 100 * time.Millisecond
 	sess.startRuntimeStateWatch()
 	deadline := time.Now().Add(2 * time.Second)
@@ -1458,7 +1285,7 @@ func TestHeartbeat_WaitsForAnInFlightSubscribe(t *testing.T) {
 
 	sess, c := newWiredTestSession(t, srv, WithNotificationHeartbeat(150*time.Millisecond, 3))
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) || !c.capabilities.SumDeleteNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) || !c.capabilities.sumDeleteNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force the sum commands into the unsupported state")
 	}
 	preSeedTypedSymbol(sess, "MAIN.beat", 0xF300)

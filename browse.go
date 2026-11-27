@@ -39,10 +39,8 @@ func (sess *Session) BrowseSymbols(path string) ([]SymbolBrowseEntry, error) {
 // browseRoot returns unique root-level entries (first segment of each symbol name).
 // Must be called with cache.lock held.
 func (sess *Session) browseRoot() []SymbolBrowseEntry {
-	// Two-pass to preserve original PLC casing for virtual groupings.
-	// symbolKey() lowercases for cache lookup, but symbol.FullName retains
-	// original case — derive display from any child symbol's FullName.
-	// Map key = lowercased prefix, value = original-case prefix.
+	// Map: lowercased prefix -> original-case prefix, taken from a child's FullName
+	// (symbolKey lowercases, FullName keeps PLC case).
 	roots := make(map[string]string)
 	var entries []SymbolBrowseEntry
 
@@ -102,7 +100,7 @@ func (sess *Session) browseRoot() []SymbolBrowseEntry {
 		}
 	}
 
-	slices.SortFunc(entries, func(a, b SymbolBrowseEntry) int {
+	slices.SortFunc(entries, func(a SymbolBrowseEntry, b SymbolBrowseEntry) int {
 		return cmp.Compare(a.FullName, b.FullName)
 	})
 	return entries
@@ -124,7 +122,7 @@ func (sess *Session) browseChildren(path string) []SymbolBrowseEntry {
 				Comment:     child.Comment,
 			})
 		}
-		slices.SortFunc(entries, func(a, b SymbolBrowseEntry) int {
+		slices.SortFunc(entries, func(a SymbolBrowseEntry, b SymbolBrowseEntry) int {
 			return cmp.Compare(a.FullName, b.FullName)
 		})
 		return entries
@@ -166,10 +164,8 @@ func (sess *Session) browseChildren(path string) []SymbolBrowseEntry {
 				Comment:     childSym.Comment,
 			})
 		} else {
-			// Virtual middle-grouping. Recover original case for the segment
-			// from the child symbol's FullName (cache key is lowercased, but
-			// symbol.FullName retains PLC case). sym.FullName aligns with the
-			// lowercased key, so we slice at the same offsets.
+			// Virtual grouping: take the segment's original case from sym.FullName, which
+			// aligns with the lowercased key, so the same offsets apply.
 			origSegment := segment
 			origFullName := childFullName
 			if len(sym.FullName) >= len(prefix)+len(segment) {
@@ -196,7 +192,7 @@ func (sess *Session) browseChildren(path string) []SymbolBrowseEntry {
 		})
 	}
 
-	slices.SortFunc(entries, func(a, b SymbolBrowseEntry) int {
+	slices.SortFunc(entries, func(a SymbolBrowseEntry, b SymbolBrowseEntry) int {
 		return cmp.Compare(a.FullName, b.FullName)
 	})
 	return entries

@@ -12,14 +12,8 @@ import (
 	"time"
 )
 
-// transport_fault_level_test.go — the handshake log-level gating.
-//
-// A cold start is probe → PLC rejects an unknown NetID → register route →
-// redial. Every fault in that sequence is an expected state, not a failure, and
-// downstream log-based health checks fail a component on any single ERROR line
-// in their window. So the gating is only as good as its least-covered site:
-// one un-gated transport fault re-breaks the whole thing, which is exactly what
-// happened the first time (four sites gated, six missed).
+// transport_fault_level_test.go — handshake log-level gating: cold-start faults are expected and
+// log-based health checks fail on one ERROR line, so one un-gated transport fault re-breaks it.
 
 // TestTransportFaultLevel covers the switch itself.
 func TestTransportFaultLevel(t *testing.T) {
@@ -37,11 +31,9 @@ func TestTransportFaultLevel(t *testing.T) {
 	}
 }
 
-// TestTransportFaultLevel_Nests is why the state is a counter and not a bool.
-// ensureRoute opens a handshake region around the probe and awaitRouteActive
-// opens another around each of its own attempts, so the regions overlap. With a
-// flag the inner end clears the outer region and the rest of the cold start logs
-// its expected faults at ERROR — the bug this replaces.
+// TestTransportFaultLevel_Nests is why the state is a counter, not a bool: ensureRoute opens a
+// handshake region around the probe and awaitRouteActive another per attempt, so they overlap;
+// with a flag the inner end clears the outer region and later expected faults log at ERROR.
 func TestTransportFaultLevel_Nests(t *testing.T) {
 	c := &Client{tx: &transport{}, dropped: make(chan struct{}), logger: getDefaultLogger()}
 
@@ -112,13 +104,10 @@ func TestHandshakeDropLogsBelowError(t *testing.T) {
 	}
 }
 
-// TestHandshakeGating_PerSite is the behavioural cover for the individual log
-// sites. The source guard below can only see wording; this drives each fault for
-// real and asserts the level *depends* on the handshake — the same provocation
-// run twice, once inside a handshake region and once outside. The outside half
-// is the mutation detector: un-gate any one of these sites and its "want Error"
-// half still passes while the "want Debug" half fails, so a missing gate cannot
-// hide behind a test that only ever looks at one state.
+// TestHandshakeGating_PerSite drives each fault for real and asserts the level depends on the
+// handshake: same provocation inside and outside a region. Un-gating a site keeps its 'want
+// Error' half passing but fails the 'want Debug' half, so a missing gate cannot hide. The
+// source guard below sees only wording.
 func TestHandshakeGating_PerSite(t *testing.T) {
 	const clientTimeout = 300 * time.Millisecond
 	stall := 3 * clientTimeout
@@ -225,22 +214,10 @@ func TestRequestTimeout_LogsOneError(t *testing.T) {
 	}
 }
 
-// TestNoUngatedTransportDownLogs is a source guard. The behavioural test above can
-// only reach the paths it can provoke; this one pins the invariant across every
-// site, including ones added later: a "transport down" fault must never be logged
-// at a hardcoded Error level, because whether it IS an error depends on whether a
-// handshake is in flight.
-//
-// Parsed, not grepped. The regex this replaces required the call and the message to
-// sit on one source line and matched only logger.Error, so two mutations walked
-// straight through it: wrapping the call across lines, and switching
-// logger.Log(ctx, c.transportFaultLevel(), ...) to logger.Log(ctx, slog.LevelError,
-// ...). Its file list was hardcoded too, so a new file was invisible. This walks
-// every .go file in the package and inspects the actual call expressions.
-//
-// Deliberately narrow: it only looks at calls whose message mentions a transport
-// going down, so protocol and programming faults (header parse, sanity limit,
-// binary.Write) stay at Error, which is where they belong.
+// TestNoUngatedTransportDownLogs is a source guard: a 'transport down' fault must never be
+// logged at a hardcoded level, since whether it is an error depends on the handshake. It parses
+// call expressions in every .go file, so wrapped calls, slog.LevelError and new files are
+// caught. Narrow: only messages about a transport going down; protocol faults stay at Error.
 func TestNoUngatedTransportDownLogs(t *testing.T) {
 	entries, err := os.ReadDir(".")
 	if err != nil {
@@ -276,13 +253,8 @@ func TestNoUngatedTransportDownLogs(t *testing.T) {
 				return true
 			}
 			method := sel.Sel.Name
-			// Info and Warn are inspected too. They were not, which left a hole
-			// exactly where a hole is least visible: a transport-down line logged at
-			// a hardcoded Info or Warn passed the guard silently, so the guard looked
-			// like coverage while permitting the thing it exists to forbid. The level
-			// of a transport fault is transportFaultLevel()'s decision on every path
-			// -- that is what keeps an expected RST during a cold-start probe out of
-			// the operator's error stream.
+			// Info and Warn too: a hardcoded Info/Warn transport-down line would otherwise pass. Level is
+			// transportFaultLevel()'s decision on every path, an expected cold-start RST stays out of Error.
 			if method != "Error" && method != "Log" && method != "Info" && method != "Warn" {
 				return true
 			}
@@ -314,9 +286,8 @@ func TestNoUngatedTransportDownLogs(t *testing.T) {
 	t.Logf("checked %d source files", checked)
 }
 
-// mentionsTransportDown reports whether any argument is a string literal about a
-// transport going down. Excludes the two faults that mean corruption rather than a
-// link that went away, which are legitimately Error.
+// mentionsTransportDown reports whether any argument is a string literal about a transport
+// going down, excluding the two corruption faults, which are legitimately Error.
 func mentionsTransportDown(args []ast.Expr) bool {
 	for _, arg := range args {
 		lit, ok := arg.(*ast.BasicLit)
@@ -335,9 +306,8 @@ func mentionsTransportDown(args []ast.Expr) bool {
 	return false
 }
 
-// isTransportFaultLevelCall reports whether an expression is a call to
-// transportFaultLevel() — the gate that decides whether a transport fault is an
-// error or an expected consequence of a handshake in flight.
+// isTransportFaultLevelCall reports whether an expression calls transportFaultLevel(), the gate
+// that decides if a transport fault is an error or an expected handshake consequence.
 func isTransportFaultLevelCall(expr ast.Expr) bool {
 	call, ok := expr.(*ast.CallExpr)
 	if !ok {

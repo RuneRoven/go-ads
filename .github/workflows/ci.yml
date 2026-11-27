@@ -19,7 +19,7 @@ jobs:
           cache: true
       - uses: golangci/golangci-lint-action@v9
         with:
-          version: latest
+          version: v2.15.0
 
   test:
     runs-on: ubuntu-latest
@@ -58,6 +58,7 @@ jobs:
       # The integration-tagged files are compiled by nothing else in CI, so a
       # broken one is only found on hardware, hours later.
       - run: go vet -tags integration ./...
+      - run: go vet -tags symbol_version_hardware ./...
       - run: go build ./...
       - name: Build example
         working-directory: examples/cli

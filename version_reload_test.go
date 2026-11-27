@@ -97,7 +97,7 @@ func TestAutoReload_FallbackKeepsOnDemandDiscovery(t *testing.T) {
 	f.adds = nil
 	f.mu.Unlock()
 
-	if err := sess.reloadSymbolsAndResubscribe(); err != nil {
+	if err := sess.reloadSymbolsAndResubscribe(context.Background()); err != nil {
 		t.Fatalf("reload: %v", err)
 	}
 
@@ -129,7 +129,7 @@ func TestAutoReload_DeletesOldHandlesBeforeResubscribe(t *testing.T) {
 		old = append(old, h)
 	}
 
-	if err := sess.reloadSymbolsAndResubscribe(); err != nil {
+	if err := sess.reloadSymbolsAndResubscribe(context.Background()); err != nil {
 		t.Fatalf("reload: %v", err)
 	}
 
@@ -166,7 +166,7 @@ func subscribeAB(t *testing.T, sess *Session, f *fakeCounterPLC) {
 func readdedLengths(f *fakeCounterPLC) []uint32 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	var l []uint32
+	l := make([]uint32, 0, len(f.adds))
 	for _, a := range f.adds {
 		l = append(l, a.Length)
 	}
@@ -199,6 +199,36 @@ func TestAutoReload_WaitsForRun(t *testing.T) {
 	l := readdedLengths(f)
 	if len(l) == 0 || slices.Contains(l, 2) {
 		t.Errorf("re-added lengths %v after RUN, want a with its new 4 bytes", l)
+	}
+}
+
+// A reload whose PLC leaves RUN while it retries stops there and resumes on
+// RUN: reads do not wait out the retries meanwhile.
+func TestAutoReload_LeavingRunParksARunningReload(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	f := newFakeCounterPLC(t, srv, "MAIN.a", "MAIN.b")
+	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat(), WithSymbolVersionStrategy(SymbolVersionAutoReload))
+	sess.maxReloadAttempts, sess.reloadWindow = 3, time.Minute
+	subscribeAB(t, sess, f)
+	sess.recordRuntimeState(ADSStateRun)
+
+	f.plc.refuse.Store(true)
+	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	time.Sleep(300 * time.Millisecond) // the first pass failed in RUN: a retry is due
+	sess.recordRuntimeState(ADSStateConfig)
+	for deadline := time.Now().Add(2 * time.Second); sess.reloadInProgress.Load(); time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the reload kept retrying outside RUN instead of waiting for RUN")
+		}
+	}
+
+	f.plc.refuse.Store(false)
+	sess.recordRuntimeState(ADSStateRun)
+	time.Sleep(50 * time.Millisecond)
+	waitReloadDone(t, sess)
+	if l := readdedLengths(f); len(l) == 0 {
+		t.Error("nothing re-added after the PLC returned to RUN")
 	}
 }
 
@@ -275,9 +305,9 @@ func TestRetiredHandles_KeepsSubscribedHandles(t *testing.T) {
 	sess.cache.lock.Unlock()
 	sess.releaseRetiredHandles(sess.client.Load(), retired)
 
-	released := waitReleased(t, f.plc, 1)
-	time.Sleep(50 * time.Millisecond)
-	released = f.plc.releasedHandles()
+	waitReleased(t, f.plc, 1)
+	time.Sleep(50 * time.Millisecond) // a second, wrong release would land by now
+	released := f.plc.releasedHandles()
 	if len(released) != 1 || released[0] != f.plc.handleFor("MAIN.c") {
 		t.Errorf("released %x, want only c's 0x%X", released, f.plc.handleFor("MAIN.c"))
 	}
@@ -291,7 +321,7 @@ func TestRefreshSymbols_KeepsSubscribedHandles(t *testing.T) {
 	f := newFakeCounterPLC(t, srv, "MAIN.a", "MAIN.b")
 	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat())
 	subscribeAB(t, sess, f)
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{9}
 	})
 	sess.cache.lock.Lock()
@@ -314,13 +344,13 @@ func TestEvent_SymbolsReloaded(t *testing.T) {
 	sess := newCounterSession(t, srv, WithoutNotificationHeartbeat(), WithOnEvent(got.add))
 	subscribeOnCounter(t, sess, f, "MAIN.a")
 
-	if err := sess.reloadSymbolsAndResubscribe(); err != nil {
+	if err := sess.reloadSymbolsAndResubscribe(context.Background()); err != nil {
 		t.Fatalf("reload: %v", err)
 	}
 	sess.cache.lock.Lock()
 	sess.cache.symbolsFullyLoaded = true // a full upload, which the fake does not serve
 	sess.cache.lock.Unlock()
-	if err := sess.reloadSymbolsAndResubscribe(); err == nil {
+	if err := sess.reloadSymbolsAndResubscribe(context.Background()); err == nil {
 		t.Fatal("a full reload the fake cannot serve succeeded")
 	}
 	waitUntil(t, 2*time.Second, "two reload events", func() bool { return countEvents(got, EventSymbolsReloaded) == 2 })
@@ -348,7 +378,7 @@ func TestAutoReload_DuringPassRunsOnceAfter(t *testing.T) {
 		added <- err
 	}()
 	time.Sleep(50 * time.Millisecond) // c's add is on the wire
-	if err := sess.reloadSymbolsAndResubscribe(); err != nil {
+	if err := sess.reloadSymbolsAndResubscribe(context.Background()); err != nil {
 		t.Fatalf("reload: %v", err)
 	}
 	if err := <-added; err != nil {

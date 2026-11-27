@@ -45,7 +45,7 @@ func (c *Client) dataTypesByName(ctx context.Context, names []string) (found map
 func (c *Client) fetchTypes(ctx context.Context, names []string, found map[string]SymbolUploadDataType, missing *[]string) error {
 	single := names
 	var transient error
-	if c.capabilities.SumReadWriteStateLoad() != 2 {
+	if c.capabilities.sumReadWriteState.Load() != 2 {
 		items, err := c.typeChunk(ctx, names)
 		switch {
 		case errors.Is(err, errSumReadWriteUnsupported): // all go one by one

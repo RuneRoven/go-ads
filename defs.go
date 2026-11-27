@@ -5,11 +5,9 @@ import (
 	"fmt"
 )
 
-// AMSAddress identifies an ADS endpoint by 6-byte NetID and 16-bit port.
-//
-// Wire layout is those 8 bytes contiguously, which encoding/binary reproduces from
-// declaration order. DO NOT reorder or insert fields, or change either type,
-// without updating AMSHeader and every binary.Read/Write site.
+// AMSAddress identifies an ADS endpoint by 6-byte NetID and 16-bit port. Wire layout is those 8
+// bytes in declaration order: DO NOT reorder or insert fields or change either type without
+// updating AMSHeader and every binary.Read/Write site.
 type AMSAddress struct {
 	NetID [6]byte
 	Port  uint16
@@ -87,10 +85,8 @@ const (
 	SymbolFlagTComObj SymbolFlag = 0x0010
 	// SymbolFlagReadOnly indicates the symbol is read-only.
 	SymbolFlagReadOnly SymbolFlag = 0x0020
-	// SymbolFlagContextMask extracts the PLC task index from bits 8-11: non-zero
-	// binds the variable to a task and enables the InContext modes, zero means they
-	// are rejected (0x070B on TC3) or silently ignored (TC2). Only variables local
-	// to a PROGRAM POU in a multi-task project are non-zero.
+	// SymbolFlagContextMask extracts the task index (bits 8-11); non-zero (PROGRAM-POU locals in
+	// multi-task projects) enables InContext modes, zero rejects them (0x070B TC3) or ignores (TC2).
 	SymbolFlagContextMask SymbolFlag = 0x0F00
 	// SymbolFlagAttributes indicates attribute key-value pairs follow after the type GUID.
 	SymbolFlagAttributes SymbolFlag = 0x1000
@@ -153,11 +149,8 @@ const (
 	PortR0PlcRts3 Port = 821
 	PortR0PlcRts4 Port = 831
 	PortR0PlcTc3  Port = 851
-	// PortSystemService is the TwinCAT system service. Unlike the runtime ports it
-	// stays up while the system is in CONFIG — measured on TC3.1.4024: every request
-	// to 851 came back with AMS ErrorCode 6 (target port not found), while 10000
-	// answered ADSState=15 (CONFIG). So it is the only place to ask what state the
-	// system is actually in.
+	// PortSystemService is the TwinCAT system service. It stays up in CONFIG while runtime ports
+	// answer AMS error 6, so it is the only place to ask the system's actual state.
 	PortSystemService Port = 10000
 )
 
@@ -567,14 +560,9 @@ func (rc ReturnCode) Error() string {
 	return rc.String()
 }
 
-// ADST_ data type IDs from the ADS protocol (ADSDATATYPEID enum).
-// The PLC sends these numeric codes in symbolEntry.DataType to identify
-// the base type of a variable. Works on both TwinCAT 2 and TwinCAT 3.
-// Source: Beckhoff TC2_Utilities ADSDATATYPEID
-// ADSDataType identifies a primitive IEC 61131-3 data type by the numeric
-// code Beckhoff publishes in symbolEntry.DataType. Works on both TwinCAT 2
-// and TwinCAT 3. The companion ADSTBigType code is the catch-all for
-// composite types (structs, enums, type aliases, arrays).
+// ADSDataType is the ADST_ data type ID (ADSDATATYPEID) the PLC sends in symbolEntry.DataType for
+// a variable's base type, on TwinCAT 2 and 3. ADSTBigType is the catch-all for composite types
+// (structs, enums, type aliases, arrays).
 type ADSDataType uint32
 
 const (
@@ -592,19 +580,13 @@ const (
 	ADSTString  ADSDataType = 30 // STRING
 	ADSTWString ADSDataType = 31 // WSTRING
 	ADSTBool    ADSDataType = 33 // BOOL
-	// ADSTBigType is the PLC's catch-all for composite/user-defined types:
-	// structs, enums, type aliases, arrays. PLC sends this when the leaf does
-	// not have a primitive ADST_ code (e.g. TC2 always reports enums this way;
-	// TC3 sometimes reports the underlying primitive but falls back to BIGTYPE
-	// for opaque types). Structs are caught earlier by the parse path's
-	// Children branch, so a symbol reaching inferBaseType with BIGTYPE + a
-	// 1/2/4/8 byte size is enum-like — safe to interpret as signed integer.
+	// ADSTBigType: catch-all for composite/user-defined types (TC2 always reports enums so, TC3 opaque
+	// types). Structs are caught earlier by Children, so BIGTYPE with 1/2/4/8 bytes is enum-like.
 	ADSTBigType ADSDataType = 65
 )
 
-// adsTypeToString maps an ADST_ numeric type code to the corresponding
-// IEC 61131-3 type name used in the parse switch statement.
-// Returns "" for unknown or composite types.
+// adsTypeToString maps an ADST_ code to the IEC 61131-3 name used in the parse switch; "" for
+// unknown or composite types.
 func adsTypeToString(code ADSDataType) string {
 	switch code {
 	case ADSTBool:
@@ -638,11 +620,8 @@ func adsTypeToString(code ADSDataType) string {
 	}
 }
 
-// adsTypeWidth returns the fixed width in bytes of a scalar ADST_ code, or 0
-// when the width is not fixed (STRING/WSTRING) or the code is not scalar.
-// Used to tell an aggregate apart from a scalar: an array reports its element's
-// ADST_ code alongside the whole array's length, so a symbol whose length
-// disagrees with its base type's width is not the scalar the code claims.
+// adsTypeWidth returns a scalar ADST_ code's fixed byte width, or 0 (STRING/WSTRING, non-scalar).
+// An array reports its element's code with the whole length, so a length mismatch means not scalar.
 func adsTypeWidth(code ADSDataType) uint32 {
 	switch code {
 	case ADSTBool, ADSTInt8, ADSTUint8:
@@ -692,21 +671,16 @@ func isDeviceVerdict(err error) bool {
 type SymbolVersionStrategy uint8
 
 const (
-	// SymbolVersionAutoReload is the default. On detection of an online
-	// change, the Session re-runs symbol discovery and resubscribes
-	// notifications. Bounded by WithMaxSymbolVersionReloadAttempts within
-	// a sliding window (default 3 attempts / 60s).
+	// SymbolVersionAutoReload is the default: on online change, re-run symbol discovery and
+	// resubscribe, bounded by WithMaxSymbolVersionReloadAttempts per window (default 3 / 60s).
 	SymbolVersionAutoReload SymbolVersionStrategy = iota
 
-	// SymbolVersionClose terminates the Session on detection. The
-	// OnDisconnect callback fires and Session.Close() is invoked. The
-	// caller decides reconnect timing.
+	// SymbolVersionClose terminates the Session on detection: OnDisconnect fires and Session.Close()
+	// is invoked; the caller decides reconnect timing.
 	SymbolVersionClose
 
-	// SymbolVersionIgnore surfaces the PLC error verbatim and flags the next sample
-	// on surviving handles Stale, once. Removed symbols go SILENT instead -- no
-	// terminal Update for a dead handle, so use WithOnSymbolVersionChanged to see
-	// removals.
+	// SymbolVersionIgnore surfaces the PLC error verbatim and flags the next sample on surviving
+	// handles Stale, once. Removed symbols go SILENT; use WithOnSymbolVersionChanged to see them.
 	SymbolVersionIgnore
 )
 
@@ -739,23 +713,16 @@ const (
 	ReasonInvalidSize          Reason = "invalid-size"
 	ReasonReloadCapExhausted   Reason = "reload-cap-exhausted"
 	ReasonReloadInProgress     Reason = "reload-in-progress"
-	// ReasonHeartbeatSilent is delivered when the internal heartbeat has gone
-	// silent and the session is NOT re-subscribing because the caller chose
-	// WithHeartbeatRecovery(HeartbeatRecoveryObserve). It is the only signal that
-	// mode produces, and it means this session's subscriptions are dead until the
-	// consumer rebuilds it.
+	// ReasonHeartbeatSilent is delivered when the heartbeat is silent and the session is NOT
+	// re-subscribing (HeartbeatRecoveryObserve): subscriptions are dead until the session is rebuilt.
 	ReasonHeartbeatSilent Reason = "heartbeat-silent"
-	// ReasonOnlineChange marks every sample between a reported online change and
-	// the end of the check of the symbols in use: it may be decoded with a type
-	// the change replaced.
+	// ReasonOnlineChange marks samples between a reported online change and the end of the symbol
+	// check; they may be decoded with a type the change replaced.
 	ReasonOnlineChange Reason = "online-change"
 )
 
-// detectStaleCache classifies a PLC return code against the R-CACHE-009
-// detection set. Returns (true, reason) for codes that signal cache
-// staleness from a PLC online change; (false, "") otherwise.
-//
-// Detection codes verified against Beckhoff InfoSys (TC2 Utilities).
+// detectStaleCache reports whether a PLC return code signals cache staleness from an online change
+// (R-CACHE-009 detection set, verified against Beckhoff InfoSys TC2 Utilities).
 func detectStaleCache(rc ReturnCode) (stale bool, reason Reason) {
 	switch rc {
 	case ReturnCodeDeviceSymbolVersionInvalid: // 0x711 — Beckhoff: "online change. Create a new handle."
@@ -770,6 +737,7 @@ func detectStaleCache(rc ReturnCode) (stale bool, reason Reason) {
 		return true, ReasonNotifyHandleInvalid
 	case ReturnCodeDeviceInvalidSize: // 0x705 — surfaces when cached symbol.Length disagrees with PLC's new size post-online-change (e.g. operator toggle INT↔LREAL)
 		return true, ReasonInvalidSize
+	default:
+		return false, ""
 	}
-	return false, ""
 }

@@ -20,7 +20,7 @@ func testConnOpts() connOpts {
 	return connOpts{
 		autoReconnect: true, maxAttempts: 3, backoff: DefaultBackoffConfig(),
 		cooldown: 30 * time.Second, step: 10 * time.Second, restore: time.Minute,
-		waitRun: 5 * time.Second, closeBudget: 10 * time.Second, liveness: 10 * time.Second,
+		waitRun: 5 * time.Second, closeBudget: 10 * time.Second, activation: 10 * time.Second,
 	}
 }
 
@@ -223,22 +223,23 @@ func TestConn_RuntimeDeferralNotCounted(t *testing.T) {
 	}
 }
 
-// R-NOT-027: two liveness windows without a frame are a dead link.
-func TestConn_FramelessTwiceDrops(t *testing.T) {
+// A check ends on the same connection: back in Ready it reports no reconnect
+// and publishes nothing.
+func TestConn_CheckEndsWithoutAReconnect(t *testing.T) {
 	r := newConnRig(t, testConnOpts())
 	r.toReady()
-	tick := func() {
-		r.now = r.m.timers[connTimerLiveness]
-		r.step(connEvent{Kind: connKindLiveness, Frames: 5})
-	}
-	tick() // frames moved from 0 to 5: alive
-	tick()
-	if r.s != connReady {
-		t.Fatalf("one frameless window dropped the connection: %v", r.s)
-	}
-	tick()
-	if r.s != connBackoff {
-		t.Errorf("two frameless windows: state %v, want Backoff", r.s)
+	for _, kind := range []int{connKindCounter, connKindStale} {
+		r.step(connEvent{Kind: kind})
+		acts := r.ok()
+		if r.s != connReady {
+			t.Fatalf("after the check: state %v, want Ready", r.s)
+		}
+		if e, ok := firstAction[actEmit](acts); ok {
+			t.Errorf("kind %d: the check ended with %v", kind, e.Event.Kind)
+		}
+		if p, ok := firstAction[actPublish](acts); ok {
+			t.Errorf("kind %d: the check published %v", kind, p.State)
+		}
 	}
 }
 
@@ -261,13 +262,277 @@ func TestConn_CheckRetriesThenReloadsAll(t *testing.T) {
 			t.Errorf("retry %d due in %v, want %v", i+1, due, want)
 		}
 		chk, _ := firstAction[actCheck](r.fire(connTimerStep, connKindStep))
-		if chk.Full != (i == connCheckRetries) {
-			t.Errorf("check after failure %d: Full=%v", i+1, chk.Full)
+		if full := chk.Mode == checkFull; full != (i == connCheckRetries) {
+			t.Errorf("check after failure %d: mode %v", i+1, chk.Mode)
 		}
 	}
 	acts := r.ok()
-	cmd, _ := firstAction[actSubsCmd](acts)
-	if r.s != connReady || !cmd.Ev.All {
-		t.Errorf("full reload done: state %v, actions %#v; want Ready and subs told all changed", r.s, acts)
+	if _, applied := firstAction[actCheckApplied](acts); r.s != connReady || !applied {
+		t.Errorf("full reload done: state %v, actions %#v; want Ready and the check reported", r.s, acts)
+	}
+}
+
+// A Reconnect by hand on a session never connected retries like any other:
+// only Connect fails on its first error.
+func TestConn_ReconnectByHandRetries(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.step(connEvent{Kind: connKindReconnect, ReqID: 1})
+	r.fail(false)
+	if r.s != connBackoff {
+		t.Errorf("failed dial of a Reconnect: state %v, want Backoff", r.s)
+	}
+}
+
+// Without auto-reconnect, canceling the only Reconnect waiting stops the
+// retries; with it, the session keeps trying.
+func TestConn_CancelledReconnect(t *testing.T) {
+	for _, auto := range []bool{false, true} {
+		o := testConnOpts()
+		o.autoReconnect = auto
+		r := newConnRig(t, o)
+		r.step(connEvent{Kind: connKindReconnect, ReqID: 1})
+		r.fail(false)
+		r.step(connEvent{Kind: connKindCancel, ReqID: 1})
+		want := connDisconnected
+		if auto {
+			want = connBackoff
+		}
+		if r.s != want {
+			t.Errorf("auto-reconnect %v: state after the cancel = %v, want %v", auto, r.s, want)
+		}
+		r.step(connEvent{Kind: connKindCancel, ReqID: 9})
+		if r.s != want {
+			t.Errorf("auto-reconnect %v: a cancel of no waiter moved the state to %v", auto, r.s)
+		}
+	}
+}
+
+// A connection that drops soon after it came up counts as a flap, and the
+// count carries into the next cycle's first wait.
+func TestConn_FlapAccumulatesAcrossCycles(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toReady()
+	waits := make([]time.Duration, 0, 3)
+	for range 3 {
+		r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen, Err: errors.New("reset")})
+		waits = append(waits, r.m.timers[connTimerBackoff].Sub(r.now))
+		r.fire(connTimerBackoff, connKindBackoff)
+		r.ok()
+		r.ok()
+		r.ok()
+		r.step(connEvent{Kind: connKindSubs, Subs: subsConverged})
+		if r.s != connReady {
+			t.Fatalf("cycle did not reach Ready: %v", r.s)
+		}
+	}
+	if r.m.flap < 3 || waits[0] == 0 || waits[2] < waits[0] {
+		t.Errorf("flap count %d, first waits %v; want a growing count and wait", r.m.flap, waits)
+	}
+}
+
+// Connect succeeds against a runtime out of RUN: it neither waits for RUN nor
+// for paused subscriptions.
+func TestConn_FirstConnectReadyOutOfRun(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.step(connEvent{Kind: connKindConnect, ReqID: 1})
+	r.ok()
+	r.step(connEvent{Kind: connKindRuntime, Runtime: rtNotServing})
+	r.ok()
+	r.ok()
+	if r.s != connRestoring {
+		t.Fatalf("Connect out of RUN went to %v, want Restoring", r.s)
+	}
+	acts := r.step(connEvent{Kind: connKindSubs, Subs: subsPaused})
+	if rep, ok := replyFor(acts, 1); r.s != connReady || !ok || rep.Err != nil {
+		t.Errorf("state %v, reply %v (%v); want Ready and nil", r.s, rep.Err, ok)
+	}
+}
+
+// During Connect a drop is left to the step, which names the likely cause.
+func TestConn_FirstConnectDropLeftToTheStep(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.step(connEvent{Kind: connKindConnect, ReqID: 1})
+	r.ok()
+	r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen, Err: errors.New("reset")})
+	if r.s != connRouting {
+		t.Fatalf("drop during Connect moved the table to %v, want Routing", r.s)
+	}
+	stepErr := errors.New("route not served")
+	acts := r.step(connEvent{Kind: connKindStepFail, Gen: r.m.gen, Err: stepErr})
+	if rep, ok := replyFor(acts, 1); r.s != connDisconnected || !ok || !errors.Is(rep.Err, stepErr) {
+		t.Errorf("state %v, reply %v; want Disconnected and the step's error", r.s, rep.Err)
+	}
+}
+
+// A cancelled Connect stops, auto-reconnect or not: there is no session yet
+// to keep alive.
+func TestConn_CancelledConnectStops(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.step(connEvent{Kind: connKindConnect, ReqID: 1})
+	r.step(connEvent{Kind: connKindCancel, ReqID: 1})
+	if r.s != connDisconnected {
+		t.Errorf("state after a cancelled Connect = %v, want Disconnected", r.s)
+	}
+}
+
+// A reconnect's own fresh connection dropping is that reconnect's failure:
+// it stays Reconnecting and tries again.
+func TestConn_DropDuringReconnectRetries(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toReady()
+	r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen, Err: errors.New("reset")})
+	r.fire(connTimerBackoff, connKindBackoff)
+	r.ok()
+	acts := r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen, Err: errors.New("reset again")})
+	if r.s != connBackoff {
+		t.Fatalf("drop during the reconnect's route: state %v, want Backoff", r.s)
+	}
+	if p, ok := firstAction[actPublish](acts); !ok || p.State != SessionStateReconnecting {
+		t.Errorf("published %v, want Reconnecting", p.State)
+	}
+}
+
+// --- route redials (plan 2.3: only the table dials) ---
+
+// toRouting connects and lets the dial succeed.
+func (r *connRig) toRouting() {
+	r.t.Helper()
+	r.step(connEvent{Kind: connKindConnect, ReqID: 1})
+	r.ok()
+	if r.s != connRouting {
+		r.t.Fatalf("after the dial: state %v, want Routing", r.s)
+	}
+}
+
+func (r *connRig) askRedial(phase routePhase, free bool) []action {
+	rd := &routeRedial{Phase: phase, Since: r.now, Free: free, Err: errors.New("EOF")}
+	return r.step(connEvent{Kind: connKindStepFail, Gen: r.m.gen, Err: rd, Redial: rd})
+}
+
+// A route step that asks for a fresh connection gets one from the table: close, wait,
+// dial the socket only, then the route step resumes its window.
+func TestConn_RouteRedialGoesThroughTheTable(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toRouting()
+	since := r.now
+	acts := r.askRedial(routePhaseActivate, false)
+	if r.s != connRedialing {
+		t.Fatalf("redial asked: state %v, want Redialing", r.s)
+	}
+	if c, ok := firstAction[actCloseClient](acts); !ok || c.First {
+		t.Errorf("Redialing must close the connection and keep the listener: %v", acts)
+	}
+	if due := r.m.timers[connTimerBackoff].Sub(r.now); due != redialBackoff(0) {
+		t.Errorf("first redial waits %v, want %v", due, redialBackoff(0))
+	}
+	dial, _ := firstAction[actDial](r.fire(connTimerBackoff, connKindBackoff))
+	if !dial.Redial || r.m.attempts != 1 {
+		t.Errorf("redial dial = %+v after %d attempts; want the socket only, not a counted attempt", dial, r.m.attempts)
+	}
+	route, _ := firstAction[actRoute](r.ok())
+	if route.Resume.Phase != routePhaseActivate || !route.Resume.Deadline.Equal(since.Add(10*time.Second)) {
+		t.Errorf("route resumes %+v, want the activation window ending %v", route.Resume, since.Add(10*time.Second))
+	}
+}
+
+// Activation redials are capped per window; once spent, the step fails as a route failure.
+func TestConn_RouteActivationRedialsAreCapped(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toRouting()
+	for i := range maxRouteActivationRedials {
+		r.askRedial(routePhaseActivate, false)
+		if r.s != connRedialing {
+			t.Fatalf("redial %d refused: state %v", i+1, r.s)
+		}
+		if due := r.m.timers[connTimerBackoff].Sub(r.now); due != redialBackoff(i) {
+			t.Errorf("redial %d waits %v, want %v", i+1, due, redialBackoff(i))
+		}
+		r.fire(connTimerBackoff, connKindBackoff)
+		r.ok()
+	}
+	r.askRedial(routePhaseActivate, false)
+	if r.s != connDisconnected {
+		t.Fatalf("redial past the cap: state %v, want Disconnected (Connect fails)", r.s)
+	}
+	var e *Error
+	if !errors.As(r.m.lastErr, &e) || e.Code != CodeRouteActivationFailed {
+		t.Errorf("Connect fails with %v, want %s", r.m.lastErr, CodeRouteActivationFailed)
+	}
+}
+
+// Probe redials have no count, only the grace: a route the PLC may hold is re-probed on
+// fresh connections until the grace ends.
+func TestConn_RouteProbeRedialsLastTheGrace(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toRouting()
+	start := r.now
+	for r.now.Before(start.Add(routeProbeGrace - time.Second)) {
+		r.askRedial(routePhaseProbe, false)
+		if r.s != connRedialing {
+			t.Fatalf("probe redial at +%v refused", r.now.Sub(start))
+		}
+		r.fire(connTimerBackoff, connKindBackoff)
+		r.ok()
+	}
+	r.now = start.Add(routeProbeGrace)
+	r.askRedial(routePhaseProbe, false)
+	if r.s == connRedialing {
+		t.Error("a probe redial was granted after the grace")
+	}
+}
+
+// The reconnect right after a registration is free: no wait, and the activation window
+// that follows still has all its redials.
+func TestConn_RedialAfterRegistrationIsNotCounted(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toRouting()
+	r.askRedial(routePhaseActivate, true)
+	if due := r.m.timers[connTimerBackoff].Sub(r.now); due != 0 {
+		t.Errorf("the reconnect after a registration waits %v, want 0", due)
+	}
+	r.fire(connTimerBackoff, connKindBackoff)
+	r.ok()
+	for i := range maxRouteActivationRedials {
+		r.askRedial(routePhaseActivate, false)
+		if r.s != connRedialing {
+			t.Fatalf("activation redial %d refused after the free one", i+1)
+		}
+		r.fire(connTimerBackoff, connKindBackoff)
+		r.ok()
+	}
+}
+
+// Close while waiting to redial dials nothing more.
+func TestConn_CloseWhileRedialingDialsNothing(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toRouting()
+	r.askRedial(routePhaseActivate, false)
+	acts := r.step(connEvent{Kind: connKindClose, ReqID: 9})
+	if r.s != connClosing {
+		t.Fatalf("Close while Redialing: state %v, want Closing", r.s)
+	}
+	if _, armed := r.m.timers[connTimerBackoff]; armed {
+		t.Error("the redial timer is still armed after Close")
+	}
+	if _, ok := firstAction[actDial](acts); ok {
+		t.Error("Close while Redialing dialed")
+	}
+}
+
+// On the way back (not Connect) a spent window is an ordinary failed attempt: back off.
+func TestConn_RouteRedialsSpentOnReconnectBacksOff(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toReady()
+	r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen})
+	r.fire(connTimerBackoff, connKindBackoff)
+	r.ok() // dial
+	for range maxRouteActivationRedials {
+		r.askRedial(routePhaseActivate, false)
+		r.fire(connTimerBackoff, connKindBackoff)
+		r.ok()
+	}
+	r.askRedial(routePhaseActivate, false)
+	if r.s != connBackoff {
+		t.Errorf("spent window on a reconnect: state %v, want Backoff", r.s)
 	}
 }

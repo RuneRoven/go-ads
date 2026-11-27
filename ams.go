@@ -15,19 +15,9 @@ type amsTCPHeader struct {
 	Length   uint32
 }
 
-// AMSHeader is the 32-byte ADS frame header (per Beckhoff AMS/ADS spec).
-// Wire layout (little-endian):
-//
-//	offset 0  Target NetID(6) + Port(2)       = AMSAddress
-//	offset 8  Source NetID(6) + Port(2)       = AMSAddress
-//	offset 16 CommandID (2)
-//	offset 18 State flags (2)
-//	offset 20 Data length (4) — payload bytes following this header
-//	offset 24 ErrorCode (4)
-//	offset 28 InvokeID (4)
-//
-// Exported so router and proxy implementations can parse, mutate and re-encode
-// frames without touching the Client RPC plumbing.
+// AMSHeader is the 32-byte little-endian ADS frame header: Target@0 and Source@8 (NetID 6 +
+// Port 2), CommandID@16, State flags@18, Data length@20 (payload after the header), ErrorCode@24,
+// InvokeID@28. Exported so routers and proxies can parse and re-encode frames.
 type AMSHeader struct {
 	Target    AMSAddress
 	Source    AMSAddress
@@ -41,22 +31,13 @@ type AMSHeader struct {
 // AMSHeaderSize is the on-wire size of an AMSHeader in bytes.
 const AMSHeaderSize = 32
 
-// MaxAMSPayloadSize is a sanity bound on the Length field of a parsed
-// AMSHeader. The Beckhoff ADS protocol does not define a hard ceiling but
-// real-world frames stay under ~16MB (SumRead with thousands of items is
-// the typical upper bound). 32MB is a defensive cap that rejects corrupt
-// or hostile frames before they cause downstream slice-bounds panics in
-// the documented "b[AMSHeaderSize : AMSHeaderSize+h.Length]" pattern.
+// MaxAMSPayloadSize bounds a parsed AMSHeader Length. ADS defines no ceiling; this defensive
+// cap rejects corrupt or hostile frames before they cause slice-bounds panics downstream.
 const MaxAMSPayloadSize = 32 * 1024 * 1024 // 32 MiB
 
-// ParseAMSHeader decodes a 32-byte AMS header from the front of b. The
-// caller is responsible for stripping any preceding 6-byte AMS-over-TCP
-// length prefix. Returns an error if b is shorter than AMSHeaderSize or
-// if the decoded payload Length field exceeds MaxAMSPayloadSize (the
-// latter catches corrupt/hostile frames that would otherwise panic the
-// caller's "b[AMSHeaderSize : AMSHeaderSize+h.Length]" extraction).
-// The payload (Length bytes) follows directly after the header in b;
-// callers extract it as b[AMSHeaderSize : AMSHeaderSize+int(h.Length)].
+// ParseAMSHeader decodes the AMS header at the front of b; the caller strips any 6-byte
+// AMS-over-TCP length prefix. Errors if b is shorter than AMSHeaderSize or Length exceeds
+// MaxAMSPayloadSize. The payload is b[AMSHeaderSize : AMSHeaderSize+int(h.Length)].
 func ParseAMSHeader(b []byte) (AMSHeader, error) {
 	var h AMSHeader
 	if len(b) < AMSHeaderSize {
@@ -132,14 +113,11 @@ func (c *Client) encode(command CommandID, data []byte, invokeID uint32) ([]byte
 	return c.encodeTo(c.target, command, data, invokeID)
 }
 
-// encodeTo is encode addressed to an explicit target. Requests to a different AMS
-// port on the same device (the system service, say) travel over this same
-// connection: the AMS header carries the port, and the router allows only one TCP
-// connection per remote IP, so opening a second one is not an option.
+// encodeTo is encode addressed to an explicit target. Other AMS ports on the device share
+// this connection: the router allows only one TCP connection per remote IP.
 func (c *Client) encodeTo(target AMSAddress, command CommandID, data []byte, invokeID uint32) ([]byte, error) {
-	// Snapshot source under lock: setSource replaces it after a local-mode
-	// handshake, which can land while requests are already in flight. target is set
-	// at construction and never mutated after that.
+	// Snapshot source under lock: setSource replaces it after a local-mode handshake,
+	// possibly mid-flight. target is never mutated after construction.
 	c.tx.connMu.Lock()
 	source := c.source
 	c.tx.connMu.Unlock()

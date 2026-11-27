@@ -19,9 +19,8 @@ type connDefaults struct {
 	routeName string // route name registered on PLC
 }
 
-// setupConnectionWithDefaults creates a PLC connection using env vars with
-// provided fallbacks. extra SessionOptions are appended last, so a test can
-// override anything derived from the environment (e.g. WithLogger).
+// setupConnectionWithDefaults connects to a PLC from env vars with fallbacks; extra
+// SessionOptions go last, so a test can override env-derived settings.
 func setupConnectionWithDefaults(t *testing.T, d connDefaults, extra ...SessionOption) *Session {
 	t.Helper()
 
@@ -39,33 +38,24 @@ func setupConnectionWithDefaults(t *testing.T, d connDefaults, extra ...SessionO
 	if hostIP != "" {
 		opts = append(opts, WithHostIP(hostIP))
 	}
-	// ADS_LOCAL_BIND_IP forces the outbound source IP. Needed on a multi-homed
-	// host: with wifi and ethernet on the same subnet the OS picks one by route
-	// metric, so testing the other NIC deliberately means binding to it. Leaving
-	// it unset keeps OS-default routing, which is what production usually wants.
+	// ADS_LOCAL_BIND_IP forces the outbound source IP, needed on a multi-homed host where the OS
+	// picks a NIC by route metric. Unset keeps OS-default routing.
 	if bindIP := os.Getenv("ADS_LOCAL_BIND_IP"); bindIP != "" {
 		opts = append(opts, WithLocalBindIP(bindIP))
 	}
-	// ADS_TEST_DEBUG=1 turns on Debug logging for the session under test. The
-	// reconnect path logs its decisions at Debug, and without them a stall inside a
-	// step is invisible — which cost real time diagnosing one.
+	// ADS_TEST_DEBUG=1 turns on Debug logging for the session; the reconnect path logs its decisions
+	// at Debug, so without it a stall inside a step is invisible.
 	if os.Getenv("ADS_TEST_DEBUG") != "" {
 		opts = append(opts, WithLogger(slog.New(slog.NewTextHandler(os.Stderr,
 			&slog.HandlerOptions{Level: slog.LevelDebug}))))
 	}
 	routeUser := os.Getenv("ADS_ROUTE_USER")
 	routePass := os.Getenv("ADS_ROUTE_PASS")
-	// ADS_SKIP_ROUTE_REGISTER=true → don't pass WithRoute → ensureRoute no-op.
-	// Requires route to be pre-registered on PLC. Used for multi-session tests
-	// where AddRoute UDP would terminate sibling TCP connections.
+	// ADS_SKIP_ROUTE_REGISTER=true → no WithRoute (ensureRoute no-op); the route must be
+	// pre-registered. For multi-session tests where AddRoute UDP would drop sibling TCP connections.
 	skipRouteReg := strings.EqualFold(os.Getenv("ADS_SKIP_ROUTE_REGISTER"), "true")
-	// Resolve effective route name:
-	//   1. ADS_ROUTE_NAME explicit override → use as-is
-	//   2. ADS_HOST_IP set → derive "go-ads-<ip>" so each source IP creates a
-	//      distinct PLC route entry. Avoids the duplicate-name collision
-	//      observed when the same host's IP changes (wifi↔ethernet, DHCP
-	//      lease) and a stale entry blocks new registrations.
-	//   3. Fall back to the connDefaults.routeName supplied by the caller.
+	// Route name: ADS_ROUTE_NAME wins; else ADS_HOST_IP gives "go-ads-<ip>" (a distinct entry per
+	// source IP, so a stale one cannot block registration); else connDefaults.routeName.
 	routeName := d.routeName
 	if envName := os.Getenv("ADS_ROUTE_NAME"); envName != "" {
 		routeName = envName

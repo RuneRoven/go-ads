@@ -8,20 +8,13 @@ import (
 	"time"
 )
 
-// reconnect_test.go — reconnect FSM unit tests.
-//
-// Covers:
-//   - R-RECON-002 (single-flight triggerReconnect)
-//   - R-RECON-008 (Close during in-progress dial — no waitGroup misuse)
-//   - R-RECON-009 (reconnect goroutine exits via reconnectDone)
+// reconnect_test.go — reconnect FSM tests: R-RECON-002 (single-flight triggerReconnect),
+// R-RECON-008 (Close during dial), R-RECON-009 (reconnect goroutine exits via reconnectDone).
 
-// newReconnectTestSession returns a synthetic Session with autoReconnect
-// disabled (so triggerReconnect doesn't actually launch Reconnect against
-// a non-existent transport). FSM is left in Constructed and the caller
-// drives it to Connected before triggering.
+// newReconnectTestSession returns a synthetic Session with autoReconnect off, so triggerReconnect
+// launches no Reconnect. FSM stays Constructed; the caller drives it to Connected first.
 func newReconnectTestSession() *Session {
 	return &Session{
-		tx:            &transport{},
 		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
@@ -32,65 +25,14 @@ func newReconnectTestSession() *Session {
 	}
 }
 
-// TestTriggerReconnect_SingleFlight asserts that 50 concurrent
-// triggerReconnect calls on a Connected Session result in exactly one
-// disconnect-callback fire (the first detector wins via CAS) and exactly
-// one Disconnected transition.
-//
-// With autoReconnect=false the production code does not launch a
-// Reconnect goroutine — that's where the test diverges from R-RECON-002
-// strict (which counts goroutine launches). The CAS gate inside
-// triggerReconnect is the single-flight contract; we observe its visible
-// effect: callback fired once.
-//
-// Validates: R-RECON-002 (single-flight triggerReconnect).
-func TestTriggerReconnect_SingleFlight(t *testing.T) {
-	var fires atomic.Int32
-	sess := newReconnectTestSession()
-	sess.onDisconnect = func() { fires.Add(1) }
-	sess.lifecycle.state.transitionTo(SessionStateConnecting)
-	sess.lifecycle.state.transitionTo(SessionStateConnected)
-
-	const N = 50
-	var startWG sync.WaitGroup
-	startWG.Add(N)
-	var done sync.WaitGroup
-	done.Add(N)
-	for i := 0; i < N; i++ {
-		go func() {
-			defer done.Done()
-			startWG.Done()
-			sess.triggerReconnect()
-		}()
-	}
-	startWG.Wait()
-	done.Wait()
-	// Allow any goroutine-scheduled disconnect callback to actually run.
-	time.Sleep(50 * time.Millisecond)
-
-	if got := fires.Load(); got != 1 {
-		t.Errorf("disconnect callback fired %d times, want exactly 1 (single-flight CAS)", got)
-	}
-	// State must have transitioned exactly once: now Disconnected.
-	if state := sess.lifecycle.state.load(); state != SessionStateDisconnected {
-		t.Errorf("state = %v, want Disconnected", state)
-	}
-}
-
-// TestReconnect_GoroutineExitsViaReconnectDone manually launches an
-// abbreviated reconnect-shaped goroutine that closes lifecycle.reconnectDone
-// on exit. Asserts subsequent waiters unblock.
-//
-// The full Reconnect path requires a live transport; we exercise the
-// single contract that R-RECON-009 cares about: the channel SHALL close
-// on goroutine exit. The production Reconnect uses defer close(); we
-// verify the same pattern works as a black-box invariant.
-//
+// TestReconnect_GoroutineExitsViaReconnectDone launches an abbreviated reconnect-shaped goroutine
+// that closes lifecycle.reconnectDone on exit and asserts waiters unblock. The full path needs
+// a live transport; this pins the close-on-exit contract production gets from defer close().
 // Validates: R-RECON-009 (reconnect goroutine exits via reconnectDone).
 func TestReconnect_GoroutineExitsViaReconnectDone(t *testing.T) {
 	sess := newReconnectTestSession()
-	sess.lifecycle.state.transitionTo(SessionStateConnecting)
-	sess.lifecycle.state.transitionTo(SessionStateConnected)
+	sess.lifecycle.state.set(SessionStateConnecting)
+	sess.lifecycle.state.set(SessionStateConnected)
 
 	// Simulate the production Reconnect entry: create reconnectDone,
 	// run a "reconnect" body that returns, then close on defer.
@@ -136,22 +78,14 @@ func TestReconnect_GoroutineExitsViaReconnectDone(t *testing.T) {
 	}
 }
 
-// TestReconnect_CloseDuringDial_NoWaitGroupMisuse exercises the
-// Close-during-Reconnect race window. We synthesize a Session, set the
-// FSM to Connected, then concurrently:
-//   - Goroutine A: drives the FSM through Disconnected → Reconnecting,
-//     allocates reconnectDone, does NOT add to waitGroup, then closes
-//     reconnectDone (mimicking the failed-dial defer path).
-//   - Goroutine B: calls Close, which should cleanly observe the
-//     closed reconnectDone and proceed to wait on the waitGroup.
-//
-// Race-detector clean + no panic = pass.
-//
+// TestReconnect_CloseDuringDial_NoWaitGroupMisuse races Close against a failed-dial Reconnect.
+// A drives Disconnected -> Reconnecting, allocates reconnectDone without adding to waitGroup,
+// then closes it; B does the Close-equivalent and must observe it. Race-clean, no panic = pass.
 // Validates: R-RECON-008 (Close during dial — race-detector clean).
 func TestReconnect_CloseDuringDial_NoWaitGroupMisuse(t *testing.T) {
 	sess := newReconnectTestSession()
-	sess.lifecycle.state.transitionTo(SessionStateConnecting)
-	sess.lifecycle.state.transitionTo(SessionStateConnected)
+	sess.lifecycle.state.set(SessionStateConnecting)
+	sess.lifecycle.state.set(SessionStateConnected)
 
 	// Allocate the reconnectDone channel as triggerReconnect would.
 	sess.lifecycle.reconnectMu.Lock()
@@ -170,12 +104,9 @@ func TestReconnect_CloseDuringDial_NoWaitGroupMisuse(t *testing.T) {
 		sess.lifecycle.reconnectMu.Unlock()
 	}()
 
-	// Goroutine B: drive Close-equivalent: transition to Closed, wait
-	// on reconnectDone. We avoid the real Close() because it walks the
-	// cache and calls Client methods that need a live transport.
-	if _, ok := sess.lifecycle.state.transitionToOnce(SessionStateClosed); !ok {
-		t.Fatal("could not transition to Closed")
-	}
+	// Goroutine B: Close-equivalent (transition to Closed, wait on reconnectDone); real Close() walks
+	// the cache and calls Client methods that need a live transport.
+	sess.lifecycle.state.set(SessionStateClosed)
 	close(sess.lifecycle.closedCh)
 	sess.lifecycle.reconnectMu.Lock()
 	ch := sess.lifecycle.reconnectDone
@@ -192,27 +123,16 @@ func TestReconnect_CloseDuringDial_NoWaitGroupMisuse(t *testing.T) {
 	sess.lifecycle.waitGroup.Wait()
 }
 
-// TestReconnectExhaustsMaxAttemptsTransitionsToClosed verifies that when
-// Reconnect() exhausts maxReconnectAttempts, the FSM transitions to Closed
-// rather than staying stuck in Reconnecting.
-//
-// A synthetic Session is used so no real TCP dial occurs. The session is
-// pre-wired with an unreachable ip/port so dialAndStart fails immediately,
-// and the lifecycle fields that tearDownAndReset needs are properly initialised.
-//
+// TestReconnectExhaustsMaxAttemptsTransitionsToClosed verifies that exhausting maxReconnectAttempts
+// moves the FSM to Closed instead of leaving it stuck in Reconnecting. A synthetic Session with an
+// unreachable ip/port makes dialAndStart fail at once, with tearDownAndReset's fields initialized.
 // Validates: max-attempts exhaustion → FSM Closed (not stuck Reconnecting).
 func TestReconnectExhaustsMaxAttemptsTransitionsToClosed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	sess := &Session{
-		ip:   "127.0.0.1",
-		port: 1, // port 1 is always refused on loopback — instant TCP RST
-		tx: &transport{
-			sendChannel:    make(chan []byte),
-			systemResponse: make(chan []byte, 1),
-			recvQueue:      make(chan []byte, recvQueueSize),
-			activeRequests: map[uint32]chan amsReply{},
-		},
+		ip:            "127.0.0.1",
+		port:          1, // port 1 is always refused on loopback — instant TCP RST
 		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
@@ -235,10 +155,10 @@ func TestReconnectExhaustsMaxAttemptsTransitionsToClosed(t *testing.T) {
 		requestTimeout: 200 * time.Millisecond,
 	}
 	// Drive FSM to Disconnected so Reconnect() can transition to Reconnecting.
-	sess.lifecycle.state.transitionTo(SessionStateConstructed)
-	sess.lifecycle.state.transitionTo(SessionStateConnecting)
-	sess.lifecycle.state.transitionTo(SessionStateConnected)
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateConstructed)
+	sess.lifecycle.state.set(SessionStateConnecting)
+	sess.lifecycle.state.set(SessionStateConnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 
 	reconnErr := sess.Reconnect(context.Background())
 	if reconnErr == nil {
@@ -259,27 +179,17 @@ func TestReconnectExhaustsMaxAttemptsTransitionsToClosed(t *testing.T) {
 	}
 }
 
-// TestReconnectExhaustConcurrentClose_NoPanic drives the exhaustion path
-// while a second goroutine concurrently calls into the markClosed/transition
-// pair. With closedOnce sync.Once gating close(closedCh), both racers can
-// claim the FSM transition without double-close panic. Without the guard,
-// "panic: close of closed channel" was possible whenever Close ran between
-// exhaustion's transitionToOnce and its raw close(closedCh).
-//
-// Validates: closedOnce guard introduced in Phase 1.1 Group B.
+// TestReconnectExhaustConcurrentClose_NoPanic runs the exhaustion path against a concurrent
+// markClosed/transition pair; closedOnce gates close(closedCh) so both racers can claim the
+// transition without a double-close panic.
+// Validates: the closedOnce guard on close(closedCh).
 func TestReconnectExhaustConcurrentClose_NoPanic(t *testing.T) {
 	for iter := 0; iter < 20; iter++ {
 		ctx, cancel := context.WithCancel(context.Background())
 
 		sess := &Session{
-			ip:   "127.0.0.1",
-			port: 1, // refused on loopback
-			tx: &transport{
-				sendChannel:    make(chan []byte),
-				systemResponse: make(chan []byte, 1),
-				recvQueue:      make(chan []byte, recvQueueSize),
-				activeRequests: map[uint32]chan amsReply{},
-			},
+			ip:            "127.0.0.1",
+			port:          1, // refused on loopback
 			notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 			cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 			logger:        getDefaultLogger(),
@@ -301,16 +211,13 @@ func TestReconnectExhaustConcurrentClose_NoPanic(t *testing.T) {
 			},
 			requestTimeout: 200 * time.Millisecond,
 		}
-		sess.lifecycle.state.transitionTo(SessionStateConstructed)
-		sess.lifecycle.state.transitionTo(SessionStateConnecting)
-		sess.lifecycle.state.transitionTo(SessionStateConnected)
-		sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+		sess.lifecycle.state.set(SessionStateConstructed)
+		sess.lifecycle.state.set(SessionStateConnecting)
+		sess.lifecycle.state.set(SessionStateConnected)
+		sess.lifecycle.state.set(SessionStateDisconnected)
 
-		// Race the exhaustion loop with a concurrent markClosed call. We test
-		// markClosed directly rather than full Close() because Close()'s
-		// reconnectDone wait would block this test on the goroutine we just
-		// spawned. markClosed exercises the sync.Once guard, which is the
-		// invariant under test.
+		// Race exhaustion against markClosed directly, not Close(): Close's reconnectDone wait would
+		// block on the goroutine just spawned. markClosed exercises the sync.Once guard under test.
 		var wg sync.WaitGroup
 		wg.Add(2)
 		go func() {
@@ -323,9 +230,9 @@ func TestReconnectExhaustConcurrentClose_NoPanic(t *testing.T) {
 			for i := 0; i < 5; i++ {
 				time.Sleep(time.Microsecond)
 			}
-			// transitionToOnce(Closed) may race with reconnect exhaustion;
-			// markClosed is idempotent either way.
-			sess.lifecycle.state.transitionToOnce(SessionStateClosed)
+			// Closed may race with reconnect exhaustion; markClosed is
+			// idempotent either way.
+			sess.lifecycle.state.set(SessionStateClosed)
 			sess.markClosed()
 		}()
 		wg.Wait()
@@ -342,94 +249,16 @@ func TestReconnectExhaustConcurrentClose_NoPanic(t *testing.T) {
 	}
 }
 
-// TestReconnect_FlapDetection_AccumulatesAcrossCycles exercises the cross-
-// cycle flap counter introduced in v2.1. A PLC that disconnects shortly
-// after each Connect should accumulate flapCount across Reconnect cycles,
-// not just within a single cycle's retry loop.
-//
-// Validates the flap-counter field lives on sessionLifecycle and the
-// flapWindow gating in Reconnect produces a sub-Connected→sub-Connected
-// counter increment.
-func TestReconnect_FlapDetection_AccumulatesAcrossCycles(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sess := &Session{
-		ip:   "127.0.0.1",
-		port: 1, // refused on loopback
-		tx: &transport{
-			sendChannel:    make(chan []byte),
-			systemResponse: make(chan []byte, 1),
-			recvQueue:      make(chan []byte, recvQueueSize),
-			activeRequests: map[uint32]chan amsReply{},
-		},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
-		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
-		logger:        getDefaultLogger(),
-		lifecycle: &sessionLifecycle{
-			closedCh:             make(chan struct{}),
-			autoReconnect:        false,
-			maxReconnectAttempts: 1, // exhaust quickly
-			backoffConfig: BackoffConfig{
-				InitialInterval: 1 * time.Millisecond,
-				InitialAttempts: 10,
-				MidInterval:     1 * time.Millisecond,
-				MidAttempts:     10,
-				SlowInterval:    1 * time.Millisecond,
-				SlowAttempts:    10,
-				MaxInterval:     1 * time.Millisecond,
-			},
-			ctx:      ctx,
-			shutdown: cancel,
-		},
-		requestTimeout: 200 * time.Millisecond,
-	}
-	sess.lifecycle.state.transitionTo(SessionStateConstructed)
-	sess.lifecycle.state.transitionTo(SessionStateConnecting)
-	sess.lifecycle.state.transitionTo(SessionStateConnected)
-	// Pretend we just had a successful connect that immediately dropped.
-	sess.lifecycle.flapMu.Lock()
-	sess.lifecycle.lastConnectedAt = time.Now()
-	sess.lifecycle.lastConnectedAt = sess.lifecycle.lastConnectedAt.Add(-50 * time.Millisecond) // within flapWindow
-	sess.lifecycle.lastConnectedAt = time.Now().Add(-50 * time.Millisecond)
-	sess.lifecycle.flapMu.Unlock()
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
-
-	if err := sess.Reconnect(context.Background()); err == nil {
-		t.Fatal("expected Reconnect to fail (port refused)")
-	}
-
-	sess.lifecycle.flapMu.Lock()
-	gotCount := sess.lifecycle.flapCount
-	sess.lifecycle.flapMu.Unlock()
-	if gotCount < 1 {
-		t.Errorf("flapCount = %d after a within-flapWindow Reconnect, want >= 1", gotCount)
-	}
-}
-
-// TestReconnect_WipesActiveNotificationsBeforeRetryLoop verifies Fix 3 of the
-// v2.2.1 PLC-flood patch: Reconnect must capture the pre-reconnect handle
-// list and wipe activeNotifications atomically before entering the retry
-// loop, so a later successful dialAndStart can issue a bestEffortDelete
-// against the saved handles (preventing TwinCAT AMS router handle-table
-// accumulation across reconnect cycles).
-//
-// This test uses the refused-port session to force Reconnect into the
-// exhaustion path; we only assert that the wipe ran. Full delete-RPC
-// integration is exercised via hardware tests (TestIntegrationReconnect on
-// TC3/TC2) where a real PLC accepts the SumDelete on the reconnected socket.
+// TestReconnect_WipesActiveNotificationsBeforeRetryLoop: Reconnect must capture the old handle
+// list and wipe activeNotifications before the retry loop, so a later dialAndStart can
+// bestEffortDelete the saved handles (stops router handle-table growth). Uses the refused-port
+// session and asserts only the wipe; the delete RPC is covered by TestIntegrationReconnect.
 func TestReconnect_WipesActiveNotificationsBeforeRetryLoop(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	sess := &Session{
-		ip:   "127.0.0.1",
-		port: 1, // refused on loopback — Reconnect exhausts attempts
-		tx: &transport{
-			sendChannel:    make(chan []byte),
-			systemResponse: make(chan []byte, 1),
-			recvQueue:      make(chan []byte, recvQueueSize),
-			activeRequests: map[uint32]chan amsReply{},
-		},
+		ip:            "127.0.0.1",
+		port:          1, // refused on loopback — Reconnect exhausts attempts
 		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
@@ -451,10 +280,10 @@ func TestReconnect_WipesActiveNotificationsBeforeRetryLoop(t *testing.T) {
 		},
 		requestTimeout: 200 * time.Millisecond,
 	}
-	sess.lifecycle.state.transitionTo(SessionStateConstructed)
-	sess.lifecycle.state.transitionTo(SessionStateConnecting)
-	sess.lifecycle.state.transitionTo(SessionStateConnected)
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateConstructed)
+	sess.lifecycle.state.set(SessionStateConnecting)
+	sess.lifecycle.state.set(SessionStateConnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 
 	// Stage pre-reconnect handles. Fix 3's snapshot+wipe must capture these
 	// before the retry loop starts.
@@ -470,5 +299,33 @@ func TestReconnect_WipesActiveNotificationsBeforeRetryLoop(t *testing.T) {
 	sess.notifications.lock.Unlock()
 	if postLen != 0 {
 		t.Errorf("activeNotifications len = %d post-Reconnect, want 0 (Fix 3 must wipe under same lock as snapshot)", postLen)
+	}
+}
+
+// Concurrent reports of one drop (the read loop and the send loop both see it)
+// tell the caller once and reconnect once.
+func TestDrop_ConcurrentReportsFireOnce(t *testing.T) {
+	srv := startPipeServer(t)
+	startLivePLC(t, srv, "MAIN.a")
+	var downs atomic.Int32
+	sess := pipeSession(t, srv, WithOnDisconnect(func() { downs.Add(1) }))
+	defer sess.Close()
+	if err := sess.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	c, gen := sess.client.Load(), sess.dialGen.Load()
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Add(1)
+		go func() { defer wg.Done(); sess.dropped(c, gen) }()
+	}
+	wg.Wait()
+	deadline := time.Now().Add(5 * time.Second)
+	for sess.lifecycle.state.load() != SessionStateDisconnected && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := downs.Load(); n != 1 {
+		t.Errorf("onDisconnect fired %d times for one drop, want 1", n)
 	}
 }

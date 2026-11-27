@@ -14,41 +14,22 @@ import (
 	"time"
 )
 
-// manual_reconnect_integration_test.go — recovery against real hardware, with a
-// human doing the disruption.
-//
-// Everything else in the suite fakes the disruption: a stub drops a socket, a
-// test cancels a context. None of that reproduces what the PLC actually does when
-// it reboots (route table possibly empty, handles gone, symbol version changed),
-// when its runtime restarts (transport survives, symbols change underneath), or
-// when the cable is pulled (transport dies, PLC state untouched). Those three
-// differ in which recovery path runs, so they are three separate runs.
-//
-// Gated on ADS_MANUAL_RESTART so an unattended suite never blocks. No keypress is
-// needed: the test watches the update stream, so it detects the disruption and the
-// recovery on its own. Run it, do the thing, watch the timeline.
-//
-//	set -a; . ./.env.integration.70; set +a
-//	ADS_MANUAL_RESTART=powercycle go test -tags integration -v \
-//	    -timeout 20m -run TestManualRestartRecovery .
-//
-// ADS_MANUAL_RESTART selects the scenario and only changes what it prints and how
-// long it waits — the assertions are the same, because the library's promise is
-// the same in all three cases.
+// manual_reconnect_integration_test.go — recovery on real hardware; a human does the disruption.
+// Reboot, runtime restart and cable pull run different recovery paths, so three runs.
 
-// Defaults are sized for a human plus a booting PLC. Each is overridable so the
-// harness itself can be smoke-tested in seconds (ADS_MANUAL_PROOF=2s
-// ADS_MANUAL_DISRUPT_WAIT=10s ADS_MANUAL_RECOVERY=20s) without editing the file.
+// Gated on ADS_MANUAL_RESTART (powercycle | runtime | cable) so unattended runs never block.
+// Only prompts and waits differ per scenario; assertions are identical. Source .env.integration.*.
+
+//	ADS_MANUAL_RESTART=powercycle go test -tags integration -timeout 20m -run TestManualRestart .
+
+// Defaults suit a human plus a booting PLC; override to smoke-test in seconds, e.g.
+// ADS_MANUAL_PROOF=2s ADS_MANUAL_DISRUPT_WAIT=10s ADS_MANUAL_RECOVERY=20s.
 var (
 	manualStreamProof   = manualDur("ADS_MANUAL_PROOF", 20*time.Second)       // updates must flow before we disturb anything
 	manualDisruptWait   = manualDur("ADS_MANUAL_DISRUPT_WAIT", 5*time.Minute) // how long to wait for the human
 	manualRecoveryGrace = manualDur("ADS_MANUAL_RECOVERY", 4*time.Minute)     // PLC boot + route + reload + resubscribe
-	// manualMinOutage is how long the stream must stay down before the stop counts
-	// as the disruption under test rather than the device's own flakiness.
-	//
-	// OFF by default, because duration turned out to be the wrong discriminator —
-	// see the long comment at the wait loop. Opt in when a device's own dips are
-	// short enough to be clearly separable from the event you are staging.
+	// manualMinOutage: minimum stream outage that counts as the staged disruption.
+	// OFF by default: duration is the wrong discriminator (see the comment at the wait loop).
 	manualMinOutage = manualDur("ADS_MANUAL_MIN_OUTAGE", 0)
 )
 
@@ -70,19 +51,12 @@ func manualInt(env string, def int) int {
 	return def
 }
 
-// manualSubscriptionCount is how many symbols the manual scenarios subscribe.
-//
-// Three proved too little: a real consumer subscribes tens of tags, and the paths
-// that matter at that size are different ones. Forty puts the re-subscribe through
-// the sum command as a genuine batch, gives the per-config retry accounting
-// something to get wrong, and makes a partial recovery visible — with three
-// symbols, "all of them came back" and "the batch was retried correctly" are the
-// same observation.
+// manualSubscriptionCount: enough symbols that re-subscribe runs as a real sum-command batch and a
+// partial recovery differs from a full one; three symbols could not tell them apart.
 var manualSubscriptionCount = manualInt("ADS_MANUAL_SYMBOLS", 40)
 
-// manualFillerTypes are the data types worth subscribing in bulk: primitives whose
-// samples are small and whose decode is exercised elsewhere. Structs and arrays are
-// skipped so a slow PLC is not asked to push kilobytes per cycle per handle.
+// manualFillerTypes are primitives with small samples and decode tested elsewhere; structs and
+// arrays are skipped so a slow PLC is not asked to push kilobytes per cycle per handle.
 var manualFillerTypes = map[string]bool{
 	"BOOL": true, "BYTE": true, "SINT": true, "USINT": true,
 	"INT": true, "UINT": true, "WORD": true,
@@ -92,13 +66,8 @@ var manualFillerTypes = map[string]bool{
 	"TIME": true, "DATE": true, "DT": true, "TOD": true,
 }
 
-// fillerSymbols picks additional symbols to subscribe, in a stable order so two
-// runs against the same PLC subscribe the same set.
-//
-// They go on ServerCycle rather than ServerOnChange: the recovery phase requires
-// every subscribed symbol to deliver again, and a constant symbol on-change is
-// legitimately silent forever, which would make this test fail for a reason that
-// is not a defect. The env-named symbols stay on-change, so both modes are covered.
+// fillerSymbols picks extra symbols in stable order. They use ServerCycle, not ServerOnChange:
+// a constant on-change symbol is silent forever and would fail the all-deliver recovery check.
 func fillerSymbols(sess *Session, exclude map[string]bool, want int) []string {
 	sess.cache.lock.Lock()
 	candidates := make([]string, 0, len(sess.cache.symbols))
@@ -194,9 +163,8 @@ func TestManualRestartRecovery(t *testing.T) {
 		t.Fatalf("LoadSymbols: %v", err)
 	}
 
-	// Subscribe the env-named symbols on change, then fill up to
-	// manualSubscriptionCount from the symbol table on cycle. Re-subscribe has to
-	// restore all of them, not just the one being watched for liveness.
+	// Subscribe the env-named symbols on change, fill up to manualSubscriptionCount on cycle;
+	// re-subscribe must restore all of them, not just the watched one.
 	names := []string{symbol}
 	for _, key := range []string{"ADS_READ_REAL", "ADS_READ_STRING"} {
 		if v := os.Getenv(key); v != "" && v != symbol {
@@ -262,33 +230,15 @@ func TestManualRestartRecovery(t *testing.T) {
 	fmt.Printf(">>> %s\n", instruction)
 	fmt.Printf(">>> Waiting up to %v for the stream to stop. No keypress needed.\n\n", manualDisruptWait)
 
-	// A stopped stream is not proof the human did anything. Measured on
-	// 192.168.3.224 (TC/RTOS, reachable only via the peer-route fallback): that
-	// device mutes its own notification delivery about five seconds after the
-	// baseline window closes, every single run. The heartbeat watcher notices,
-	// recovers in 5-12s, and the test printed PASS three times in a row while the
-	// operator was still walking to the cabinet — a hardware test passing on the
-	// wrong event, which is worse than one that fails.
-	//
-	// An outage shorter than manualMinOutage is therefore logged and skipped. That
-	// knob is OFF by default, because measuring it proved duration is the WRONG
-	// discriminator, and the failed experiment is worth recording:
-	//
-	// A floor of 20s was calibrated on the two slow-booting devices (.70 32s, .118
-	// 25s) and then threw away a genuine power cycle on .224, which came back in
-	// 16s — inside the floor. On that device the intrinsic dips measured 3s, 5s,
-	// 10s and 12s and the real power cycle measured 16s, so no threshold separates
-	// them reliably.
-	//
-	// What DOES separate them is transport-level evidence, visible in the same
-	// logs: a power-cycled box fails the dial with `i/o timeout` (host not
-	// answering at all), while the mute dip fails it with `connection refused`
-	// (host up, ADS router not listening). If this test is ever made to classify
-	// the disruption itself, probe reachability — do not tune a duration.
-	//
-	// Recovery is verified either way; a rejected outage only means the harness
-	// stops watching, not that the library failed.
-	stoppedAt := time.Now()
+	// A stopped stream does not prove the human acted: some devices mute notifications on their
+	// own, so a PASS could land on the wrong event. Outages under manualMinOutage are skipped.
+
+	// That floor is OFF by default: duration cannot separate a power cycle from an intrinsic dip.
+	// Transport evidence can: power cycle = dial `i/o timeout`, mute dip = `connection refused`.
+
+	// To classify the disruption, probe reachability, do not tune a duration. Recovery is verified
+	// either way; a rejected outage only stops the harness watching.
+	var stoppedAt time.Time
 	disruptDeadline := time.Now().Add(manualDisruptWait)
 	for {
 		remaining := time.Until(disruptDeadline)
@@ -326,15 +276,8 @@ func TestManualRestartRecovery(t *testing.T) {
 	}
 	timeline("updates resumed after %v", time.Since(stoppedAt).Round(time.Second))
 
-	// Phase 4 — the session must be genuinely healthy, not merely streaming.
-	//
-	// Wait for it to settle first. The first update arrives while the recovery is
-	// still committing the rest of the batch, so sampling here directly reads a
-	// half-finished reconnect: measured against 192.168.3.70 with 40 symbols, this
-	// read "state = Reconnecting, bound = 21" one second before the same reconnect
-	// logged success with all 40 bound. That is the observer being early, not the
-	// session being wrong — but it looks identical to a partial recovery, so the
-	// wait has to be explicit rather than a sleep.
+	// Settle first: the first update arrives while recovery is still committing the batch, so an early
+	// read shows Reconnecting with fewer symbols bound, which looks like a partial recovery.
 	settleDeadline := time.Now().Add(60 * time.Second)
 	for {
 		state := sess.lifecycle.state.load()
@@ -434,31 +377,10 @@ func waitForStreamResume(ch <-chan *Update, limit time.Duration) bool {
 	}
 }
 
-// TestManualConfigToRun: connect to a PLC that is in CONFIG, then watch the
-// session pick up the transition to RUN on its own.
-//
-// This is the half the CONFIG probe cannot prove by itself. Measured behaviour in
-// CONFIG (TC3.1.4024): the runtime port answers every request with AMS ErrorCode 6
-// (target port not found) while the system service on port 10000 reports
-// ADSState=15. So Connect succeeds — the session is usable, there is simply no
-// runtime to talk to — and symbol work refuses with ErrRuntimeNotRunning until the
-// state changes.
-//
-// What a consumer needs from this, and what is asserted:
-//
-//   - Connect does NOT fail (a session that waits is more useful than one that dies)
-//
-//   - RuntimeState reports CONFIG, so the status is queryable and not just logged
-//
-//   - subscribing refuses with an error wrapping ErrRuntimeNotRunning, so a plugin
-//     can tell "not ready, retry" from "broken, give up"
-//
-//   - once the human switches to RUN, the session notices without being rebuilt,
-//     and the same calls then succeed
-//
-//     set -a; . ./.env.integration.118; set +a
-//     ADS_MANUAL_CONFIG_RUN=1 go test -tags integration -v -timeout 10m \
-//     -run TestManualConfigToRun .
+// TestManualConfigToRun: connect to a PLC in CONFIG and watch the session pick up the move to RUN.
+// In CONFIG the runtime port answers AMS ErrorCode 6 while port 10000 reports ADSState=15. Asserts:
+// Connect succeeds, RuntimeState is CONFIG, subscribe wraps ErrRuntimeNotRunning, and after RUN
+// the same calls succeed without a rebuild. Run with ADS_MANUAL_CONFIG_RUN=1.
 func TestManualConfigToRun(t *testing.T) {
 	if os.Getenv("ADS_MANUAL_CONFIG_RUN") == "" {
 		t.Skip("ADS_MANUAL_CONFIG_RUN not set — this test needs a human to switch the PLC from CONFIG to RUN")

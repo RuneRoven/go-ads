@@ -30,11 +30,10 @@ func WithHostIP(ip string) SessionOption {
 	}
 }
 
-// WithLocalBindIP forces the outbound TCP source IP; unset lets the OS pick. Used
-// on hosts with IP aliases so each Session looks like a separate host and gets its
-// own TCP slot -- TwinCAT allows one per source IP regardless of NetID (Beckhoff
-// #49/#72). The alias must exist before Connect. An invalid IP is rejected at
-// option time with a Warn, leaving OS-default routing.
+// WithLocalBindIP forces the outbound TCP source IP; unset lets the OS pick. Use it on hosts with
+// IP aliases so each Session gets its own TwinCAT TCP slot (one per source IP, regardless of
+// NetID). The alias must exist before Connect. An invalid IP is rejected with a Warn, leaving
+// OS-default routing.
 func WithLocalBindIP(ip string) SessionOption {
 	return func(s *Session) {
 		if ip == "" {
@@ -52,14 +51,10 @@ func WithLocalBindIP(ip string) SessionOption {
 	}
 }
 
-// WithLocalAMS sets the local (source) AMSAddress in outgoing ADS headers. NetID
-// defaults to the local TCP source IP, Port to a random dynamic-range value. The
-// AMS port is a logical id in the header, not the TCP source or destination port.
-//
-// HAZARD with route registration: TC3 keys its table by ADDRESS, and two entries
-// for one address take the router out of service for every client until it is
-// cleared by hand. Safe: a NetID matching the address, or
-// WithSkipRouteRegistration. Avoid two sessions from one host under different ones.
+// WithLocalAMS sets the source AMSAddress in ADS headers; NetID defaults to the TCP source IP, Port
+// to a random dynamic-range value (a logical id). HAZARD: TC3 keys routes by ADDRESS: two entries
+// for one address stop its router for every client until cleared by hand. Use a NetID matching the
+// address or WithSkipRouteRegistration, and never two NetIDs from one host.
 func WithLocalAMS(local AMSAddress) SessionOption {
 	return func(s *Session) {
 		if local.NetID != [6]byte{} {
@@ -81,13 +76,11 @@ func WithLocalMode() SessionOption {
 	}
 }
 
-// WithRoute registers an AMS route during Connect, over UDP 48899 once the source
-// NetID is derived and before any ADS command. Connect and Reconnect probe first
-// and register only if that fails; WithForceRouteRegistration always registers.
-//
-// Security: Beckhoff's protocol sends credentials in cleartext and offers no
-// encrypted alternative. Trusted networks only.
-func WithRoute(routeName, username, password string) SessionOption {
+// WithRoute registers an AMS route during Connect over UDP 48899, after the source NetID is derived
+// and before any ADS command. Connect and Reconnect probe first and register only if that fails;
+// see WithForceRouteRegistration. Security: credentials go in cleartext, with no encrypted
+// alternative; trusted networks only.
+func WithRoute(routeName string, username string, password string) SessionOption {
 	return func(s *Session) {
 		s.route.name = routeName
 		s.route.username = username
@@ -119,12 +112,10 @@ type BackoffConfig struct {
 	MaxInterval     time.Duration // cap after all tiers exhausted (default: 30s)
 }
 
-// DefaultBackoffConfig returns the default reconnect backoff configuration.
-//
-// MaxInterval also caps the cross-cycle flap cooldown (see flapResetWindow), which
-// is what governs a device that resets the connection on a timer. The 30s default
-// protects the PLC's socket table at the cost of stream continuity during such an
-// episode; lower it if the samples matter more than the sockets.
+// DefaultBackoffConfig returns the default reconnect backoff configuration. MaxInterval also caps
+// the cross-cycle flap cooldown (see flapResetWindow), which governs a device that resets the
+// connection on a timer; the 30s default protects the PLC's socket table at the cost of stream
+// continuity, so lower it if samples matter more.
 func DefaultBackoffConfig() BackoffConfig {
 	return BackoffConfig{
 		InitialInterval: 1 * time.Second,
@@ -137,11 +128,10 @@ func DefaultBackoffConfig() BackoffConfig {
 	}
 }
 
-// Validate reports configuration problems that would produce pathological
-// reconnect behavior: zero-or-negative intervals (zero-delay retry storms
-// that exhaust ephemeral ports), negative attempt counts (skipped tiers
-// surfacing as silent fast-fail), or a MaxInterval below the previous tier
-// (caps that defeat the slow-tier ramp).
+// Validate reports configuration that would produce pathological reconnect behavior: non-positive
+// intervals (zero-delay retry storms exhaust ephemeral ports), negative attempt counts (silently
+// skip a tier), or a tier interval below the previous one (MaxInterval below SlowInterval
+// defeats the ramp).
 func (c BackoffConfig) Validate() error {
 	if c.InitialInterval <= 0 {
 		return invalidArg("BackoffConfig.InitialInterval must be > 0 (got %v); zero-delay retries exhaust ephemeral ports", c.InitialInterval)
@@ -201,14 +191,9 @@ func WithMaxReconnectAttempts(n int) SessionOption {
 	}
 }
 
-// WithRequestTimeout overrides the per-request timeout for ADS commands and
-// initial-dial timeout. Defaults to the value passed as requestTimeout in
-// NewSession (or 5s if that was zero). Useful for slow PLCs or networks
-// where a single command may legitimately take longer than the default.
-//
-// Note: this option is also used as the net.DialTimeout for initial Connect
-// and reconnect dial. A single value covers both ADS request and TCP dial
-// semantics — split if you need different deadlines.
+// WithRequestTimeout overrides the per-request timeout for ADS commands; it is also the TCP dial
+// timeout for Connect and reconnect, so one value covers both. Default: the requestTimeout passed
+// to NewSession (5s if zero). Raise it for slow PLCs or networks. Values <= 0 are ignored.
 func WithRequestTimeout(d time.Duration) SessionOption {
 	return func(s *Session) {
 		if d > 0 {
@@ -222,26 +207,21 @@ func WithRequestTimeout(d time.Duration) SessionOption {
 type TargetCheck int
 
 const (
-	// TargetCheckWarn logs a warning and continues. Default, because a mismatch
-	// is not proof of a mistake: pointed at a router, the NetID you want
-	// legitimately belongs to a device behind it.
+	// TargetCheckWarn logs a warning and continues. Default: a mismatch is not proof of a mistake,
+	// since behind a router the wanted NetID legitimately belongs to another device.
 	TargetCheckWarn TargetCheck = iota + 1
-	// TargetCheckError refuses to construct the session. Right for a deployment
-	// that talks straight to its PLCs, where a mismatch is always a
-	// misconfiguration and failing at startup beats a session that connects and
-	// then answers nothing.
+	// TargetCheckError refuses to construct the session; right when talking straight to PLCs, where a
+	// mismatch is a misconfiguration and failing at startup beats a session that answers nothing.
 	TargetCheckError
-	// TargetCheckOff skips the check, and with it the one UDP round-trip it
-	// costs. Also the way to stay silent on a host that is deliberately
-	// addressed through a router.
+	// TargetCheckOff skips the check and its one UDP round-trip; also the way to stay silent on a
+	// host deliberately addressed through a router.
 	TargetCheckOff
 )
 
-// WithTargetCheck sets what happens when the target NetID disagrees with what the
-// device reports. Default TargetCheckWarn. Runs in Connect for one UDP round-trip,
-// and only for a caller-supplied target -- an incomplete one is resolved from the
-// device, which is authoritative. A device that does not answer identify is never
-// a mismatch in any mode: a firewalled UDP port says nothing about the address.
+// WithTargetCheck sets what happens when the target NetID disagrees with the device's. Default
+// TargetCheckWarn. Costs one UDP round-trip in Connect, only for a caller-supplied target (an
+// incomplete one is resolved from the device). A device that does not answer identify is never a
+// mismatch in any mode.
 func WithTargetCheck(c TargetCheck) SessionOption {
 	return func(s *Session) {
 		if c != 0 {
@@ -250,11 +230,10 @@ func WithTargetCheck(c TargetCheck) SessionOption {
 	}
 }
 
-// WithRouteActivationTimeout caps how long Connect waits for a freshly registered
-// route to actually be served: the router acks the registration before the entry
-// is live, and until then requests are dropped with no reply. Default 10s covers
-// every PLC observed. Values <= 0 are ignored, and a deadline on Connect's context
-// also bounds the wait, so this is only needed to wait longer.
+// WithRouteActivationTimeout caps how long Connect waits for a freshly registered route to be
+// served: the router acks registration before the entry is live, and requests are dropped until
+// then. Default 10s. Values <= 0 are ignored; a deadline on Connect's context also bounds the
+// wait, so this is only needed to wait longer.
 func WithRouteActivationTimeout(d time.Duration) SessionOption {
 	return func(s *Session) {
 		if d > 0 {
@@ -263,49 +242,38 @@ func WithRouteActivationTimeout(d time.Duration) SessionOption {
 	}
 }
 
-// WithAmsPeerListen makes the session listen for a connection the PLC opens back
-// to us and use it for responses. Needed for devices that treat a registered route
-// as a peer router: they process our requests on our connection but answer over
-// one they open to us. Without it such a device looks like it times out on
-// everything, because the responses reach a socket nobody is listening on.
-//
-// port is normally 48898, parameterised for tests and hosts already running a
-// TwinCAT router. Off by default, since binding is not a client library's business
-// unless asked; binding failures surface from Connect rather than silently.
+// WithAmsPeerListen makes the session listen for a connection the PLC opens back to us and use it
+// for responses. For devices that treat a registered route as a peer router: they process our
+// requests but answer over their own connection, so without it everything times out. port is
+// normally 48898; off by default, and binding failures surface from Connect.
 func WithAmsPeerListen(port int) SessionOption {
 	return func(s *Session) {
 		s.peerListenPort = port
 	}
 }
 
-// WithoutAmsPeerFallback disables the automatic peer-listener fallback, which
-// otherwise binds the AMS port when a Connect proves the PLC answers nothing at
-// all (see WithAmsPeerListen). The fallback only binds for a session that would
-// be dead anyway. Use this where a TwinCAT router already owns the port, or where
-// a client process may not listen.
+// WithoutAmsPeerFallback disables the automatic peer-listener fallback, which binds the AMS port
+// when a Connect proves the PLC answers nothing at all (see WithAmsPeerListen), i.e. only for an
+// otherwise dead session. Use it where a TwinCAT router owns the port or a client may not listen.
 func WithoutAmsPeerFallback() SessionOption {
 	return func(s *Session) {
 		s.peerFallbackDisabled = true
 	}
 }
 
-// WithForceRouteRegistration skips probing and registers on every Connect and
-// Reconnect, for environments where routes are not persistent. The cost is one UDP
-// registration per attempt on a flapping link, against a router this library has
-// seen go mute under duplicate entries -- freshness traded for route-table safety.
-// Without it a session registers once, plus one healing registration per cooldown.
+// WithForceRouteRegistration skips probing and registers on every Connect and Reconnect, for
+// environments where routes are not persistent. Costs one UDP registration per attempt on a
+// flapping link, and duplicate entries can make a router go mute. Without it a session registers
+// once, plus one healing registration per cooldown.
 func WithForceRouteRegistration() SessionOption {
 	return func(s *Session) {
 		s.route.forceRouteRegistration = true
 	}
 }
 
-// WithStrictReconnect makes reconnection fail if any previously-resolved on-demand
-// symbol is no longer available on the PLC (e.g., after an online change).
-// By default, missing symbols are skipped gracefully during reconnect.
-// maxAttempts controls how many reconnect attempts are allowed before giving up:
-//   - 0 = fail immediately on first missing symbol
-//   - N > 0 = retry up to N times, then return error (connection closes)
+// WithStrictReconnect makes reconnection fail if a previously resolved on-demand symbol is gone
+// (e.g. after an online change); by default it is skipped. maxAttempts: 0 fails on the first
+// missing symbol, N > 0 retries up to N times, then errors and the connection closes.
 func WithStrictReconnect(maxAttempts int) SessionOption {
 	return func(s *Session) {
 		s.lifecycle.strictReconnect = true
@@ -313,11 +281,9 @@ func WithStrictReconnect(maxAttempts int) SessionOption {
 	}
 }
 
-// WithAutoReconnect controls whether the connection automatically reconnects
-// when the TCP connection drops. Default is true.
-// When disabled, triggerReconnect sets the transport-down flag but does not launch
-// a reconnect goroutine. Pending and subsequent RPCs return ErrDisconnected.
-// The caller must call Reconnect() manually to re-establish the connection.
+// WithAutoReconnect controls whether a dropped TCP connection is redialed. Default true. When
+// disabled, a drop leaves the session Disconnected, pending and later RPCs return ErrDisconnected,
+// and the caller must call Reconnect() to re-establish it.
 func WithAutoReconnect(enabled bool) SessionOption {
 	return func(s *Session) {
 		s.lifecycle.autoReconnect = enabled
@@ -348,14 +314,10 @@ func WithOnEvent(fn func(Event)) SessionOption {
 	}
 }
 
-// WithSymbolVersionStrategy selects the online-change handling strategy.
-// Default: SymbolVersionAutoReload (zero-value, applies if option not set).
-//
-// Values outside the SymbolVersionAutoReload/Close/Ignore enumeration are
-// rejected at option-application time: a warning is logged and the strategy
-// falls back to AutoReload. The strategy controls what handleStaleDetection
-// does when a stale-cache return code (0x711, 0x705, 0x710, 0x704, 0x703,
-// 0x702) is observed.
+// WithSymbolVersionStrategy selects the online-change handling strategy. Default
+// SymbolVersionAutoReload. Values outside AutoReload/Close/Ignore are rejected with a Warn and fall
+// back to AutoReload. It governs handleStaleDetection on stale-cache codes (0x711, 0x705, 0x710,
+// 0x704, 0x703, 0x702).
 func WithSymbolVersionStrategy(s SymbolVersionStrategy) SessionOption {
 	return func(sess *Session) {
 		switch s {
@@ -370,13 +332,10 @@ func WithSymbolVersionStrategy(s SymbolVersionStrategy) SessionOption {
 	}
 }
 
-// WithMaxSymbolVersionReloadAttempts caps reload attempts under
-// SymbolVersionAutoReload within a sliding window. Default: 3. n<1 is
-// rejected (logged Warn, default kept).
-//
-// Note: unlike WithMaxReconnectAttempts (where n=0 means infinite), reload
-// attempts are intentionally bounded — runaway reload loops would hammer
-// the PLC under recurring online-change conditions.
+// WithMaxSymbolVersionReloadAttempts caps reload attempts under SymbolVersionAutoReload within a
+// sliding window. Default 3; n<1 is rejected (Warn, default kept). Unlike
+// WithMaxReconnectAttempts there is no infinite setting: runaway reloads would hammer the PLC
+// under recurring online changes.
 func WithMaxSymbolVersionReloadAttempts(n int) SessionOption {
 	return func(sess *Session) {
 		if n < 1 {
@@ -403,37 +362,25 @@ func WithSymbolVersionReloadWindow(d time.Duration) SessionOption {
 	}
 }
 
-// WithOnSymbolVersionChanged registers a callback fired once per stale-cache
-// detection, and once per online change the PLC reports (ReasonOnlineChange).
-// The reason argument is one of the documented enumerated values on
-// Update.Reason (symbol-version-invalid, invalid-size, ...). Callback runs in
-// its own goroutine — do NOT block.
-//
-// Under SymbolVersionIgnore strategy this callback is the only signal for
-// symbol-removed events: the dead handle's user channel goes silent (no
-// terminal Update). Surviving sibling handles still receive a one-shot
-// Stale=true Update; only the removed symbol's channel is mute.
+// WithOnSymbolVersionChanged registers a callback fired once per stale-cache detection and once
+// per online change (ReasonOnlineChange); reason is one of the Update.Reason values. It runs in its
+// own goroutine -- do NOT block. Under SymbolVersionIgnore it is the only signal for a removed
+// symbol: its channel goes silent with no terminal Update; siblings get a one-shot Stale=true.
 func WithOnSymbolVersionChanged(fn func(reason Reason)) SessionOption {
 	return func(sess *Session) {
 		sess.versionCallback = fn
 	}
 }
 
-// WithNotificationHeartbeat tunes the internal cyclic notification that detects
-// subscriptions dying silently. A subscription can stop delivering with nothing
-// observable happening, and an on-change subscription may be silent legitimately,
-// so only a cyclic beat's absence is conclusive.
-//
-// interval is the cycle time, missed how many beats may be lost before
-// re-subscribing. Defaults 2s and 5; missed < 2 is raised to 2. See
-// WithNotificationSilenceTimeout, WithHeartbeatRecovery and WithRuntimeStateWatch.
+// WithNotificationHeartbeat tunes the cyclic notification that detects silently dead subscriptions
+// (an on-change one may be silent legitimately, so only a cyclic beat's absence is conclusive).
+// interval is the cycle time, missed how many beats may be lost before re-subscribing; defaults 2s
+// and 5, missed < 2 is raised to 2. See WithNotificationSilenceTimeout, WithHeartbeatRecovery.
 func WithNotificationHeartbeat(interval time.Duration, missed int) SessionOption {
 	return func(s *Session) {
 		if interval > 0 {
-			// ADS carries cycle times as 32-bit 100ns ticks, so anything beyond
-			// ~429s cannot be expressed and the subscription would be rejected —
-			// leaving the session with no heartbeat at all, which is worse than a
-			// slow one. Clamp rather than fail.
+			// ADS cycle times are 32-bit 100ns ticks (max ~429s); a larger value would be rejected, leaving
+			// no heartbeat at all, so clamp rather than fail.
 			if interval > maxADSCycleTime {
 				if s.logger != nil {
 					logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionClamped, nil, "heartbeat interval exceeds what ADS can express; clamping", "requested", interval, "using", maxADSCycleTime)
@@ -446,19 +393,17 @@ func WithNotificationHeartbeat(interval time.Duration, missed int) SessionOption
 			missed = 2
 		}
 		s.heartbeatMissed = missed
-		// Clearing the duration form is what makes the two options last-wins: the
-		// caller stated the tick count later, so it is the one that should decide,
-		// and normalizeHeartbeatOptions only converts a duration that is still set.
+		// Clearing the duration form makes the two options last-wins:
+		// normalizeHeartbeatOptions only converts a duration that is still set.
 		s.heartbeatSilence = 0
 		s.heartbeatDisabled = false
 	}
 }
 
-// WithNotificationSilenceTimeout says how long subscriptions may be silent before
-// the session calls them dead, in wall-clock time -- the same decision as
-// WithNotificationHeartbeat's missed argument, in the unit an operator thinks in.
-// missed is derived from it at construction (rounded up, floored at 2), and
-// whichever of the two options is applied later wins.
+// WithNotificationSilenceTimeout sets how long subscriptions may be silent before the session
+// calls them dead, in wall-clock time: the same decision as WithNotificationHeartbeat's missed
+// argument. missed is derived at construction (rounded up, floored at 2); the later of the two
+// options wins.
 func WithNotificationSilenceTimeout(d time.Duration) SessionOption {
 	return func(s *Session) {
 		if d <= 0 {
@@ -469,12 +414,10 @@ func WithNotificationSilenceTimeout(d time.Duration) SessionOption {
 	}
 }
 
-// WithHeartbeatRecovery selects what happens when the heartbeat goes silent. The
-// default, Immediate, re-subscribes at once -- a delete plus an add per handle, 82
-// requests on a 41-symbol session, against a device that may have merely stalled.
-// Confirm waits for a second silent window, doubling the time to notice but
-// halving needless churn. Observe never re-subscribes and reports it instead. An
-// unrecognised value keeps the default: a typo must not turn recovery off.
+// WithHeartbeatRecovery selects what happens when the heartbeat goes silent. Immediate (default)
+// re-subscribes at once, a delete plus an add per handle. Confirm waits for a second silent window:
+// double the detection time, half the needless churn. Observe never re-subscribes, only reports.
+// An unrecognized value keeps the default.
 func WithHeartbeatRecovery(mode HeartbeatRecovery) SessionOption {
 	return func(s *Session) {
 		switch mode {
@@ -482,17 +425,15 @@ func WithHeartbeatRecovery(mode HeartbeatRecovery) SessionOption {
 			s.heartbeatRecovery = mode
 		default:
 			if s.logger != nil {
-				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithHeartbeatRecovery: unrecognised mode, keeping the default", "mode", int(mode), "using", HeartbeatRecoveryImmediate.String())
+				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithHeartbeatRecovery: unrecognized mode, keeping the default", "mode", int(mode), "using", HeartbeatRecoveryImmediate.String())
 			}
 		}
 	}
 }
 
-// WithRuntimeStateWatch sets how often the session polls the system service for
-// the runtime state. That reading is what lets symbol and subscription calls
-// refuse with "the runtime is not running" instead of failing obscurely, and lets
-// a session starting in CONFIG come up and wait. Default 5s, independent of the
-// heartbeat interval.
+// WithRuntimeStateWatch sets how often the session polls the system service for the runtime
+// state, which lets symbol and subscription calls refuse with "the runtime is not running" and a
+// session starting in CONFIG come up and wait. Default 5s, independent of the heartbeat interval.
 func WithRuntimeStateWatch(d time.Duration) SessionOption {
 	return func(s *Session) {
 		if d <= 0 {
@@ -503,37 +444,29 @@ func WithRuntimeStateWatch(d time.Duration) SessionOption {
 	}
 }
 
-// WithoutRuntimeStateWatch turns the runtime-state poll off, saving one small
-// request per interval. In exchange the gates fall back to permitting, so a PLC in
-// CONFIG fails the old obscure way instead of saying the runtime is not running,
-// and a session starting in CONFIG will not notice the return to RUN. Connect
-// still does one synchronous read.
+// WithoutRuntimeStateWatch turns the runtime-state poll off, saving one small request per
+// interval. The gates then permit, so a PLC in CONFIG fails obscurely and a session starting in
+// CONFIG will not notice the return to RUN. Connect still does one synchronous read.
 func WithoutRuntimeStateWatch() SessionOption {
 	return func(s *Session) {
 		s.stateWatchDisabled = true
 	}
 }
 
-// WithoutNotificationHeartbeat disables the heartbeat described in
-// WithNotificationHeartbeat.
-//
-// The cost it saves: one notification handle in the PLC's table per session, and
-// one small cyclic sample per interval. The cost it accepts: a runtime restart or
-// CONFIG toggle leaves this session's subscriptions dead permanently, with no
-// error and nothing in the session's state to show it — the consumer has to notice
-// the absence of data and rebuild the session itself.
+// WithoutNotificationHeartbeat disables the heartbeat of WithNotificationHeartbeat, saving one PLC
+// notification handle and one small cyclic sample per interval. The cost: a runtime restart or
+// CONFIG toggle leaves this session's subscriptions dead permanently, with no error; the consumer
+// must notice the missing data and rebuild the session.
 func WithoutNotificationHeartbeat() SessionOption {
 	return func(s *Session) {
 		s.heartbeatDisabled = true
 	}
 }
 
-// WithTaskMonitor reads the PLC's real-time CPU load and the cycle and exceed
-// counters of its tasks every interval while connected. It logs a Warn when the
-// CPU load reaches 90% of its configured limit, or a task overran its cycle or
-// used more than 80% of it since the previous reading. Off by default and with
-// an interval of 0 or less; it costs a few small reads per interval and does not
-// need the heartbeat. Intervals under 10 s become 10 s.
+// WithTaskMonitor reads the PLC's real-time CPU load and its tasks' cycle and exceed counters
+// every interval while connected; Warns at 90% of the CPU limit, or when a task overran or used
+// over 80% of its cycle since the last reading. Off by default (interval <= 0); a few small reads
+// per interval, no heartbeat needed. Intervals under 10 s become 10 s.
 func WithTaskMonitor(interval time.Duration) SessionOption {
 	return func(s *Session) {
 		if interval <= 0 {

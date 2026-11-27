@@ -8,37 +8,28 @@ import (
 	"sync/atomic"
 )
 
-// transport owns the TCP socket, per-invoke request multiplexing, and the
-// channels listen and transmit use. recvQueue + recvWorkers are a bounded pool for
-// inbound notifications and responses: listen used to spawn a goroutine per
-// packet, unbounded under a misbehaving PLC. Overflow is dropped with a Warn.
+// transport owns the TCP socket, per-invoke request multiplexing and the listen/transmit
+// channels. recvQueue + recvWorkers are a bounded inbound pool; overflow is dropped with a Warn.
 type transport struct {
-	connMu         sync.Mutex   // protects connection field against concurrent Close/Reconnect
-	chanMu         sync.RWMutex // protects sendChannel and systemResponse against concurrent access during reconnect
+	connMu         sync.Mutex // guards connection and the Client's source address
 	connection     net.Conn
 	sendChannel    chan []byte
 	systemResponse chan []byte
 	recvQueue      chan []byte // bounded inbound packet queue feeding recvWorkers
 	notifQueue     chan []byte // notification frames, kept in arrival order
 
-	currentRequest    atomic.Uint32
-	activeRequestLock sync.Mutex // protects activeRequests against concurrent map access
+	invokeIDs         *atomic.Uint32 // shared by a session's Clients: an ID never repeats
+	ownIDs            atomic.Uint32  // used when invokeIDs is nil
+	activeRequestLock sync.Mutex     // protects activeRequests against concurrent map access
 	activeRequests    map[uint32]chan amsReply
 
-	// disconnected reflects whether the underlying socket is usable for
-	// sending. Flipped to false by Client.Dial after a successful TCP dial
-	// (and by Session.dialAndStart on reconnect); flipped to true on
-	// triggerReconnect, Reconnect entry, resetForRetry, and Close.
-	// Lives on transport so the transport-down signal is co-located with the
-	// socket it represents (rather than on a lifecycle struct that doesn't
-	// own the connection).
+	// disconnected: socket unusable for sending. False after Dial/dialAndStart succeed;
+	// true on a drop report, the conn table's closeClient, and Close.
 	disconnected atomic.Bool
 }
 
-// recvWorkerCount is the number of goroutines consuming recvQueue. Each
-// worker handles one packet at a time end-to-end. Sizing: high enough that
-// notification storms don't bottleneck on cache.lock contention, low enough
-// that a runaway PLC can't allocate goroutines without bound.
+// recvWorkerCount is the goroutines consuming recvQueue: enough to avoid cache.lock
+// bottlenecks in notification storms, few enough to bound a runaway PLC.
 const recvWorkerCount = 16
 
 // recvQueueSize is the buffer between listen and recvWorkers. Beyond this,
@@ -56,23 +47,15 @@ const (
 	notifShardQueue = 4096
 )
 
-// amsReply is one response handed back to the goroutine that issued the request.
-//
-// It carries the AMS header's ErrorCode alongside the payload because that field
-// was previously discarded entirely: an AMS-level rejection (target port not found,
-// no runtime, invalid NetID) arrives with a body that is not a valid response, and
-// parsing it anyway produced fabricated diagnostics — a read of index group 0xF008
-// reporting "0xF008: unknown error code", which is the group, not a code.
+// amsReply is one response plus the AMS header ErrorCode: an AMS-level rejection
+// (no port, no runtime, bad NetID) carries a body that is not a response; never parse it.
 type amsReply struct {
 	data   []byte
 	amsErr ReturnCode
 }
 
-// payload returns the response body, or the AMS-level error the router reported --
-// in which case the request never reached a service that could answer, so the body
-// is not a response. Returned as an AMSError, not a bare ReturnCode: this is where
-// the two provenances used to become indistinguishable, and the abort guards tell
-// them apart by type.
+// payload returns the response body, or the router's AMS-level error (body is not a
+// response). It is an AMSError, not a ReturnCode, so abort guards can tell them apart by type.
 func (r amsReply) payload() ([]byte, error) {
 	if r.amsErr != 0 {
 		return nil, routerError(r.amsErr)
@@ -120,12 +103,17 @@ func (e AMSError) Error() string { return "AMS router: " + e.Code.String() }
 
 // Is makes errors.Is(err, ReturnCodeX) match the router's code without making a
 // router rejection indistinguishable from an ADS device verdict.
-//
-// There is deliberately no Unwrap: errors.As traverses it, and every abort guard
-// in this package asks errors.As(err, &ReturnCode) to mean "the device answered
-// about my item". Unwrapping to Code would put the router back inside that
-// answer — which is the bug this type exists to close, so do not add one.
+// No Unwrap on purpose: abort guards read errors.As(err, &ReturnCode) as "the device
+// answered about my item"; unwrapping to Code would break that. Do not add one.
 func (e AMSError) Is(target error) bool {
 	rc, ok := target.(ReturnCode)
 	return ok && rc == e.Code
+}
+
+// nextInvokeID numbers a request; IDs never repeat across a session's Clients.
+func (t *transport) nextInvokeID() uint32 {
+	if t.invokeIDs != nil {
+		return t.invokeIDs.Add(1)
+	}
+	return t.ownIDs.Add(1)
 }

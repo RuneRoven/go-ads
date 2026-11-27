@@ -122,11 +122,10 @@ func TestWithTargetCheck(t *testing.T) {
 	}
 }
 
-// TestNewSession_LocalModeSkipsDiscovery: local mode targets the in-process
-// runtime and Connect overwrites NetID and IP with loopback regardless, so
-// probing the caller-supplied address at construction is pointless — and its
-// failure must not sink the session. The address here is chosen to be
-// unroutable, so a probe would have to time out.
+// TestNewSession_LocalModeSkipsDiscovery: local mode targets the in-process runtime and Connect
+// overwrites NetID and IP with loopback, so probing the caller-supplied address at construction
+// is pointless and its failure must not sink the session. The address is unroutable, so a probe
+// would time out.
 func TestNewSession_LocalModeSkipsDiscovery(t *testing.T) {
 	start := time.Now()
 	sess, err := NewSession(context.Background(),

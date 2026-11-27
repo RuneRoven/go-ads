@@ -14,15 +14,15 @@ import (
 // handles: passes add what is missing, the detector reports losses. Its grid:
 //
 // grid:begin
-// subs: state | restore | suspend | add | delete | item | chunk done | delete done | beat | backoff | changed | pause | resume | orphan | cancel | close | beat done
-// Suspended | restore -> Reconciling / restore | ignore | ErrDisconnected | unwant, owed | stale | stale | stale | stale | stale | wake | ignore | ignore | ignore | drop waiter | -> Closed | late: release
-// Converged | new gen -> Reconciling / new gen | -> Suspended | add -> Reconciling / add | unwant -> Reconciling / unwant | stale | stale | stale | loss, Observe -> Observing / detect -> Reconciling / detect | stale | changed -> Reconciling / changed | -> Paused | ignore | orphan -> Reconciling / orphan | drop waiter | -> Closed / -> Closing | late: release -> Reconciling / late: release
-// Reconciling | ignore | -> Suspended | merge ahead | unwant | stale / bind / status | stale / chunk; next / chunk; done -> Converged / chunk; done -> BackingOff | stale / deletes; next / deletes; done -> Converged / deletes; done -> BackingOff | detect; loss merged | stale | merge | -> Paused | ignore | queue | drop waiter | -> Closed / -> Closing | late: release / stale / beat; next / beat; done -> Converged / beat; done -> BackingOff
-// BackingOff | new gen -> Reconciling / new gen | -> Suspended | add -> Reconciling / add | unwant -> Reconciling / unwant | stale | stale | stale | detect; loss merged | retry -> Reconciling / retry | changed -> Reconciling / changed | -> Paused | ignore | queue | drop waiter | -> Closed / -> Closing | late: release
-// Paused | ignore | -> Suspended | pending: not in RUN | unwant | stale | stale | stale | re-arm | stale | wake | ignore | all suspect -> Reconciling | ignore | drop waiter | -> Closed / -> Closing | late: release
-// Observing | new gen -> Reconciling / new gen | -> Suspended | add -> Reconciling / add | unwant -> Reconciling / unwant | stale | stale | stale | beat back -> Converged / detect | stale | changed -> Reconciling / changed | -> Paused | ignore | orphan -> Reconciling / orphan | drop waiter | -> Closed / -> Closing | late: release -> Reconciling / late: release
-// Closing | ignore | ignore | errSessionClosed | errSessionClosed | stale / bind for release | stale / release / -> Closed | stale / release the rest / -> Closed | ignore | stale | ignore | ignore | ignore | ignore | drop waiter | wait | late: release / release / -> Closed
-// Closed | ignore | ignore | errSessionClosed | errSessionClosed | stale | stale | stale | stale | stale | ignore | ignore | ignore | ignore | drop waiter | closed already | stale
+// subs: state | restore | suspend | add | delete | item | chunk done | delete done | beat | backoff | changed | pause | resume | orphan | cancel | close | beat done | released
+// Suspended | restore -> Reconciling / restore | ignore | ErrDisconnected | unwant, owed | stale | stale | stale | stale | stale | wake | ignore | ignore | ignore | drop waiter | -> Closed | late: release | settle owed
+// Converged | new gen -> Reconciling / new gen | -> Suspended | add -> Reconciling / add | unwant -> Reconciling / unwant | stale | stale | stale | loss, Observe -> Observing / detect -> Reconciling / detect | stale | changed -> Reconciling / changed | -> Paused | ignore | orphan -> Reconciling / orphan | drop waiter | -> Closed / -> Closing | late: release -> Reconciling / late: release | stale
+// Reconciling | ignore | -> Suspended | merge ahead | unwant | stale / bind / status | stale / chunk; next / chunk; done -> Converged / chunk; done -> BackingOff | stale / deletes; next / deletes; done -> Converged / deletes; done -> BackingOff | detect; loss merged | stale | merge | -> Paused | ignore | queue | drop waiter | -> Closed / -> Closing | late: release / stale / beat; next / beat; done -> Converged / beat; done -> BackingOff | stale
+// BackingOff | new gen -> Reconciling / new gen | -> Suspended | add -> Reconciling / add | unwant -> Reconciling / unwant | stale | stale | stale | detect; loss merged | retry -> Reconciling / retry | changed -> Reconciling / changed | -> Paused | ignore | queue | drop waiter | -> Closed / -> Closing | late: release | stale
+// Paused | ignore | -> Suspended | pending: not in RUN | unwant | stale | stale | stale | re-arm | stale | wake | ignore | all suspect -> Reconciling | ignore | drop waiter | -> Closed / -> Closing | late: release | stale
+// Observing | new gen -> Reconciling / new gen | -> Suspended | add -> Reconciling / add | unwant -> Reconciling / unwant | stale | stale | stale | beat back -> Converged / detect | stale | changed -> Reconciling / changed | -> Paused | ignore | orphan -> Reconciling / orphan | drop waiter | -> Closed / -> Closing | late: release -> Reconciling / late: release | stale
+// Closing | ignore | ignore | errSessionClosed | errSessionClosed | stale / bind for release | stale / release / -> Closed | stale / release the rest / -> Closed | ignore | stale | ignore | ignore | ignore | ignore | drop waiter | wait | late: release / release / -> Closed | stale
+// Closed | ignore | ignore | errSessionClosed | errSessionClosed | stale | stale | stale | stale | stale | ignore | ignore | ignore | ignore | drop waiter | closed already | stale | stale
 // grid:end
 
 type subsState int
@@ -78,6 +78,7 @@ const (
 	subsKindCancel
 	subsKindClose
 	subsKindBeatDone
+	subsKindReleased
 )
 
 const (
@@ -329,7 +330,7 @@ func (actChannelFree) isAction()   {}
 // --- the requested model ---
 
 // counts reports the requested set by status, for events and logs.
-func (m *subsMachine) counts() (requested, live, pending, failed int) {
+func (m *subsMachine) counts() (requested int, live int, pending int, failed int) {
 	for _, r := range m.requested {
 		switch r.status {
 		case subLive:
@@ -651,6 +652,47 @@ func (m *subsMachine) deleteDone(ev subsEvent) []action {
 		}})
 	}
 	return out
+}
+
+// owedHandles lists the registrations owed to the PLC, for the conn worker to
+// delete before the reload.
+func (m *subsMachine) owedHandles() []uint32 {
+	out := make([]uint32, 0, len(m.owed))
+	for _, o := range m.owed {
+		out = append(out, o.handle)
+	}
+	return out
+}
+
+// subsReleased settles the owed deletes the conn worker sent: answered ones
+// are done, unreached ones cost a try (R-RECON-018).
+func subsReleased(m *subsMachine, _ time.Time, ev subsEvent) []action {
+	var t deleteTally
+	var unreached []uint32
+	keep := m.owed[:0]
+	for _, o := range m.owed {
+		if code, ok := ev.Codes[o.handle]; ok {
+			t.add(code)
+			delete(m.tries, o.handle)
+			continue
+		}
+		if slices.Contains(ev.Unreached, o.handle) {
+			m.tries[o.handle] = o.tries
+			unreached = append(unreached, o.handle)
+			continue
+		}
+		keep = append(keep, o)
+	}
+	m.owed = keep
+	m.tally.deleted += t.deleted
+	m.tally.handleGone += t.handleGone
+	m.tally.clientGone += t.clientGone
+	out := m.oweUnreached(unreached)
+	return append(out, actLog{
+		Level: slog.LevelInfo, Code: CodeNotifHandlesReleased,
+		Msg:   "released the lost connection's notification handles",
+		Attrs: []any{"deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(unreached)},
+	})
 }
 
 // oweUnreached keeps deletes no request reached for the next connection; after
@@ -1181,7 +1223,7 @@ func subsBeat(idle subsState) []subsCell {
 	}
 	observe := subsCell{
 		Label: "loss, Observe -> Observing", Next: subsObserving, Do: loss,
-		Guard: func(m *subsMachine, now time.Time, ev subsEvent) bool {
+		Guard: func(m *subsMachine, _ time.Time, ev subsEvent) bool {
 			return m.opts.mode == HeartbeatRecoveryObserve && m.losesOn(ev.Beat)
 		},
 	}
@@ -1362,6 +1404,7 @@ func subsDef() *fsmDef[subsMachine, subsState, subsEvent] {
 			"restore", "suspend", "add", "delete", "item", "chunk done", "delete done",
 			"beat", "backoff", "changed", "pause", "resume", "orphan", "cancel", "close",
 			"beat done",
+			"released",
 		},
 		StateName: subsState.String,
 		KindOf:    func(e subsEvent) int { return e.Kind },
@@ -1397,6 +1440,7 @@ func subsDef() *fsmDef[subsMachine, subsState, subsEvent] {
 					subsKindCancel:     subsCancel,
 					subsKindClose:      subsWith("-> Closed", subsClosed, subsCloseOffline),
 					subsKindBeatDone:   {subsBeatOrphan},
+					subsKindReleased:   subsWith("settle owed", 0, subsReleased),
 				},
 			},
 			subsConverged: {
@@ -1426,6 +1470,7 @@ func subsDef() *fsmDef[subsMachine, subsState, subsEvent] {
 					subsKindCancel:     subsCancel,
 					subsKindClose:      subsClose(),
 					subsKindBeatDone:   slices.Concat([]subsCell{subsBeatLate}, subsContinue("beat", subsBeatSettle)),
+					subsKindReleased:   subsStale,
 				},
 			},
 			subsBackingOff: {
@@ -1467,6 +1512,7 @@ func subsDef() *fsmDef[subsMachine, subsState, subsEvent] {
 					subsKindCancel:   subsCancel,
 					subsKindClose:    subsClose(),
 					subsKindBeatDone: {subsBeatOrphan},
+					subsKindReleased: subsStale,
 				},
 			},
 			subsObserving: {
@@ -1527,6 +1573,7 @@ func subsDef() *fsmDef[subsMachine, subsState, subsEvent] {
 						return nil
 					}}},
 					subsKindBeatDone: closingBeat,
+					subsKindReleased: subsStale,
 				},
 			},
 			subsClosed: {
@@ -1544,7 +1591,7 @@ func subsDef() *fsmDef[subsMachine, subsState, subsEvent] {
 					subsKindItem: subsStale, subsKindChunkDone: subsStale, subsKindDeleteDone: subsStale,
 					subsKindBeat: subsStale, subsKindBackoff: subsStale, subsKindChanged: subsIgnore,
 					subsKindPause: subsIgnore, subsKindResume: subsIgnore, subsKindOrphan: subsIgnore,
-					subsKindCancel: subsCancel, subsKindBeatDone: subsStale,
+					subsKindCancel: subsCancel, subsKindBeatDone: subsStale, subsKindReleased: subsStale,
 					subsKindClose: {{Label: "closed already", Do: func(_ *subsMachine, _ time.Time, ev subsEvent) []action {
 						return []action{actReply{ReqID: ev.ReqID}}
 					}}},
@@ -1574,6 +1621,7 @@ func subsIdleRows(self subsState) [][]subsCell {
 		subsKindCancel:     subsCancel,
 		subsKindClose:      subsClose(),
 		subsKindBeatDone:   subsWork("late: release", self, subsBeatOrphan.Do),
+		subsKindReleased:   subsStale,
 	}
 	if self == subsBackingOff {
 		rows[subsKindBeat] = subsWith("detect; loss merged", 0, subsMergeBeat)

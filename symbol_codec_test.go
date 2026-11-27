@@ -105,12 +105,8 @@ func TestWriteToNode_WSTRING_RejectsTooShort(t *testing.T) {
 	}
 }
 
-// F-18: write path must symmetrize with read — if read can fall back to
-// inferBaseType for unknown types, write must accept the same input and
-// round-trip it. Inference is limited to 1- and 2-byte widths (REAL/LREAL
-// share 4 and 8 byte widths with DINT/LINT and cannot be disambiguated
-// without a datatype table — see inferBaseType doc).
-// Validates: NO-SPEC.
+// F-18: write must symmetrize with read's inferBaseType fallback. Inference covers only
+// 1- and 2-byte widths (REAL/LREAL share 4/8 bytes with DINT/LINT). Validates: NO-SPEC.
 func TestWriteToNode_FallsBackToInferredType(t *testing.T) {
 	// Unknown 2-byte type — write should fall back to INT.
 	sym := &symbol{
@@ -187,9 +183,7 @@ func TestWriteToNode_STRING_HappyPath(t *testing.T) {
 	}
 }
 
-// ============================================================
-// symbol.parse — basic types
-// ============================================================
+// symbol.parse: basic types
 
 // Validates: R-PARSE-007.
 func TestSymbolParseBasicTypes(t *testing.T) {
@@ -289,9 +283,7 @@ func TestSymbolParseAliasScalarStillResolves(t *testing.T) {
 	}
 }
 
-// ============================================================
 // writeToNode round-trip tests
-// ============================================================
 
 // Validates: R-PARSE-007 (write/read symmetry).
 func TestWriteToNodeRoundTrip(t *testing.T) {
@@ -622,9 +614,7 @@ func TestWriteToNodeStructInvalidJSON(t *testing.T) {
 	}
 }
 
-// ==========================================================================
 // STRING edge cases
-// ==========================================================================
 
 // Validates: R-PARSE-005.
 func TestSymbolParseSTRING_NoNullTerminator(t *testing.T) {
@@ -738,9 +728,7 @@ func TestSymbolParseSTRING_SpecialChars(t *testing.T) {
 	}
 }
 
-// ============================================================
 // REAL/LREAL special values (NaN, Inf, -Inf, -0, subnormal)
-// ============================================================
 
 // Validates: R-PARSE-007.
 func TestSymbolParseFloatSpecial(t *testing.T) {
@@ -818,9 +806,7 @@ func TestWriteToNodeFloatSpecial(t *testing.T) {
 	})
 }
 
-// ============================================================
 // DATE/TIME boundary values and aliases
-// ============================================================
 
 // Validates: R-PARSE-007.
 func TestSymbolParseTemporalTypes(t *testing.T) {
@@ -898,15 +884,11 @@ func TestWriteToNodeTemporalAliases(t *testing.T) {
 	}
 }
 
-// ==========================================================================
 // Deeply nested struct parsing
-// ==========================================================================
 
 // Validates: R-PARSE-001.
 func TestParseNestedStructThreeLevels(t *testing.T) {
-	// ST_Inner { value: INT }
-	// ST_Middle { inner: ST_Inner, count: BYTE }
-	// ST_Outer { middle: ST_Middle, flag: BOOL }
+	// ST_Outer{middle: ST_Middle{inner: ST_Inner{value INT}, count BYTE}, flag BOOL}
 	innerChild := &symbol{Name: "value", FullName: "o.middle.inner.value", DataType: "INT", Length: 2, Offset: 0}
 	inner := &symbol{
 		Name: "inner", FullName: "o.middle.inner", DataType: "ST_Inner", Length: 2, Offset: 0,
@@ -953,9 +935,7 @@ func TestParseNestedStructThreeLevels(t *testing.T) {
 	}
 }
 
-// ==========================================================================
 // Struct write with nested children
-// ==========================================================================
 
 // Validates: R-PARSE-001.
 func TestWriteToNodeNestedStruct(t *testing.T) {
@@ -986,9 +966,7 @@ func TestWriteToNodeNestedStruct(t *testing.T) {
 	}
 }
 
-// ==========================================================================
 // WSTRING (UTF-16LE) parse/write tests
-// ==========================================================================
 
 // Validates: R-PARSE-007 (WSTRING).
 func TestParseWSTRING_ASCII(t *testing.T) {
@@ -1184,14 +1162,10 @@ func TestWriteWSTRING_RoundTrip(t *testing.T) {
 	}
 }
 
-// ==========================================================================
 // Bit-level operations tests
-// ==========================================================================
 
-// Bit symbols in TwinCAT have DataType="BOOL" — the BitValue flag affects
-// addressing (offset encodes bit position) but NOT parsing. Handle-based
-// reads return data matching the declared DataType. Tests verify that
-// BitValue flag does NOT interfere with normal type parsing.
+// Bit symbols carry DataType="BOOL"; BitValue affects addressing (offset encodes the bit)
+// but not parsing. These tests check BitValue does not interfere with parsing.
 
 // Validates: R-PARSE-007.
 func TestParseBitSymbol_True(t *testing.T) {
@@ -1410,10 +1384,7 @@ func TestParseWithBaseType_FallbackToInfer(t *testing.T) {
 // instead of writing a malformed sequence to the PLC.
 // Validates: R-PARSE-004.
 func TestWSTRINGSurrogatePairTruncation(t *testing.T) {
-	// String with one BMP char followed by a non-BMP char (encodes as 2
-	// UTF-16 code units forming a surrogate pair).
-	// "A" = 1 code unit, "𝐀" (MATHEMATICAL BOLD CAPITAL A, U+1D400) = 2
-	// code units (surrogate pair).
+	// "A" is 1 UTF-16 code unit; U+1D400 is a non-BMP char encoded as a surrogate pair (2 units).
 	value := "A\U0001D400"
 	encoded := utf16.Encode([]rune(value))
 	if len(encoded) != 3 {
@@ -1429,11 +1400,8 @@ func TestWSTRINGSurrogatePairTruncation(t *testing.T) {
 		t.Errorf("expected low surrogate in 0xDC00-0xDFFF, got 0x%04X", encoded[2])
 	}
 
-	// symbol with Length such that maxChars = (Length-2)/2 lands the
-	// truncation between the high+low surrogates. Length=6 => maxChars=2,
-	// truncate keeps encoded[0:2] = ['A', high-surrogate]. The surrogate
-	// fix should drop the high surrogate to avoid emitting an unpaired
-	// surrogate to the PLC.
+	// Length=6 gives maxChars=2, so truncation lands between the surrogates; the high surrogate
+	// must be dropped to avoid sending an unpaired surrogate to the PLC.
 	sym := &symbol{
 		Name:     "ws",
 		FullName: "ws",

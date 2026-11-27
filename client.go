@@ -1,12 +1,5 @@
-// Package ads is a pure-Go client for the Beckhoff TwinCAT ADS protocol.
-//
-// Two layers, chosen at construction. Client (this file) is a thin RPC layer: one
-// TCP connection, raw AMS framing, no cache or reconnect -- once it drops, build a
-// new one. Session (session.go) wraps it with the symbol cache, persistent
-// notifications, auto-reconnect and an FSM.
-//
-// Session does NOT embed *Client: raw methods live on *Client, cache-aware ones on
-// *Session. See docs/archive/specs/09-fsm-design.md.
+// Package ads is a pure-Go Beckhoff ADS client. Client is a thin one-connection RPC layer;
+// Session adds symbol cache, notifications, auto-reconnect and an FSM; it does not embed *Client.
 package ads
 
 import (
@@ -26,11 +19,8 @@ import (
 	"time"
 )
 
-// droppedResponseGrace is how long a request already waiting keeps waiting after
-// the transport is seen dead. The drop closes its channel immediately while a
-// reply parsed a moment earlier is still in flight to a recvWorker, and without
-// the grace the drop wins that race -- measured at 40/40 replies discarded against
-// a stub that answers then closes. Only a request with a reply in flight pays it.
+// droppedResponseGrace is how long a waiting request outlives a detected drop, so a
+// reply already in flight to a recvWorker is not lost to the drop closing its channel.
 const droppedResponseGrace = 100 * time.Millisecond
 
 // ErrTransportClosed is returned by every Client method after the underlying
@@ -38,15 +28,9 @@ const droppedResponseGrace = 100 * time.Millisecond
 // Callers reconstruct a new *Client to re-establish.
 var ErrTransportClosed = errors.New("ads: client transport closed")
 
-// resetAfterConnectHint explains a reset landing right after a successful connect.
-// Shared by the log line and the returned error so they cannot drift, and because
-// a consumer that surfaces only the error would otherwise see "client transport
-// closed" and nothing else.
-//
-// All five causes stay, in the order worth checking: naming only the route one has
-// sent people after a mistyped NetID, and eviction by another client on this IP
-// (Beckhoff #49) looks identical on the wire to a missing route.
-func resetAfterConnectHint(source, target AMSAddress) string {
+// resetAfterConnectHint explains a reset right after connect (log line and error).
+// Keep all five causes: eviction by another client looks like a missing route.
+func resetAfterConnectHint(source AMSAddress, target AMSAddress) string {
 	return fmt.Sprintf("a reset right after TCP connect means one of: "+
 		"no route is registered on the PLC for our NetID (%s), "+
 		"the target NetID (%s) does not exist on this PLC, "+
@@ -66,11 +50,9 @@ var ErrRouteNotServed = errors.New("connection dropped before the PLC served any
 // fix: retry. Measured at ~8s after a client restart on a TC3 4024.
 var ErrRouterUnresponsive = errors.New("the PLC's AMS router answered nothing; it is briefly unreachable, not misconfigured")
 
-// ErrEstablishedDropped reports a connection that had been carrying AMS frames
-// and was then dropped by the PLC or something on the path. The route
-// demonstrably existed, so route tables are the wrong place to look; eviction by
-// another client on this host IP, a runtime restart, or the network path are the
-// candidates.
+// ErrEstablishedDropped reports a connection that had carried AMS frames and was
+// then dropped. The route existed, so suspect eviction by another client on this
+// host IP, a runtime restart, or the network path.
 var ErrEstablishedDropped = errors.New("established connection dropped by the PLC or the network")
 
 // framesSeen reports how many AMS frames this client has decoded across both
@@ -79,19 +61,12 @@ func (c *Client) framesSeen() uint64 {
 	return c.framesPrimary.Load() + c.framesPeer.Load()
 }
 
-// wasEstablished reports whether this client ever carried an AMS frame, which is
-// what separates a drop worth diagnosing as a route problem from one worth
-// diagnosing as a lost connection.
-//
-// Note what it does NOT mean: a frame carrying an AMS ErrorCode (a router
-// rejection, a port with no runtime behind it) counts. "The router talked to us"
-// is the claim, not "the route worked".
+// wasEstablished reports whether this client ever carried an AMS frame (a router
+// rejection frame counts): "the router talked to us", not "the route worked".
 func (c *Client) wasEstablished() bool { return c.framesSeen() > 0 }
 
-// uptimeAttr renders how long this client's connection had been up, for a drop
-// log line. Returns a nil-valued attr for a zero dialedAt so the paths that never
-// set it (raw Dial before its DialTimeout, test-built literals) print nothing
-// instead of a duration measured from the zero time.
+// uptimeAttr renders the connection uptime for a drop log line; a zero dialedAt
+// yields an empty attr rather than a duration measured from the zero time.
 func (c *Client) uptimeAttr() slog.Attr {
 	if c.dialedAt.IsZero() {
 		return slog.Attr{}
@@ -99,12 +74,8 @@ func (c *Client) uptimeAttr() slog.Attr {
 	return slog.Duration("uptime", time.Since(c.dialedAt))
 }
 
-// localPort reports the local TCP port of the primary connection, or 0 when
-// there is none.
-//
-// Read it BEFORE the socket is closed: LocalAddr on a closed connection is not
-// reliable, and the port is the field every drop investigation needed to
-// correlate the event against a packet capture.
+// localPort reports the primary connection's local TCP port, or 0 if none. Read it
+// BEFORE closing the socket: LocalAddr on a closed connection is unreliable.
 func (c *Client) localPort() int {
 	c.tx.connMu.Lock()
 	conn := c.tx.connection
@@ -119,11 +90,8 @@ func (c *Client) localPort() int {
 	return addr.Port
 }
 
-// logDropVerdict reports a primary-transport drop, split by whether the connection
-// ever carried a frame: EOF/ECONNRESET look identical whether the socket is 20ms
-// or 20h old, and one shared route hint cost a field investigation hours. Both
-// branches keep "transport down" and go through transportFaultLevel, so an
-// expected RST during a cold-start probe is not an ERROR; tests pin both.
+// logDropVerdict reports a primary drop, split by whether the connection ever carried
+// a frame. Both branches keep "transport down" and use transportFaultLevel.
 func (c *Client) logDropVerdict(err error) {
 	attrs := []any{
 		"localPort", c.localPort(),
@@ -155,21 +123,16 @@ func (c *Client) logDropVerdict(err error) {
 	logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, "listen read error, transport down", attrs...)
 }
 
-// establishedDropHint explains a reset that arrives on a connection which had
-// been working. The route is demonstrably not the problem — it was being served
-// one frame ago — so the causes worth naming are the ones that end a healthy
-// connection.
+// establishedDropHint explains a reset on a connection that had been working; the
+// route was served, so it names the causes that end a healthy connection.
 func establishedDropHint() string {
 	return "this connection had been carrying AMS frames, so the route was being served: " +
 		"look at another client on this host IP taking the router's single per-host TCP slot, " +
 		"a PLC runtime restart or CONFIG toggle, or the network path (a VPN or subnet router in between)"
 }
 
-// isLikelyMissingRoute returns true if err indicates a likely missing-AMS-route
-// condition (PLC closed the TCP connection because no route exists for our
-// NetID). Detects wrapped io.EOF and ECONNRESET via the standard
-// errors.Is/As mechanism. Used by listen to add a hint to the
-// "transport down" log line.
+// isLikelyMissingRoute reports whether err (wrapped io.EOF or ECONNRESET) suggests
+// the PLC closed the connection for lack of a route to our NetID.
 func isLikelyMissingRoute(err error) bool {
 	if err == nil {
 		return false
@@ -186,21 +149,13 @@ func isLikelyMissingRoute(err error) bool {
 	return errors.Is(err, syscall.ECONNRESET)
 }
 
-// NotificationHandler is the callback the recvWorker invokes when it decodes
-// a DeviceNotification packet. Session installs its handleNotification here;
-// raw Client consumers (web ADS browser, CLI tools, AMS routers) install
-// their own. ctx is the Client's internal worker context — observe Done()
-// to abort long-running handler work on Close. handle, timestamp, content
-// are the parsed notification fields (handle = PLC-assigned ID, timestamp =
-// Windows FILETIME, content = raw payload bytes).
+// NotificationHandler is called for each decoded DeviceNotification sample. ctx is
+// the Client's worker context (observe Done() to abort on Close); handle is the
+// PLC-assigned ID, timestamp a Windows FILETIME, content the raw payload.
 type NotificationHandler func(ctx context.Context, handle uint32, timestamp uint64, content []byte)
 
-// Client is the Beckhoff-equivalent thin RPC layer. One TCP connection, raw
-// AMS framing, request multiplexing via InvokeID, listen + transmit + recv
-// worker goroutines. No cache, no FSM, no reconnect, no callbacks.
-//
-// Lifetime states are exactly two: alive (Dial succeeded, Close not yet
-// called, transport not yet observed as dropped) and closed. Once closed,
+// Client is a thin RPC layer: one TCP connection, raw AMS framing, requests
+// multiplexed by InvokeID. No cache, FSM or reconnect. Once closed or dropped,
 // every public method returns ErrTransportClosed.
 type Client struct {
 	ip   string
@@ -219,31 +174,23 @@ type Client struct {
 	// inside it (0x701/0x702 per item, a TwinCAT 2 seen): release one by one.
 	sumReleaseRefused atomic.Bool
 
-	// notify is invoked from recvWorker when a DeviceNotification packet
-	// arrives. nil means raw Client (no dispatch). Session installs a
-	// closure pointing at its handleNotification method.
+	// notify is invoked for each decoded notification sample; nil means raw Client
+	// (no dispatch). Session installs its handleNotification here.
 	notifyMu sync.RWMutex
 	notify   NotificationHandler
 
-	// ondrop is invoked once on listen / transmitWorker error. nil means
-	// raw Client (no auto-recovery — caller observes via ErrTransportClosed
-	// from subsequent RPCs). Session installs s.triggerReconnect.
+	// ondrop is invoked once on a listen/transmitWorker error; nil means raw Client
+	// (callers see ErrTransportClosed). Session installs one that tells its conn table.
 	ondropMu    sync.RWMutex
 	ondrop      func()
 	ondropFired atomic.Bool // listen and transmitWorker can both report the same drop
 
-	// handshaking counts route probe / registration regions in flight; see
-	// beginHandshake for why transport faults are demoted to Debug then. A
-	// counter rather than a flag so overlapping regions cannot have the inner
-	// one re-enable ERROR logging while the outer is still running.
+	// handshaking counts route probe/registration regions in flight (see beginHandshake).
+	// A counter, not a flag, so an inner region ending cannot re-enable logging early.
 	handshaking atomic.Int64
 
-	// AMS frames decoded, split by which socket they arrived on. Together they
-	// answer what decides how a drop is reported: did this connection ever work?
-	// Two counters because either alone is wrong -- a peer-answering device decodes
-	// zero frames on its primary for its whole healthy life, while one shared
-	// counter lets a peer frame vote the primary "established". The verdict is any
-	// frame on any socket; both counts are logged so the silent one is visible.
+	// AMS frames decoded per socket; any frame on either means "established". Two
+	// counters because a peer-answering device decodes zero primary frames while healthy.
 	framesPrimary atomic.Uint64
 	framesPeer    atomic.Uint64
 
@@ -251,17 +198,12 @@ type Client struct {
 	// logs once per interval.
 	gate logGate
 
-	// When this connection was established, for the uptime on a drop. Set in the
-	// literal before publishing and never written again -- readFrames reads it from
-	// the listen goroutine. Zero is legitimate, so every log site goes through
-	// uptimeAttr, which prints nothing rather than a ~2000-year duration.
+	// When the connection was established, for the drop-log uptime. Set before the
+	// Client is published and never rewritten; may be zero, so read it via uptimeAttr.
 	dialedAt time.Time
 
-	// dropped closes when THIS client's connection is gone: disconnected stops new
-	// requests, this releases the ones already blocked on a reply that will never
-	// come. Per-Client, not per-transport -- a Session reuses one transport across
-	// reconnects, and on the transport a stale client's listen goroutine signalled
-	// it after the replacement had re-armed it, killing every new request.
+	// dropped closes when this client's connection is gone: disconnected stops new
+	// requests, this releases the ones already blocked on a reply.
 	dropped  chan struct{}
 	dropOnce sync.Once
 
@@ -273,35 +215,36 @@ type Client struct {
 
 	closeOnce sync.Once
 
-	// peerConns are inbound connections the PLC opened to us; see AcceptPeerConn.
-	// peerClosed latches once closePeerConns has run: the accept loop outlives a
-	// teardown by design, so it can still offer connections to a Client that is
-	// going away, and adopting one then breaks the wait for this Client's workers.
+	// peerConns are inbound PLC connections (see AcceptPeerConn). peerClosed latches after
+	// closePeerConns: the accept loop outlives teardown; a late adopt breaks the worker wait.
 	peerMu     sync.Mutex
 	peerConns  []net.Conn
 	peerClosed bool
 }
 
 // setSource replaces the source AMS address stamped on every request. Local mode
-// learns its real address from the router only after the Client is published,
-// since the handshake needs a live Client -- without this every later request
-// carried the auto-derived placeholder. It is also what makes encode's connMu
-// snapshot of c.source mean anything.
+// learns its real address only after the Client is published, since the handshake needs it live.
 func (c *Client) setSource(addr AMSAddress) {
 	c.tx.connMu.Lock()
 	c.source = addr
 	c.tx.connMu.Unlock()
 }
 
-// sourceAddr returns the source AMS address under the mutex that guards it.
-// readFrames logs it from the listen goroutine while a local-mode handshake may
-// be writing it via setSource — both callers of setSource publish the Client,
-// and so start the workers, before the handshake that assigns the address.
-// encodeTo (ams.go) already takes connMu for the same reason.
+// sourceAddr returns the source AMS address under connMu: the listen goroutine
+// logs it while a local-mode handshake may be writing it via setSource.
 func (c *Client) sourceAddr() AMSAddress {
 	c.tx.connMu.Lock()
 	defer c.tx.connMu.Unlock()
 	return c.source
+}
+
+// closeConn closes the socket, which ends the listen goroutine's read.
+func (c *Client) closeConn() {
+	c.tx.connMu.Lock()
+	if c.tx.connection != nil {
+		_ = c.tx.connection.Close() // a shutdown: the socket's error says nothing
+	}
+	c.tx.connMu.Unlock()
 }
 
 // markDropped releases every request waiting on this client's connection.
@@ -320,51 +263,69 @@ func (c *Client) markDropped() {
 func Dial(
 	ip string,
 	port int,
-	target, source AMSAddress,
+	target AMSAddress, source AMSAddress,
 	requestTimeout time.Duration,
 	opts ...ClientOption,
 ) (*Client, error) {
 	if requestTimeout <= 0 {
 		requestTimeout = 5 * time.Second
 	}
+	cfg := clientConfig{
+		ip: ip, port: port, target: target, source: source,
+		requestTimeout: requestTimeout, logger: getDefaultLogger(),
+		parent: context.Background(), invokeIDs: new(atomic.Uint32),
+	}
+	// Dial takes no ctx; the timeout bounds the dial.
+	dialer := net.Dialer{Timeout: requestTimeout}
+	tcpConn, err := dialer.DialContext(context.Background(), "tcp", net.JoinHostPort(ip, strconv.Itoa(port)))
+	if err != nil {
+		return nil, newError(CodeTCPDialFailed, "Dial", fmt.Errorf("%s:%d: %w", ip, port, err))
+	}
+	configureKeepAlive(tcpConn)
+	c := newClient(tcpConn, cfg)
+	for _, opt := range opts {
+		opt(c)
+	}
+	c.startWorkers()
+	return c, nil
+}
+
+// clientConfig is what a new Client is made with.
+type clientConfig struct {
+	ip             string
+	port           int
+	target         AMSAddress
+	source         AMSAddress
+	requestTimeout time.Duration
+	logger         *slog.Logger
+	parent         context.Context // the Client's context is a child of it
+	invokeIDs      *atomic.Uint32
+}
+
+// newClient wraps one dialed connection in a Client with a transport of its
+// own; the caller wires it and then starts its workers.
+func newClient(conn net.Conn, cfg clientConfig) *Client {
 	c := &Client{
-		ip:             ip,
-		port:           port,
-		target:         target,
-		source:         source,
-		requestTimeout: requestTimeout,
-		logger:         getDefaultLogger(),
+		ip:             cfg.ip,
+		port:           cfg.port,
+		target:         cfg.target,
+		source:         cfg.source,
+		requestTimeout: cfg.requestTimeout,
+		logger:         cfg.logger,
 		dropped:        make(chan struct{}),
+		dialedAt:       time.Now(), // read by the listen goroutine: set before it starts
 		tx: &transport{
+			connection:     conn,
 			sendChannel:    make(chan []byte),
 			systemResponse: make(chan []byte, 1),
 			recvQueue:      make(chan []byte, recvQueueSize),
 			notifQueue:     make(chan []byte, notifQueueSize),
 			activeRequests: map[uint32]chan amsReply{},
+			invokeIDs:      cfg.invokeIDs,
 		},
 	}
-	for _, opt := range opts {
-		opt(c)
-	}
-	c.ctx, c.cancel = context.WithCancel(context.Background()) //nolint:gosec // cancel stored on c.cancel and called from Close.
-
-	tcpConn, err := net.DialTimeout(
-		"tcp",
-		net.JoinHostPort(ip, strconv.Itoa(port)),
-		requestTimeout,
-	)
-	if err != nil {
-		c.cancel()
-		return nil, newError(CodeTCPDialFailed, "Dial", fmt.Errorf("%s:%d: %w", ip, port, err))
-	}
-	c.tx.connection = tcpConn
-	configureKeepAlive(tcpConn)
-	// Before startWorkers, so nothing can be reading it concurrently. The literal
-	// above is built before the dial, so this is the first point at which there is
-	// a connection time to record.
-	c.dialedAt = time.Now()
-	c.startWorkers()
-	return c, nil
+	c.ctx, c.cancel = context.WithCancel(cfg.parent)
+	return c
 }
 
 // Close cancels worker goroutines, closes the TCP connection, and waits for
@@ -444,29 +405,20 @@ func (c *Client) SetOnDrop(fn func()) {
 	c.ondropMu.Unlock()
 }
 
-// beginHandshake marks a route probe or registration as in flight, during which a
-// dropped connection and an unanswered request are expected: the cold start is
-// probe -> rejected -> register -> redial -> probe. Logging those at ERROR
-// misreports a connect that is progressing, and holds downstream log-based health
-// checks in a starting state. Errors still reach the caller unchanged.
+// beginHandshake marks a route probe/registration in flight, when drops and unanswered
+// requests are expected (probe, rejected, register, redial); transport faults log at Debug.
 func (c *Client) beginHandshake() {
 	c.handshaking.Add(1)
 }
 
-// endHandshake closes a region opened by beginHandshake. Pairs must match; a
-// count that never returns to zero would silence real faults for the life of
-// the client, so callers defer this immediately.
+// endHandshake closes a beginHandshake region. A count that never returns to zero
+// would silence real faults, so callers defer it immediately.
 func (c *Client) endHandshake() {
 	if c.handshaking.Add(-1) >= 0 {
 		return
 	}
-	// Unbalanced release: a negative count reads as "not handshaking" only by
-	// accident, and would then need two begins to demote again. Clamp with a CAS
-	// rather than a Store so a region opened AFTER this decision is not erased —
-	// note the narrower claim: a begin that raced the decrement itself is already
-	// folded into it by the Add, and this cannot recover that. The branch is only
-	// reachable via a begin/end imbalance, which is a programming error, so say so
-	// once instead of silently repairing it forever.
+	// Unbalanced end (a programming error): warn, then clamp to 0 with a CAS, not a
+	// Store, so a region opened after this decision is not erased.
 	logCode(c.ctx, c.logger, slog.LevelWarn, CodeSessionHandshakeUnbalanced, nil,
 		"endHandshake without a matching beginHandshake; clamping", "count", c.handshaking.Load())
 	for {
@@ -480,11 +432,8 @@ func (c *Client) endHandshake() {
 	}
 }
 
-// transportFaultLevel returns the level for a transport fault: Debug during a
-// handshake, Warn otherwise (a reconnect handles it). Use it for every TRANSPORT fault, all of which are
-// expected states of the probe -> register -> redial cold start. Do NOT use it for
-// protocol or programming faults -- a handshake never produces those, and demoting
-// them would hide corruption.
+// transportFaultLevel is Debug during a handshake, Warn otherwise. Use it for
+// transport faults only: demoting protocol or programming faults would hide corruption.
 func (c *Client) transportFaultLevel() slog.Level {
 	if c.handshaking.Load() > 0 {
 		return slog.LevelDebug
@@ -493,13 +442,8 @@ func (c *Client) transportFaultLevel() slog.Level {
 }
 
 func (c *Client) callOnDrop() {
-	// Release every request on THIS client so they fail fast instead of waiting out
-	// a timeout on a dead socket: a 40-symbol batch that lost the link at symbol 3
-	// took 3m10s to return, holding the subscribe window open throughout.
-	//
-	// Deliberately does NOT touch tx.disconnected, which lives on the transport a
-	// Session reuses and which Session owns. Setting it here let a stale client's
-	// listen goroutine flip it back after the replacement had cleared it.
+	// Release every request on THIS client so they fail fast instead of waiting
+	// out a timeout on a dead socket.
 	c.markDropped()
 	if !c.ondropFired.CompareAndSwap(false, true) {
 		return
@@ -512,10 +456,8 @@ func (c *Client) callOnDrop() {
 	}
 }
 
-// startWorkers spawns the listen, transmit, and recvWorker goroutines.
-// Called by Dial after the TCP socket is established, and by Session at
-// every successful dial / redial. Each goroutine ends on c.ctx.Done() or
-// transport-level error.
+// startWorkers spawns the listen, transmit, notif and recv goroutines, each ending
+// on c.ctx.Done() or a transport error.
 func (c *Client) startWorkers() {
 	c.waitGroup.Add(3 + recvWorkerCount)
 	go c.listen()
@@ -528,9 +470,7 @@ func (c *Client) startWorkers() {
 
 func (c *Client) listen() {
 	defer c.waitGroup.Done()
-	// Snapshot under the mutex that guards it. A reconnect writes tx.connection
-	// while dialing, and reading it bare here raced that write — reported by -race
-	// against the reconnect loop, which dials a fresh connection per attempt.
+	// Snapshot under connMu: a reconnect writes tx.connection while dialing.
 	c.tx.connMu.Lock()
 	conn := c.tx.connection
 	c.tx.connMu.Unlock()
@@ -541,17 +481,13 @@ func (c *Client) listen() {
 	c.readFrames(conn, true)
 }
 
-// AcceptPeerConn adopts a connection the PLC opened TO US, reading its frames into
-// the same response mux. Some devices treat a registered route as a peer router:
-// they process our requests on our connection but answer over one they open back
-// to us. Frames carry their own invokeID, so responses match regardless of which
-// socket they arrive on.
+// AcceptPeerConn reads a connection the PLC opened to us into the response mux;
+// some devices answer our requests over such a connection.
+//
+// Deprecated: a Session adopts these itself. It goes unexported in v3.
 func (c *Client) AcceptPeerConn(conn net.Conn) {
-	// Refuse once the adopted connections were dropped for a teardown: the PLC
-	// re-dials after every drop, which is exactly when teardown runs, so adopting
-	// here leaks an fd, blocks tearDownAndReset's wait in io.ReadFull for ever, and
-	// Adds to a WaitGroup whose Wait may already be running at zero. The Add stays
-	// in the same critical section as the flag check.
+	// Refuse after teardown (the PLC re-dials then): adopting would leak an fd, block
+	// tearDownAndReset's wait and Add to a WaitGroup in Wait. Keep the Add under peerMu.
 	c.peerMu.Lock()
 	if c.peerClosed || (c.ctx != nil && c.ctx.Err() != nil) {
 		c.peerMu.Unlock()
@@ -564,13 +500,12 @@ func (c *Client) AcceptPeerConn(conn net.Conn) {
 	c.waitGroup.Add(1)
 	c.peerMu.Unlock()
 
-	c.logger.Info("adopted an inbound connection from the PLC (peer-route behaviour)",
+	c.logger.Info("adopted an inbound connection from the PLC (peer-route behavior)",
 		"remote", conn.RemoteAddr().String())
 	go func() {
 		defer c.waitGroup.Done()
-		// This reader owns the socket. readFrames returns on ctx.Done() and on any
-		// read error without touching conn, so without this every connection the
-		// PLC ever opened would cost an fd for the life of the Client.
+		// This reader owns the socket: readFrames returns without closing conn, so
+		// without this every PLC-opened connection would leak an fd.
 		defer func() {
 			_ = conn.Close()
 			c.forgetPeerConn(conn)
@@ -579,9 +514,8 @@ func (c *Client) AcceptPeerConn(conn net.Conn) {
 	}()
 }
 
-// forgetPeerConn drops one adopted connection from the list. Without it the slice
-// only ever grows: a device that re-dials on each of its own drops would
-// accumulate an entry per connection for the life of the Client.
+// forgetPeerConn drops one adopted connection from the list, so a device that
+// re-dials does not grow it for the life of the Client.
 func (c *Client) forgetPeerConn(conn net.Conn) {
 	c.peerMu.Lock()
 	defer c.peerMu.Unlock()
@@ -593,9 +527,8 @@ func (c *Client) forgetPeerConn(conn net.Conn) {
 	}
 }
 
-// closePeerConns drops every adopted inbound connection and refuses further ones.
-// Called from Close and from tearDownAndReset so a reader blocked on one cannot
-// hold up the wait for this Client's workers.
+// closePeerConns drops every adopted connection and refuses further ones, so a
+// blocked reader cannot hold up the worker wait (Close, tearDownAndReset).
 func (c *Client) closePeerConns() {
 	c.peerMu.Lock()
 	conns := c.peerConns
@@ -607,12 +540,8 @@ func (c *Client) closePeerConns() {
 	}
 }
 
-// readFrames pumps AMS frames from conn into the transport's queues.
-//
-// primary distinguishes our own connection from an adopted inbound one. Losing
-// the primary connection means the transport is down and reconnect must fire;
-// losing an inbound one does not — the PLC can simply dial again, and treating it
-// as a drop would tear down a working session.
+// readFrames pumps AMS frames from conn into the transport's queues. Losing the
+// primary connection fires a drop; losing an inbound one does not (the PLC re-dials).
 func (c *Client) readFrames(conn net.Conn, primary bool) {
 	reader := bufio.NewReader(conn)
 	const maxAMSPacket = 4 * 1024 * 1024
@@ -674,9 +603,7 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 			c.callOnDrop()
 			return
 		}
-		// A full frame arrived. Counted here rather than in listen because this is
-		// the only decode loop and it serves both socket directions; see
-		// framesPrimary for why the split matters.
+		// A full frame arrived; counted here, the only decode loop for both sockets.
 		if primary {
 			c.framesPrimary.Add(1)
 		} else {
@@ -723,9 +650,8 @@ type notifSample struct {
 	content   []byte
 }
 
-// notifWorker decodes notification frames in arrival order and hands each
-// sample to the shard of its handle, so one handle's samples are never
-// reordered while different handles are handled in parallel.
+// notifWorker decodes notification frames in arrival order and routes each sample to
+// its handle's shard: one handle never reorders, different handles run in parallel.
 func (c *Client) notifWorker() {
 	defer c.waitGroup.Done()
 	shards := make([]chan notifSample, notifShardCount)
@@ -823,11 +749,8 @@ func (c *Client) handleReceive(ctx context.Context, data []byte) {
 					"id", header.InvokeID, "command", header.Command)
 			}
 		} else {
-			// Stale invokeID. Expected during reconnect cleanup or shutdown:
-			// activeRequests was cleared, late PLC responses arrive after.
-			// Always Debug — Client has no FSM context to distinguish more
-			// precisely; production debugging uses the InvokeID + command
-			// pair to spot true protocol bugs.
+			// Stale invokeID, expected after reconnect cleanup or shutdown. Always Debug:
+			// Client cannot tell it from a protocol bug; use InvokeID + command.
 			c.logger.Debug("received packet with unknown invokeID",
 				"invokeID", header.InvokeID,
 				"command", header.Command)
@@ -852,13 +775,8 @@ func (c *Client) transmitWorker() {
 			return
 		case data := <-c.tx.sendChannel:
 			c.logger.Log(context.Background(), LevelTrace, fmt.Sprintf("Sending %d bytes", len(data)))
-			// Bound the write. Without a deadline a send into a backed-up buffer
-			// blocks here for as long as the kernel retries (tcp_retries2, ~15
-			// minutes), and callOnDrop below is only reached on an error, so a
-			// wedged link never reports itself. The deadline turns that into the
-			// error case this loop already handles. Same budget as a request: a
-			// write that cannot drain in the time a caller waits for its reply is
-			// not going to.
+			// Bound the write: without a deadline a wedged link blocks here for the kernel
+			// retry period (~15 min) and never reports a drop. Same budget as a request.
 			if err := conn.SetWriteDeadline(time.Now().Add(c.requestTimeout)); err != nil {
 				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error setting the write deadline, transport down")
 				c.callOnDrop()
@@ -938,15 +856,12 @@ func (c *Client) ReleaseHandle(ctx context.Context, handle uint32) error {
 	return c.Write(ctx, uint32(GroupSymbolReleaseHandle), 0, handleBytes)
 }
 
-// send is the local-mode handshake primitive. NOT safe for concurrent use —
-// it consumes from the shared systemResponse channel. Used by Session for
-// the local AMS handshake during Connect/Reconnect.
+// send is the local-mode handshake primitive. NOT safe for concurrent use: it
+// consumes the shared systemResponse channel.
 func (c *Client) send(data []byte) ([]byte, error) {
-	c.tx.currentRequest.Add(1)
-	c.tx.chanMu.RLock()
+	c.tx.nextInvokeID()
 	sendCh := c.tx.sendChannel
 	sysCh := c.tx.systemResponse
-	c.tx.chanMu.RUnlock()
 	dropped := c.dropped
 	ctx, cancel := context.WithTimeout(c.ctx, c.requestTimeout)
 	defer cancel()
@@ -982,11 +897,8 @@ func (c *Client) send(data []byte) ([]byte, error) {
 	}
 }
 
-// sendRequest is the single-shot RPC primitive behind every Client method: encode
-// the frame, register a response channel, hand it to the transmit worker, wait.
-// The caller's ctx is merged with requestTimeout, whichever fires first. Returns
-// ErrTransportClosed at once on a known-dead transport; otherwise no retry, and
-// mid-flight drops surface as ctx errors for Session to handle.
+// sendRequest is the single-shot RPC behind every Client method; ctx merges with requestTimeout.
+// No retry: a dead transport returns ErrTransportClosed, mid-flight drops surface as ctx errors.
 func (c *Client) sendRequest(ctx context.Context, command CommandID, data []byte) ([]byte, error) {
 	return c.sendRequestTo(ctx, c.target, command, data)
 }
@@ -998,7 +910,7 @@ func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command C
 		return nil, transportClosed()
 	}
 	c.tx.activeRequestLock.Lock()
-	id := c.tx.currentRequest.Add(1)
+	id := c.tx.nextInvokeID()
 	responseCh := make(chan amsReply, 1)
 	c.tx.activeRequests[id] = responseCh
 	c.tx.activeRequestLock.Unlock()
@@ -1013,16 +925,13 @@ func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command C
 	pack, err := c.encodeTo(target, command, data, id)
 	if err != nil {
 		err = newError(CodeFrameEncodeFailed, "", err)
-		logCode(ctx, c.logger, slog.LevelError, CodeFrameEncodeFailed, err, "Error during sendRequest encode")
+		logCode(ctx, c.logger, slog.LevelDebug, CodeFrameEncodeFailed, err, "Error during sendRequest encode")
 		return nil, err
 	}
-	c.tx.chanMu.RLock()
 	sendCh := c.tx.sendChannel
-	c.tx.chanMu.RUnlock()
 	dropped := c.dropped
-	// Merge caller ctx with c.requestTimeout. ctx==nil falls back to the
-	// Client's own ctx so callers passing context.Background() still get
-	// the configured request timeout AND respect Close-driven cancel.
+	// Merge caller ctx with requestTimeout; a nil ctx falls back to the Client's own,
+	// so Close still cancels.
 	if ctx == nil {
 		ctx = c.ctx
 	}
@@ -1039,9 +948,8 @@ func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command C
 	case <-ctx.Done():
 		return nil, c.requestAbortedLog(ctx)
 	case <-dropped:
-		// The transport died while this request was in flight. Give a reply that
-		// is already in the receive pipeline a bounded moment to land before
-		// giving up — see droppedResponseGrace.
+		// Transport died mid-request: let a reply already in the receive pipeline
+		// land (droppedResponseGrace).
 		grace := time.NewTimer(droppedResponseGrace)
 		defer grace.Stop()
 		select {

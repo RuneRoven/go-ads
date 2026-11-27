@@ -13,7 +13,7 @@ func TestStalledHandles(t *testing.T) {
 	defer srv.stop()
 	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
 	m := sess.notifications
-	add := func(h uint32, name string, expect, silentFor time.Duration) {
+	add := func(h uint32, name string, expect time.Duration, silentFor time.Duration) {
 		r := m.rateFor(name, expect, 0)
 		r.lastArrival.Store(int64(monoNow() - silentFor))
 		m.activeNotifications[h] = activeNotification{Sym: &symbol{FullName: name}, rate: r}
@@ -35,7 +35,7 @@ func TestStalledHandles_AllowsMaxDelay(t *testing.T) {
 	defer srv.stop()
 	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
 	m := sess.notifications
-	add := func(h uint32, name string, maxDelay, silentFor time.Duration) {
+	add := func(h uint32, name string, maxDelay time.Duration, silentFor time.Duration) {
 		r := m.rateFor(name, 10*time.Millisecond, maxDelay)
 		r.lastArrival.Store(int64(monoNow() - silentFor))
 		m.activeNotifications[h] = activeNotification{Sym: &symbol{FullName: name}, rate: r}

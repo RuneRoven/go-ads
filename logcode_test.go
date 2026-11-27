@@ -149,7 +149,7 @@ func TestLogRecordProblem(t *testing.T) {
 		{name: "uncoded warn fails", file: "session.go", level: slog.LevelWarn, msg: "other", want: "without a code"},
 		{
 			name: "unknown code fails", file: "session.go", level: slog.LevelError, msg: "x",
-			attrs: map[string]string{"code": "ads.no.such", "category": "bug"}, want: "not in the catalogue",
+			attrs: map[string]string{"code": "ads.no.such", "category": "bug"}, want: "not in the catalog",
 		},
 		{
 			name: "wrong category fails", file: "session.go", level: slog.LevelError, msg: "x",
@@ -168,7 +168,7 @@ func TestLogRecordProblem(t *testing.T) {
 
 // logSiteKey names a log site by file, enclosing function and message, which
 // survive edits that move lines.
-func logSiteKey(file, fn, msg string) string {
+func logSiteKey(file string, fn string, msg string) string {
 	return fmt.Sprintf("%s %s %q", file, fn, msg)
 }
 
@@ -259,7 +259,7 @@ func uncodedLogCall(n ast.Node) (string, bool) {
 }
 
 // logRecordProblem: a record the library writes at Warn or above needs a
-// catalogued code with its category.
+// cataloged code with its category.
 func logRecordProblem(file string, level slog.Level, msg string, attrs map[string]string) string {
 	if level < slog.LevelWarn || strings.HasSuffix(file, "_test.go") {
 		return ""
@@ -268,10 +268,10 @@ func logRecordProblem(file string, level slog.Level, msg string, attrs map[strin
 	if !ok {
 		return fmt.Sprintf("%s logged %q at %s without a code", file, msg, level)
 	}
-	def, ok := catalogue[Code(code)]
+	def, ok := catalog[Code(code)]
 	switch {
 	case !ok:
-		return fmt.Sprintf("%s logged code %q, which is not in the catalogue", file, code)
+		return fmt.Sprintf("%s logged code %q, which is not in the catalog", file, code)
 	case !def.byReturnCode && attrs["category"] != string(def.category):
 		return fmt.Sprintf("%s logged %s with category %q, want %q", file, code, attrs["category"], def.category)
 	default:
@@ -280,7 +280,7 @@ func logRecordProblem(file string, level slog.Level, msg string, attrs map[strin
 }
 
 // recordSite is the function and file that wrote r.
-func recordSite(r slog.Record) (fn, file string) {
+func recordSite(r slog.Record) (fn string, file string) {
 	if r.PC == 0 {
 		return "", ""
 	}

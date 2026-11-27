@@ -25,7 +25,7 @@ type symbolRate struct {
 
 // rateFor returns the symbol's rate, creating it on first subscribe, and sets
 // its expectation. Caller holds notifications.lock.
-func (m *notificationManager) rateFor(name string, expect, maxDelay time.Duration) *symbolRate {
+func (m *notificationManager) rateFor(name string, expect time.Duration, maxDelay time.Duration) *symbolRate {
 	if m.rates == nil {
 		m.rates = make(map[string]*symbolRate)
 	}
@@ -64,7 +64,7 @@ func (sess *Session) expectedInterval(r notifRequest) time.Duration {
 
 // checkDeliveryRates warns once per connection about cyclic subscriptions that
 // delivered far fewer samples than expected since prev; returns the next snapshot.
-func (sess *Session) checkDeliveryRates(prev map[*symbolRate]uint64, window time.Duration) map[*symbolRate]uint64 {
+func (sess *Session) checkDeliveryRates(prev map[*symbolRate]uint64, window time.Duration) map[*symbolRate]uint64 { //nolint:unparam // the window is named where it is chosen
 	type slowSub struct {
 		name           string
 		expect, actual time.Duration

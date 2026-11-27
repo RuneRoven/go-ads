@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,18 +15,11 @@ import (
 	"time"
 )
 
-// reconnect_lifecycle_test.go — how a reconnect ends, and the rule that it can
-// never end in a state nobody can get out of.
-//
-// The consumer contract this protects: benthos-umh never calls Reconnect and
-// never inspects the FSM. It polls IsClosed(), and on true it drops the session
-// and builds a new one (read.go:109/154). So a session that is neither connected
-// nor closed is invisible to it — no data flows, nothing rebuilds, forever.
-// Every exit from Reconnect must therefore leave the session Connected or Closed.
+// reconnect_lifecycle_test.go: every exit from Reconnect must leave the session Connected or
+// Closed; consumers poll IsClosed() and never inspect the FSM, so anything else is invisible.
 
-// fastBackoff keeps a reconnect loop quick without making the delays the thing
-// under test. Slow enough that an ignored cancellation is visibly slower than an
-// honoured one.
+// fastBackoff keeps the loop quick, yet slow enough that an ignored cancellation is visibly
+// slower than an honored one.
 func fastBackoff() BackoffConfig {
 	return BackoffConfig{
 		InitialInterval: 50 * time.Millisecond,
@@ -48,27 +40,16 @@ func newTestNotificationManager() *notificationManager {
 	}
 }
 
-// newDialableTestSession builds a Session the reconnect loop can drive against a
-// real address.
-//
-// Deliberately NOT newWiredTestSession: that helper's Client comes from Dial,
-// which gives it a Background context of its own, so tearDownAndReset's wait for
-// the worker goroutines never returns. Production Clients take the session's
-// context (see publishWiredClient), which is what lets a teardown stop them.
+// newDialableTestSession builds a Session the reconnect loop can drive against a real address.
+// Not newWiredTestSession: its Dial Client has a Background context, so teardown never returns.
 func newDialableTestSession(t *testing.T, host string, port int, maxAttempts int) *Session {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 
 	sess := &Session{
-		ip:   host,
-		port: port,
-		tx: &transport{
-			sendChannel:    make(chan []byte),
-			systemResponse: make(chan []byte, 1),
-			recvQueue:      make(chan []byte, recvQueueSize),
-			activeRequests: map[uint32]chan amsReply{},
-		},
+		ip:            host,
+		port:          port,
 		notifications: newTestNotificationManager(),
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		// Production always has one; ensureRoute dereferences it unconditionally.
@@ -84,9 +65,9 @@ func newDialableTestSession(t *testing.T, host string, port int, maxAttempts int
 			shutdown:             cancel,
 		},
 	}
-	sess.lifecycle.state.transitionTo(SessionStateConstructed)
-	sess.lifecycle.state.transitionTo(SessionStateConnecting)
-	sess.lifecycle.state.transitionTo(SessionStateConnected)
+	sess.lifecycle.state.set(SessionStateConstructed)
+	sess.lifecycle.state.set(SessionStateConnecting)
+	sess.lifecycle.state.set(SessionStateConnected)
 	return sess
 }
 
@@ -95,19 +76,14 @@ func newDialableTestSession(t *testing.T, host string, port int, maxAttempts int
 func unreachableSession(t *testing.T, maxAttempts int) *Session {
 	t.Helper()
 	sess := newDialableTestSession(t, "127.0.0.1", 1, maxAttempts)
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 	return sess
 }
 
-// TestReconnect_CancelledCtxClosesSession: cancelling the context handed to
-// Reconnect must end the attempt promptly AND leave the session closed.
-//
-// Closed rather than merely stopped, because Reconnecting has no exit to
-// Disconnected (FSM table rows 21-24) — returning early any other way parks the
-// session in Reconnecting, where the single-flight gate turns every later
-// Reconnect into a no-op and the consumer never learns anything is wrong.
-func TestReconnect_CancelledCtxClosesSession(t *testing.T) {
-	// 60 attempts x 50ms: ignoring the ctx takes seconds, honouring it is
+// A cancelled Reconnect returns at once; without auto-reconnect nothing keeps
+// running and the session is Disconnected.
+func TestReconnect_CancelledCtxStopsTheCallOnly(t *testing.T) {
+	// 60 attempts x 50ms: ignoring the ctx takes seconds, honoring it is
 	// immediate, so the two outcomes are unambiguous.
 	sess := unreachableSession(t, 60)
 
@@ -132,16 +108,22 @@ func TestReconnect_CancelledCtxClosesSession(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("Reconnect returned %v, want an error wrapping context.Canceled", err)
 	}
-	if !sess.IsClosed() {
-		t.Error("session not closed after a cancelled reconnect — IsClosed is the consumer's only signal, so it would never rebuild")
+	if sess.IsClosed() {
+		t.Error("session closed by a cancelled Reconnect; only Close ends a session")
 	}
-	if got := sess.lifecycle.state.load(); got != SessionStateClosed {
-		t.Errorf("state = %v, want Closed", got)
+	if got := sess.lifecycle.state.load(); got != SessionStateDisconnected {
+		t.Errorf("state = %v, want Disconnected", got)
+	}
+	before := sess.lifecycle.reconnectAttempts.Load()
+	time.Sleep(200 * time.Millisecond)
+	if n := sess.lifecycle.reconnectAttempts.Load() - before; n != 0 {
+		t.Errorf("%d dials after the cancel; without auto-reconnect nothing retries", n)
 	}
 }
 
 // TestReconnect_EveryExitLeavesConnectedOrClosed is the invariant itself, driven
-// over each way a reconnect can end.
+// over each way a reconnect can end. A cancelled call is not an end: see
+// TestReconnect_CancelledCtxStopsTheCallOnly.
 func TestReconnect_EveryExitLeavesConnectedOrClosed(t *testing.T) {
 	cases := []struct {
 		name string
@@ -152,19 +134,6 @@ func TestReconnect_EveryExitLeavesConnectedOrClosed(t *testing.T) {
 			run: func(t *testing.T) *Session {
 				sess := unreachableSession(t, 2)
 				_ = sess.Reconnect(context.Background())
-				return sess
-			},
-		},
-		{
-			name: "context cancelled",
-			run: func(t *testing.T) *Session {
-				sess := unreachableSession(t, 60)
-				ctx, cancel := context.WithCancel(context.Background())
-				done := make(chan struct{})
-				go func() { _ = sess.Reconnect(ctx); close(done) }()
-				time.Sleep(80 * time.Millisecond)
-				cancel()
-				waitFor(t, done, 5*time.Second, "Reconnect after cancellation")
 				return sess
 			},
 		},
@@ -217,20 +186,10 @@ func waitFor(t *testing.T, done <-chan struct{}, d time.Duration, what string) {
 	}
 }
 
-// TestReconnect_CleanupKeepsTheUserChannel is the bug a power-cycle found on
-// hardware and no stub test had caught.
-//
-// Reconnect wipes activeNotifications up front, then issues a best-effort delete
-// for the handles it snapshotted. Session.SumDeleteDeviceNotification clears
-// notificationChannel whenever activeNotifications is empty — a rule that exists
-// so a user who deletes their last subscription can subscribe again with a
-// different channel. During a reconnect that map is empty by construction, so the
-// internal cleanup nils the channel, and resubscribeNotifications then returns
-// early on savedChannel == nil without a single log line.
-//
-// Observed consequence on a power-cycled TC2: reconnect reported success, the FSM
-// said Connected, IsClosed() stayed false, and not one notification ever arrived
-// again. A consumer polling IsClosed() has no way to notice.
+// TestReconnect_CleanupKeepsTheUserChannel: Reconnect wipes activeNotifications, so the
+// cleanup delete empties it and SumDeleteDeviceNotification nils notificationChannel;
+// resubscribe then returns silently on savedChannel == nil and no notification ever arrives.
+// The session still reports Connected and IsClosed() false.
 func TestReconnect_CleanupKeepsTheUserChannel(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -239,7 +198,7 @@ func TestReconnect_CleanupKeepsTheUserChannel(t *testing.T) {
 	c.SetNotificationHandler(sess.handleNotification)
 	// One Add per symbol, which is also what a TC2 does — the shape this bug was
 	// found on.
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
@@ -283,208 +242,144 @@ func TestReconnect_CleanupKeepsTheUserChannel(t *testing.T) {
 	}
 }
 
-// TestReconnect_FailedHandleReleaseIsRetried: the pre-reconnect snapshot is the
-// only record of handles that still exist on the PLC, so it must not be thrown
-// away on a release that did not land.
-//
-// Found by flapping the link against a real TC2 through the proxy: with route
-// registration skipped (a pre-registered route, which is common) the release
-// attempt runs before anything has proved the transport works, reports
-// "requested=3 deleted=0", and the snapshot is cleared anyway. Every flap then
-// leaves another three registrations in the PLC's notification table — the
-// accumulation this cleanup exists to prevent, reintroduced by moving the release
-// earlier.
-func TestReconnect_FailedHandleReleaseIsRetried(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	const attempts = 3
-	sess := newDialableTestSession(t, srv.host, srv.port, attempts)
-
-	var releaseAttempts atomic.Int32
-	// Refuse every delete with a code that is NOT success-equivalent, so no
-	// attempt ever lands and the snapshot must survive for the next one.
-	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
-		releaseAttempts.Add(1)
-		codes := make([]ReturnCode, len(req)/4)
-		for i := range codes {
-			codes[i] = ReturnCodeDeviceError
+// oweOnSubs makes the subs table owe hs, as a lost connection leaves them.
+func oweOnSubs(sess *Session, hs ...uint32) {
+	sess.startShell().postWait(shellMsg{do: func(sh *shell) {
+		for _, h := range hs {
+			sh.subs.owed = append(sh.subs.owed, owedHandle{handle: h})
 		}
-		return buildSumDeleteNotifPayload(codes)
-	})
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		releaseAttempts.Add(1)
-		return ReturnCodeDeviceError
-	})
-	// Route probe fine, reload always fails: the loop runs its full budget.
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
-		return ReturnCodeNoErrors, []byte{9}
-	})
-	srv.onRead(GroupSymbolUploadInfo, func(_, _, _ uint32) (ReturnCode, []byte) {
-		return ReturnCodeDeviceError, nil
-	})
-
-	sess.notifications.lock.Lock()
-	sym := &symbol{FullName: "MAIN.retryrelease", Name: "MAIN.retryrelease", DataType: "INT", Length: 2, Handle: 0xE400}
-	sess.notifications.activeNotifications[0xBE01] = activeNotification{Sym: sym, Ch: make(chan *Update, 1)}
-	sess.notifications.lock.Unlock()
-
-	// Full discovery had been done, so the reload path really runs — and fails
-	// against the stub above, which is what makes the loop take every attempt.
-	sess.cache.lock.Lock()
-	sess.cache.symbolsFullyLoaded = true
-	sess.cache.lock.Unlock()
-
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
-	_ = sess.Reconnect(context.Background())
-
-	if got := releaseAttempts.Load(); got < 2 {
-		t.Errorf("release attempted %d time(s) across %d reconnect attempts; a release that did not land must be retried, not discarded",
-			got, attempts)
-	}
+	}})
 }
 
-// TestReconnect_HandleReleaseRetryIsBounded: retrying is right, retrying forever
-// is not. Production runs with unbounded reconnect attempts by default, so a PLC
-// that keeps rejecting the delete would be asked once per attempt for the life of
-// the session. After a few rounds the handles are better left to the orphan
-// reaper, which deletes them if they ever stream again.
-func TestReconnect_HandleReleaseRetryIsBounded(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	// More reconnect attempts than release attempts, so the cap is what limits it.
-	sess := newDialableTestSession(t, srv.host, srv.port, preReconnectReleaseAttempts+4)
-
-	var releaseAttempts atomic.Int32
-	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
-		releaseAttempts.Add(1)
-		codes := make([]ReturnCode, len(req)/4)
-		for i := range codes {
-			codes[i] = ReturnCodeDeviceError
-		}
-		return buildSumDeleteNotifPayload(codes)
-	})
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		releaseAttempts.Add(1)
-		return ReturnCodeDeviceError
-	})
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
-		return ReturnCodeNoErrors, []byte{9}
-	})
-	srv.onRead(GroupSymbolUploadInfo, func(_, _, _ uint32) (ReturnCode, []byte) {
-		return ReturnCodeDeviceError, nil
-	})
-
-	sess.notifications.lock.Lock()
-	sym := &symbol{FullName: "MAIN.bounded", Name: "MAIN.bounded", DataType: "INT", Length: 2, Handle: 0xE500}
-	sess.notifications.activeNotifications[0xBE02] = activeNotification{Sym: sym, Ch: make(chan *Update, 1)}
-	sess.notifications.lock.Unlock()
-	sess.cache.lock.Lock()
-	sess.cache.symbolsFullyLoaded = true
-	sess.cache.lock.Unlock()
-
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
-	_ = sess.Reconnect(context.Background())
-
-	// Two-sided on purpose. "at most N" alone passed with the release removed from
-	// the reconnect loop entirely (0 <= 3), which is the opposite defect and was
-	// only caught by a sibling test. The session is given more reconnect attempts
-	// than the release cap, so the count is exactly the cap.
-	if got := int(releaseAttempts.Load()); got != preReconnectReleaseAttempts {
-		t.Errorf("release attempted %d times, want exactly %d — fewer means the retry was dropped, more means an unreleasable "+
-			"handle is retried on every reconnect attempt forever",
-			got, preReconnectReleaseAttempts)
-	}
+// releaseRig is a server whose reload always fails, so Reconnect runs its whole
+// budget; deletes counts each delete per handle.
+type releaseRig struct {
+	srv  *scriptableServer
+	sess *Session
+	mu   sync.Mutex
+	dels map[uint32]int
 }
 
-// TestReconnect_PreReconnectHandlesReleasedWhenTransportIsUp: Reconnect empties
-// activeNotifications up front and keeps the handles only in a local snapshot,
-// releasing them at a point reached only after BOTH the route probe and the
-// symbol reload have succeeded. A reconnect whose dial and route come up but
-// whose reload keeps failing therefore has a live, routed transport on every
-// attempt and still never issues those deletes — the handles stay in the PLC's
-// notification table, and a session flapping this way accumulates them, which is
-// the table exhaustion (Beckhoff #268) the cleanup exists to prevent.
-//
-// What this does NOT claim: once the loop gives up the transport is gone, so
-// nothing can be deleted then. The fix is to release while the transport is
-// usable, not to keep trying afterwards.
-func TestReconnect_PreReconnectHandlesReleasedWhenTransportIsUp(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	sess := newDialableTestSession(t, srv.host, srv.port, 2)
-
-	var deletedMu sync.Mutex
-	var deleted []uint32
-	// The release goes out as a sum-delete; record the handles it carries.
-	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
-		deletedMu.Lock()
-		for i := 0; i+4 <= len(req); i += 4 {
-			deleted = append(deleted, binary.LittleEndian.Uint32(req[i:i+4]))
-		}
-		deletedMu.Unlock()
-		codes := make([]ReturnCode, len(req)/4)
-		return buildSumDeleteNotifPayload(codes)
+func newReleaseRig(t *testing.T, attempts int, reloadFails bool) *releaseRig {
+	r := &releaseRig{srv: startScriptableServer(t), dels: map[uint32]int{}}
+	t.Cleanup(r.srv.stop)
+	r.sess = newDialableTestSession(t, r.srv.host, r.srv.port, attempts)
+	// Single deletes only, so each handle is one recorded request.
+	r.srv.onWriteReadCode(GroupSumupDeleteDeviceNotification, func([]byte) (ReturnCode, []byte) {
+		return ReturnCodeDeviceServiceNotSupported, nil
 	})
-	// Per-handle fallback, in case the sum path is unavailable.
-	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
-		deletedMu.Lock()
-		deleted = append(deleted, h)
-		deletedMu.Unlock()
+	r.srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
+		r.mu.Lock()
+		r.dels[h]++
+		r.mu.Unlock()
 		return ReturnCodeNoErrors
 	})
-	// Route probe succeeds every attempt, so the transport is routed and usable;
-	// the symbol reload is what fails, so the loop exhausts.
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	r.srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{9}
 	})
-	srv.onRead(GroupSymbolUploadInfo, func(_, _, _ uint32) (ReturnCode, []byte) {
-		return ReturnCodeDeviceError, nil
-	})
+	if reloadFails {
+		r.srv.onRead(GroupSymbolUploadInfo, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
+			return ReturnCodeDeviceError, nil
+		})
+		r.sess.cache.symbolsFullyLoaded = true
+	}
+	r.sess.lifecycle.state.set(SessionStateDisconnected)
+	t.Cleanup(func() { _ = r.sess.Close() })
+	return r
+}
 
-	// A subscription for Reconnect to snapshot.
-	sess.notifications.lock.Lock()
-	sym := &symbol{FullName: "MAIN.flap", Name: "MAIN.flap", DataType: "INT", Length: 2, Handle: 0xE200}
-	sess.notifications.activeNotifications[0xBEEF] = activeNotification{Sym: sym, Ch: make(chan *Update, 1)}
-	sess.notifications.lock.Unlock()
+// releaseTries counts the delete requests for h the server received.
+func releaseTries(srv *scriptableServer, h uint32) int {
+	n := 0
+	for _, f := range srv.frames() {
+		body := f[6:]
+		if len(body) < 36 || CommandID(binary.LittleEndian.Uint16(body[16:18])) != CommandIDDeleteDeviceNotification {
+			continue
+		}
+		if binary.LittleEndian.Uint32(body[32:36]) == h {
+			n++
+		}
+	}
+	return n
+}
 
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
-	_ = sess.Reconnect(context.Background())
+func (r *releaseRig) deletes(h uint32) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.dels[h]
+}
 
-	deletedMu.Lock()
-	got := append([]uint32(nil), deleted...)
-	deletedMu.Unlock()
-	if !slices.Contains(got, 0xBEEF) {
-		t.Errorf("pre-reconnect handle 0xBEEF was never released (deletes seen: %v) — it stays in the PLC notification table while the session keeps reconnecting", got)
+// A reconnect deletes each owed handle once, even when the lost connection's
+// dispatch entries are still in place when it is torn down.
+func TestReconnect_ReleasesEachOwedHandleOnce(t *testing.T) {
+	r := newReleaseRig(t, 2, false)
+	sym := &symbol{FullName: "MAIN.once", Name: "MAIN.once", DataType: "INT", Length: 2, Handle: 0xE100}
+	r.sess.notifications.lock.Lock()
+	r.sess.notifications.activeNotifications[0xBE01] = activeNotification{Sym: sym, Ch: make(chan *Update, 1)}
+	r.sess.notifications.lock.Unlock()
+	r.sess.notifications.heartbeatHandle.Store(0xBE02)
+	oweOnSubs(r.sess, 0xBE01, 0xBE02)
+
+	if err := r.sess.Reconnect(context.Background()); err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	// The subs pass runs after Connected; let it.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (r.deletes(0xBE01) == 0 || r.deletes(0xBE02) == 0) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+	for _, h := range []uint32{0xBE01, 0xBE02} {
+		if n := r.deletes(h); n != 1 {
+			t.Errorf("handle 0x%X deleted %d times, want once", h, n)
+		}
 	}
 }
 
-// TestReconnect_UnservedPLCTriggersCooldown: a PLC that accepts the TCP
-// connection and then answers nothing must not be hammered.
-//
-// This is the .224 shape, seen in this lab for months: connect succeeds, the
-// route registers "successfully", and every request times out. Beckhoff's own
-// maintainer describes the mechanism — the TwinCAT router expects exactly one TCP
-// connection per remote IP and drops the older one whenever a new connection is
-// accepted (Beckhoff/ADS#85) — so a client that redials every backoff sustains
-// the fight rather than resolving it. Field observation matches: the device often
-// serves again once something stops trying entirely for a while.
-//
-// So after a few consecutive unserved attempts the loop must go quiet: no
-// sockets, no route registration, for a cooldown period. Distinguishing feature
-// of "unserved" is that the dial SUCCEEDS and the request then times out —
-// unreachable hosts (refused dials) are a different failure and keep their fast
-// retries.
+// R-RECON-018: owed handles go before the reload, so a reload that keeps
+// failing does not leave them on the PLC.
+func TestReconnect_PreReconnectHandlesReleasedWhenTransportIsUp(t *testing.T) {
+	r := newReleaseRig(t, 2, true)
+	oweOnSubs(r.sess, 0xBEEF)
+	_ = r.sess.Reconnect(context.Background())
+	if r.deletes(0xBEEF) == 0 {
+		t.Error("owed handle 0xBEEF was never released while the reload kept failing")
+	}
+}
+
+// A delete no request reached is tried again on the next connection.
+func TestReconnect_FailedHandleReleaseIsRetried(t *testing.T) {
+	r := newReleaseRig(t, 3, true)
+	r.srv.dropConnAlways(CommandIDDeleteDeviceNotification)
+	oweOnSubs(r.sess, 0xBE01)
+	_ = r.sess.Reconnect(context.Background())
+	if got := releaseTries(r.srv, 0xBE01); got < 2 {
+		t.Errorf("unreached delete tried on %d connection(s), want a retry on the next one", got)
+	}
+}
+
+// Retries stop after owedTries connections; the orphan path takes over.
+func TestReconnect_HandleReleaseRetryIsBounded(t *testing.T) {
+	r := newReleaseRig(t, owedTries+4, true)
+	r.srv.dropConnAlways(CommandIDDeleteDeviceNotification)
+	oweOnSubs(r.sess, 0xBE02)
+	_ = r.sess.Reconnect(context.Background())
+	// Two-sided: fewer drops the retry, more retries an unreachable handle forever.
+	if got := releaseTries(r.srv, 0xBE02); got != owedTries {
+		t.Errorf("release tried on %d connections, want exactly %d", got, owedTries)
+	}
+}
+
+// TestReconnect_UnservedPLCTriggersCooldown: a PLC that accepts TCP and answers nothing must
+// not be hammered. The TwinCAT router keeps one TCP connection per remote IP, so redialing
+// each backoff sustains the fight. After a few unserved attempts (dial succeeds, request
+// times out; refused dials keep fast retries) the loop goes quiet for a cooldown.
 func TestReconnect_UnservedPLCTriggersCooldown(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
-	// Accept the connection, then answer nothing at all — the .224 shape. The
-	// silence has to land on a step AFTER the dial, so route registration is
-	// skipped (it is UDP and there is no responder here, which would be a
-	// different failure) and the symbol reload is what goes unanswered.
+	// Accept, then answer nothing. The silence must land after the dial: route registration
+	// is UDP with no responder here, so the symbol reload is what goes unanswered.
 	srv.delayBefore(CommandIDRead, uint32(GroupSymbolUploadInfo), time.Hour)
 	srv.delayBefore(CommandIDReadWrite, uint32(GroupSymbolUploadInfo), time.Hour)
 
@@ -493,7 +388,7 @@ func TestReconnect_UnservedPLCTriggersCooldown(t *testing.T) {
 	sess.requestTimeout = 200 * time.Millisecond
 	sess.cache.symbolsFullyLoaded = true
 	sess.lifecycle.unservedCooldown = 2 * time.Second
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 
 	done := make(chan struct{})
 	go func() { _ = sess.Reconnect(context.Background()); close(done) }()
@@ -526,9 +421,7 @@ func TestReconnect_RefusedDialKeepsFastRetries(t *testing.T) {
 	go func() { _ = sess.Reconnect(context.Background()); close(done) }()
 	t.Cleanup(func() { _ = sess.Close(); <-done })
 
-	// fastBackoff is 50ms, so 5 attempts is ~250ms of work. Polled rather than
-	// slept: the assertion is the attempt count, and a fixed second spent waiting
-	// for it proves nothing the poll does not.
+	// Polled rather than slept: the assertion is the attempt count, not elapsed time.
 	deadline := time.Now().Add(time.Second)
 	var got int64
 	for time.Now().Before(deadline) {
@@ -540,15 +433,9 @@ func TestReconnect_RefusedDialKeepsFastRetries(t *testing.T) {
 	t.Errorf("only %d attempts in 1s against a refused port; a refused dial must not enter the unserved cooldown", got)
 }
 
-// TestConnect_VerifiesTheLinkAnswersEvenWithoutRouteRegistration: Connect must
-// never report success against a PLC that accepts the socket and answers nothing.
-//
-// The liveness check used to live inside the route-registration branch, so a
-// caller with a pre-registered route (no WithRoute, or WithSkipRouteRegistration)
-// got no check at all. Measured against a TC/RTOS device in this state: Connect
-// returned nil in 5.01s, IsClosed() false, FSM Connected — and every subsequent
-// request timed out. That is the invisible-stuck state a consumer polling
-// IsClosed() cannot detect.
+// TestConnect_VerifiesTheLinkAnswersEvenWithoutRouteRegistration: Connect must not report
+// success against a PLC that accepts the socket and answers nothing. The liveness check
+// once ran only inside route registration, so a pre-registered route skipped it.
 func TestConnect_VerifiesTheLinkAnswersEvenWithoutRouteRegistration(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -561,14 +448,8 @@ func TestConnect_VerifiesTheLinkAnswersEvenWithoutRouteRegistration(t *testing.T
 		WithRequestTimeout(300*time.Millisecond),
 		WithTargetCheck(TargetCheckOff),
 		WithAutoReconnect(false),
-		// No WithRoute: the route is assumed to exist already, so registration —
-		// and with it the old liveness check — is skipped.
-		//
-		// WithoutAmsPeerFallback matters here: without it this test silently bound
-		// 0.0.0.0:48898, the host's real AMS port. On a machine running TwinCAT the
-		// bind fails and the test still passes (it only asserts err != nil), so the
-		// collision is invisible. It also made the fallback part of what this test
-		// exercised, which belongs in the peer-route tests.
+		// No WithRoute: the route is assumed to exist, so registration and its liveness check
+		// are skipped. WithoutAmsPeerFallback keeps the test off the host's real AMS port 48898.
 		WithoutAmsPeerFallback(),
 	)
 	if err != nil {
@@ -580,10 +461,8 @@ func TestConnect_VerifiesTheLinkAnswersEvenWithoutRouteRegistration(t *testing.T
 	if err == nil {
 		t.Fatal("Connect reported success against a PLC that answered nothing; the session is deaf but looks healthy")
 	}
-	// The error has to name what was tried, or the operator cannot tell a deaf PLC
-	// from a misconfigured one. Asserting only err != nil let the whole liveness
-	// check — the second-opinion ReadState and the peer fallback — be deleted with
-	// this test still green.
+	// The error must name what was tried (second-opinion ReadState, peer fallback) so an operator
+	// can tell a deaf PLC from a misconfigured one; err != nil alone lets the check be deleted.
 	for _, want := range []string{"GetSymbolVersion", "ReadState"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not mention %s; it should say which services were tried", err, want)
@@ -600,17 +479,9 @@ func TestConnect_VerifiesTheLinkAnswersEvenWithoutRouteRegistration(t *testing.T
 	}
 }
 
-// TestReconnect_DoesNotReRegisterRouteEveryAttempt: a session registers its route
-// at most once, however many times it reconnects.
-//
-// ensureRoute registers whenever its probe fails, and the probe fails on every
-// attempt against a PLC that answers nothing — so an unbounded reconnect loop
-// registered the same route dozens of times. On a TC/RTOS device in this lab that
-// left the runtime route table holding TWO entries for our NetID where the
-// persisted config has one, after which the router began answering on a
-// connection it opened to us instead of ours, and the session stopped working
-// entirely. Registering once is enough; if the route is registered and the PLC
-// still will not talk, more registrations cannot help.
+// TestReconnect_DoesNotReRegisterRouteEveryAttempt: a session registers its route at most
+// once per unserved episode. The probe fails on every attempt against a mute PLC, and
+// repeated registration left two route-table entries for our NetID on a TC/RTOS device.
 func TestReconnect_DoesNotReRegisterRouteEveryAttempt(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -629,14 +500,12 @@ func TestReconnect_DoesNotReRegisterRouteEveryAttempt(t *testing.T) {
 	}
 	sess.requestTimeout = 200 * time.Millisecond
 	sess.lifecycle.unservedCooldown = 300 * time.Millisecond
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 
 	_ = sess.Reconnect(context.Background())
 
-	// One per unserved episode, not one per attempt. Re-registering the correct
-	// route is the measured recovery for a mute router, so a session that has
-	// concluded the PLC is silent is allowed one more — but a plain retry loop
-	// must not register every time round.
+	// One per unserved episode, not per attempt: re-registering is the recovery for a mute
+	// router, so one more is allowed, but a plain retry loop must not register every round.
 	got := router.registrations()
 	if got == 0 {
 		t.Error("no registration at all; the route was never established")
@@ -647,19 +516,10 @@ func TestReconnect_DoesNotReRegisterRouteEveryAttempt(t *testing.T) {
 	t.Logf("route registered %d time(s) across 6 attempts", got)
 }
 
-// TestReconnect_ReRegistersRouteToHealAMuteDevice: re-registering our own route is
-// the measured way back from a router that has stopped answering, so a reconnect
-// loop that has concluded the PLC is silent must be allowed to try it.
-//
-// The state, measured on TC3.1.4024 and TC3.1.4026: a foreign NetID claimed the
-// address the PLC routes to us, and TC3 keys its route table by ADDRESS, so the
-// device answered nothing at all — not on our connection, not on one it opened.
-// One registration of our own NetID for our own address rebound it and both
-// devices returned to normal service immediately.
-//
-// So the rule is neither "register every attempt" (which is how the address gets
-// contested in the first place) nor "register once per session, ever" (which locks
-// out the recovery). It is once per unserved episode.
+// TestReconnect_ReRegistersRouteToHealAMuteDevice: a reconnect loop that has concluded the
+// PLC is silent may re-register once. TC3 keys its route table by address, so a foreign NetID
+// claiming ours makes the device answer nothing; one registration of ours rebinds it.
+// Rule: once per unserved episode, not every attempt and not once per session.
 func TestReconnect_ReRegistersRouteToHealAMuteDevice(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -667,11 +527,10 @@ func TestReconnect_ReRegistersRouteToHealAMuteDevice(t *testing.T) {
 
 	// The device answers only once it has seen a SECOND registration: the first is
 	// the session establishing its route, the second is the healing one.
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		if router.registrations() < 2 {
-			// Outlast the client's request timeout without answering: silence, not
-			// a malformed reply, is what a router in this state produces — and only
-			// a plain deadline counts as "unserved".
+			// Silence, not a malformed reply, is what such a router produces; only a plain
+			// deadline counts as "unserved".
 			time.Sleep(400 * time.Millisecond)
 		}
 		return ReturnCodeNoErrors, []byte{12}
@@ -688,7 +547,7 @@ func TestReconnect_ReRegistersRouteToHealAMuteDevice(t *testing.T) {
 	sess.callbackIP = "192.168.3.52"
 	sess.requestTimeout = 200 * time.Millisecond
 	sess.lifecycle.unservedCooldown = 300 * time.Millisecond
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 
 	done := make(chan error, 1)
 	go func() { done <- sess.Reconnect(context.Background()) }()
@@ -712,22 +571,10 @@ func TestReconnect_ReRegistersRouteToHealAMuteDevice(t *testing.T) {
 	}
 }
 
-// TestReconnect_ForceRegistrationRegistersOnEveryReconnect: WithForceRouteRegistration
-// promises registration on every Connect AND every Reconnect, so a session that
-// sets it must register again on each reconnect.
-//
-// The option was honoured unconditionally on Connect and then overruled by the
-// once-per-session latch on Reconnect, so "always re-register" meant "register
-// once, then stop" — which fails exactly the case its godoc names: a device with
-// non-persistent routes that forgets its route table on reboot is reconnected to
-// without a re-registration, and the session then waits out awaitRouteActive on a
-// route the PLC no longer has.
-//
-// Three reconnects, not one: asserting a single re-registration would also pass
-// against the latch, whose one healing registration per unserved-cooldown episode
-// is a different mechanism (see TestReconnect_ReRegistersRouteToHealAMuteDevice).
-// The probe here always succeeds, so no unserved episode can occur and every
-// registration observed is the option's own doing.
+// TestReconnect_ForceRegistrationRegistersOnEveryReconnect: WithForceRouteRegistration must
+// register on every Connect and Reconnect; the once-per-session latch must not overrule it.
+// Three reconnects, since one would also pass against the latch's heal registration. The probe
+// always succeeds, so every registration seen is the option's own.
 func TestReconnect_ForceRegistrationRegistersOnEveryReconnect(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -735,7 +582,7 @@ func TestReconnect_ForceRegistrationRegistersOnEveryReconnect(t *testing.T) {
 
 	// Always answered, so the probe and awaitRouteActive both succeed: this
 	// isolates the force flag from the probe-failure fallback path.
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{12}
 	})
 
@@ -752,7 +599,7 @@ func TestReconnect_ForceRegistrationRegistersOnEveryReconnect(t *testing.T) {
 
 	const reconnects = 3
 	for i := 1; i <= reconnects; i++ {
-		sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+		sess.lifecycle.state.set(SessionStateDisconnected)
 		if err := sess.Reconnect(context.Background()); err != nil {
 			t.Fatalf("reconnect %d of %d: %v (registrations=%d)", i, reconnects, err, router.registrations())
 		}
@@ -764,27 +611,16 @@ func TestReconnect_ForceRegistrationRegistersOnEveryReconnect(t *testing.T) {
 	}
 }
 
-// gateOnLog pins the goroutine that logs a chosen message until the test releases
-// it, which is how these tests reach a window that is otherwise nanoseconds wide.
-//
-// Reconnect's tail — mark the transport live, transition to Connected, log
-// "reconnect successful", return, run the defers — has no seam a test can drive:
-// the whole stretch is CPU-only, so a drop injected from outside lands after the
-// defers essentially every time. The log call inside that stretch is the one place
-// the session hands control to something the test owns.
-//
-// Only the FIRST match gates. Later ones pass straight through, so the recovery
-// this pins the way open for is free to log the same line.
-// watch is the shared state, so handlers cloned by WithAttrs/WithGroup gate on the
-// same channels as the original.
+// gateOnLog parks the goroutine logging a chosen message until released; only the FIRST match
+// gates. Reconnect's tail has no other seam. gateWatch is shared so cloned handlers gate alike.
 type gateWatch struct {
-	match     string
-	reached   chan struct{}
-	release   chan struct{}
-	gateOnce  sync.Once
-	signal    string
-	signalled chan struct{}
-	sigOnce   sync.Once
+	match    string
+	reached  chan struct{}
+	release  chan struct{}
+	gateOnce sync.Once
+	signal   string
+	signaled chan struct{}
+	sigOnce  sync.Once
 }
 
 type gateOnLog struct {
@@ -794,15 +630,15 @@ type gateOnLog struct {
 
 // newGateOnLog gates the goroutine that logs `match`, and separately signals —
 // without blocking — when some other goroutine logs `signal`.
-func newGateOnLog(match, signal string) *gateOnLog {
+func newGateOnLog(match string, signal string) *gateOnLog {
 	return &gateOnLog{
 		inner: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelWarn}),
 		w: &gateWatch{
-			match:     match,
-			reached:   make(chan struct{}),
-			release:   make(chan struct{}),
-			signal:    signal,
-			signalled: make(chan struct{}),
+			match:    match,
+			reached:  make(chan struct{}),
+			release:  make(chan struct{}),
+			signal:   signal,
+			signaled: make(chan struct{}),
 		},
 	}
 }
@@ -811,7 +647,7 @@ func (g *gateOnLog) Enabled(context.Context, slog.Level) bool { return true }
 
 func (g *gateOnLog) Handle(ctx context.Context, r slog.Record) error {
 	if g.w.signal != "" && strings.Contains(r.Message, g.w.signal) {
-		g.w.sigOnce.Do(func() { close(g.w.signalled) })
+		g.w.sigOnce.Do(func() { close(g.w.signaled) })
 	}
 	if strings.Contains(r.Message, g.w.match) {
 		first := false
@@ -832,112 +668,10 @@ func (g *gateOnLog) WithGroup(name string) slog.Handler {
 	return &gateOnLog{inner: g.inner.WithGroup(name), w: g.w}
 }
 
-// TestReconnect_DropWhileFinishingIsNotLost: a drop that lands while a reconnect
-// is finishing must still be recovered.
-//
-// Reconnect holds reconnectOwner until its deferred release runs, which is AFTER
-// it has marked the transport live and gone Connected. A drop in that gap takes
-// the session to Disconnected and spawns a Reconnect that loses the ownership CAS
-// and returns immediately — so the drop is acknowledged by the FSM and then
-// dropped on the floor. Nothing retries: the owner is on its way out, and
-// heartbeatWatch skips while disconnected.
-//
-// The session then sits Disconnected with IsClosed() false and no retry loop,
-// which is precisely the state a consumer polling IsClosed() cannot see (see this
-// file's header). The same gap orphans a reconnectDone that Close() waits on
-// unconditionally, so Close() hangs too — asserted here as well, since it is the
-// same root cause.
-func TestReconnect_DropWhileFinishingIsNotLost(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
-		return ReturnCodeNoErrors, []byte{7}
-	})
-
-	sess := newDialableTestSession(t, srv.host, srv.port, 40)
-	gate := newGateOnLog("reconnect successful", "reconnect already in progress")
-	sess.logger = slog.New(gate)
-	// The drop we inject is delivered the way the read loop delivers one, so the
-	// auto path has to be the thing that recovers it.
-	sess.lifecycle.autoReconnect = true
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
-
-	first := make(chan error, 1)
-	go func() { first <- sess.Reconnect(context.Background()) }()
-
-	select {
-	case <-gate.w.reached:
-	case err := <-first:
-		t.Fatalf("reconnect finished without reaching the success log: %v", err)
-	case <-time.After(15 * time.Second):
-		t.Fatal("reconnect never reached the success log")
-	}
-
-	// Pinned inside the window: transport live, state Connected, owner still held.
-	if got := sess.lifecycle.state.load(); got != SessionStateConnected {
-		t.Fatalf("state = %v at the success log, want Connected — the gate is in the wrong place", got)
-	}
-	if !sess.lifecycle.reconnectOwner.Load() {
-		t.Fatal("reconnectOwner is already released at the success log — the gate is in the wrong place")
-	}
-
-	// The drop lands here, exactly as callOnDrop would deliver it.
-	sess.triggerReconnect()
-
-	// Wait for the reconnect it spawned to actually LOSE the ownership CAS before
-	// releasing the gate. Without this the test is a race it usually wins: the
-	// owner is released microseconds after triggerReconnect returns, so the new
-	// goroutine's CAS normally succeeds and the window is never exercised.
-	select {
-	case <-gate.w.signalled:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the drop's reconnect never reported losing the ownership CAS; the window was not exercised")
-	}
-	close(gate.w.release)
-
-	if err := <-first; err != nil {
-		t.Fatalf("first reconnect returned %v, want nil", err)
-	}
-
-	// The session must end up Connected (recovered) or Closed (gave up loudly).
-	// Disconnected forever is the failure this test exists for.
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		state := sess.lifecycle.state.load()
-		if state == SessionStateConnected || state == SessionStateClosed {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("session parked in %v with IsClosed()=%v and no reconnect owner (%v): "+
-				"the drop that landed while the previous reconnect was finishing was acknowledged and then abandoned",
-				state, sess.IsClosed(), sess.lifecycle.reconnectOwner.Load())
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// Same root cause, second symptom: triggerReconnect may have installed a fresh
-	// reconnectDone that no owner will ever close, and Close() waits on it with no
-	// timeout.
-	closed := make(chan struct{})
-	go func() { defer close(closed); sess.Close() }()
-	select {
-	case <-closed:
-	case <-time.After(10 * time.Second):
-		t.Fatal("Close() hung: reconnectDone was orphaned by the abandoned drop")
-	}
-}
-
-// TestConnect_FailedRouteActivationLeavesNothingRunning: a Connect that reports
-// failure must not leave a live transport behind.
-//
-// Both route-stage error returns in Connect skipped tearDownAndReset, unlike every
-// sibling path in the same function. The socket stayed open, the Client's workers
-// (listen, transmit, recvWorkers) kept running, and the deferred re-arm restored
-// onDrop — so when the PLC eventually closed that abandoned socket, the session
-// silently began reconnecting a Connect the caller had been told failed. If it
-// then succeeded, the caller holds a Session it believes is dead and never reads
-// from, while a second Client publishes a second transmitWorker onto the same
-// shared tx.sendChannel and frames go to whichever socket wins.
+// TestConnect_FailedRouteActivationLeavesNothingRunning: a failed Connect must leave no live
+// transport. Both route-stage error returns skipped tearDownAndReset, so the abandoned socket's
+// later close started a reconnect for a Connect reported as failed, with a second Client's
+// transmitWorker on the shared tx.sendChannel.
 func TestConnect_FailedRouteActivationLeavesNothingRunning(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -945,7 +679,7 @@ func TestConnect_FailedRouteActivationLeavesNothingRunning(t *testing.T) {
 
 	// The router ACKs the registration, but the device never serves the route:
 	// silence, which is what awaitRouteActive is there to catch.
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		time.Sleep(400 * time.Millisecond)
 		return ReturnCodeNoErrors, []byte{3}
 	})
@@ -975,10 +709,8 @@ func TestConnect_FailedRouteActivationLeavesNothingRunning(t *testing.T) {
 		t.Error("the Client published during the failed Connect is still live: its workers are running on an open socket")
 	}
 
-	// A retry is explicitly allowed from here (the rollback leaves Disconnected,
-	// and Disconnected -> Connecting is a legal edge). It must not end up with two
-	// Clients on the shared transport: the first one's transmitWorker would still
-	// be competing for tx.sendChannel and writing to a socket that is gone.
+	// A retry is allowed (rollback leaves Disconnected) and must not end up with two live
+	// Clients.
 	before := srv.accepts()
 	_ = sess.Connect(context.Background())
 	if got := srv.accepts() - before; got != 1 {
@@ -987,16 +719,9 @@ func TestConnect_FailedRouteActivationLeavesNothingRunning(t *testing.T) {
 	}
 }
 
-// TestTrackGoroutine_RefusesAfterClose: registering a background goroutine and
-// deciding whether the session is closed must be one atomic step.
-//
-// A bare isClosed() check before waitGroup.Add is a TOCTOU. Close can run to
-// completion in the gap — its Wait returns with the counter at 0 — and the late Add
-// is then exactly what sync.WaitGroup reports as "Add called concurrently with
-// Wait", which panics the process rather than failing anything gracefully. The
-// orphan-delete path reaches this from a USER goroutine (AddSymbolNotification ->
-// endSubscribe -> replayEarlySamples -> dispatchSample -> tryOrphanDelete), so it
-// is not confined to internal timing.
+// TestTrackGoroutine_RefusesAfterClose: registering a goroutine and checking isClosed must be
+// one atomic step, else a late waitGroup.Add racing Close's Wait panics. Reachable from user
+// goroutines via AddSymbolNotification -> ... -> tryOrphanDelete.
 func TestTrackGoroutine_RefusesAfterClose(t *testing.T) {
 	sess := &Session{
 		logger:    getDefaultLogger(),
@@ -1057,23 +782,17 @@ func TestOrphanDelete_NotStartedAfterClose(t *testing.T) {
 	}
 }
 
-// TestReconnect_RuntimeNotRunningDoesNotBurnAttempts: a PLC in CONFIG must not walk
-// the session through its reconnect budget.
-//
-// The RUN gate on AddSymbolNotifications fires inside the reconnect loop's
-// resubscribe, and an instant refusal costs no network time — so the whole attempt
-// budget burns at the backoff rate and giveUpReconnecting CLOSES a session whose
-// only problem is a runtime that is not running. That is the opposite of the
-// contract: stay up, keep polling, resume when it returns.
+// TestReconnect_RuntimeNotRunningDoesNotBurnAttempts: a PLC in CONFIG must not exhaust the
+// reconnect budget. The RUN gate refuses instantly inside resubscribe, so giveUpReconnecting
+// would CLOSE the session; it must stay up and resume when the runtime returns.
 func TestReconnect_RuntimeNotRunningDoesNotBurnAttempts(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{4}
 	})
-	// The resubscribe uses the batch path, so this group has to answer or the second
-	// phase fails on a parse error long before reaching the behaviour under test —
-	// the same stub gap that made three earlier tests pass for the wrong reason.
+	// The resubscribe uses the batch path, so this group must answer or phase two fails on a
+	// parse error before reaching the behavior under test.
 	var nextHandle atomic.Uint32
 	nextHandle.Store(0x4200)
 	srv.onWriteRead(GroupSumupAddDeviceNotification, func(req []byte) []byte {
@@ -1100,7 +819,7 @@ func TestReconnect_RuntimeNotRunningDoesNotBurnAttempts(t *testing.T) {
 	seedLiveNotification(sess, "MAIN.waiting", 0x4101, ch)
 	sess.recordRuntimeState(ADSStateConfig)
 
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 	done := make(chan error, 1)
 	go func() { done <- sess.Reconnect(context.Background()) }()
 
@@ -1130,14 +849,9 @@ func TestReconnect_RuntimeNotRunningDoesNotBurnAttempts(t *testing.T) {
 	}
 }
 
-// TestPeerListener_NotBoundAfterStop: once teardown has stopped the listener, a
-// Connect that was on its way to binding must not.
-//
-// stopPeerListener read peerLn, unlocked, then waited on an empty peerWG. A Connect
-// descheduled just before its bind would then bind AFTER Close returned, leaving
-// 48898 and an accept loop held for the life of the process — in a session the
-// caller believes is fully closed. The accept loop's own isClosed() escape only runs
-// once a connection arrives, which on a dead PLC never happens.
+// TestPeerListener_NotBoundAfterStop: a Connect descheduled before its bind must not bind
+// after teardown stopped the listener, which would leave 48898 and an accept loop held
+// after Close.
 func TestPeerListener_NotBoundAfterStop(t *testing.T) {
 	sess := &Session{
 		logger:    getDefaultLogger(),
@@ -1158,12 +872,9 @@ func TestPeerListener_NotBoundAfterStop(t *testing.T) {
 	}
 }
 
-// TestTearDownAndReset_ReleasesWaitersImmediately: a session-initiated teardown must
-// fail in-flight requests with the reason, not let them sit out their timeout.
-//
-// readFrames returns on ctx.Done() without calling callOnDrop, so nothing else
-// closed the Client's `dropped` channel on this path — the very signal `dropped`
-// exists to provide.
+// TestTearDownAndReset_ReleasesWaitersImmediately: a session-initiated teardown must fail
+// in-flight requests at once; readFrames returns on ctx.Done() without callOnDrop, so
+// nothing else closed the Client's `dropped` channel.
 func TestTearDownAndReset_ReleasesWaitersImmediately(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -1197,15 +908,9 @@ func TestTearDownAndReset_ReleasesWaitersImmediately(t *testing.T) {
 	}
 }
 
-// TestGiveUpReconnecting_TearsDownTheTransport: giving up must actually tear the
-// session down, not merely flip the FSM to Closed.
-//
-// The bug this pins: giveUpReconnecting released PLC-side resources only, gated on
-// winning the transition to Closed — no context cancel, no socket close, no peer
-// listener release. The user's later Close() then found the FSM already Closed and
-// returned nil having done nothing, so port 48898, the transmit worker and every
-// recv worker stayed alive for the life of the process. Reachable from any
-// WithMaxReconnectAttempts session whose PLC does not come back.
+// TestGiveUpReconnecting_TearsDownTheTransport: giving up must tear the session down, not just
+// flip the FSM to Closed. Otherwise a later Close() finds it Closed, does nothing, and port
+// 48898, the transmit worker and recv workers live on. Hits any WithMaxReconnectAttempts session.
 func TestGiveUpReconnecting_TearsDownTheTransport(t *testing.T) {
 	srv := startScriptableServer(t)
 	sess := newDialableTestSession(t, srv.host, srv.port, 1)
@@ -1216,7 +921,7 @@ func TestGiveUpReconnecting_TearsDownTheTransport(t *testing.T) {
 
 	// A bound listener stands in for the inbound-route port: the observable proof
 	// that stopPeerListener ran, without needing a real PLC to connect back.
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -1226,7 +931,7 @@ func TestGiveUpReconnecting_TearsDownTheTransport(t *testing.T) {
 
 	// Nothing to reconnect to: one attempt, one refusal, then give up.
 	srv.stop()
-	sess.transitionState(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 	if rerr := sess.Reconnect(context.Background()); rerr == nil {
 		t.Fatalf("Reconnect = nil, want an error after exhausting attempts")
 	}
@@ -1267,45 +972,24 @@ func TestGiveUpReconnecting_TearsDownTheTransport(t *testing.T) {
 	}
 }
 
-// TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect: a drop that lands
-// while Connect is probing the link must not spawn a Reconnect that rebuilds the
-// transport under Connect - and the consumer must still be told about the drop.
-//
-// Connect owns sess.tx / sess.client from the first publishWiredClient to the
-// Connected transition, but ondrop is armed across most of that: the local
-// handshake, the GetSymbolVersion/ReadState liveness probe, and the runtime-state
-// read. (The route stage is not exposed - it disarms - and its two helpers re-arm
-// from a defer in the MIDDLE of Connect, which is how the hole got there.) A RST
-// in the armed window spawned a Reconnect that ran tearDownAndReset against the
-// same tx while Connect was still building it: each cancelled the other's context
-// and closed the other's socket, and after a Connect the caller was told had
-// failed the session sat Connected on a second connection with IsClosed() false -
-// a leaked socket, the Client's workers, the runtime watcher and an unbounded
-// reconnect loop, per failed Connect. Unrecoverable in place, too: a retry gets
-// "Connect already in progress".
-//
-// The other half of the invariant, and the reason the fix is not just "suppress
-// the spawn": suppressing the rival goroutine must not suppress the drop SIGNAL.
-// WithOnDisconnect is the only channel a consumer that neither polls IsClosed()
-// nor inspects the FSM has, and the callback fires once - on the CAS's first
-// detector - so a suppression placed above it loses it permanently rather than
-// delaying it. Hence onDisconnect == 1 here.
+// TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect: a drop while Connect probes the
+// link must not spawn a Reconnect rebuilding the transport under Connect (ondrop is armed
+// there), yet WithOnDisconnect, which fires once at the CAS's first detector, must still
+// fire: suppressing above it would lose the signal. Hence onDisconnect == 1.
 func TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	// A rival reconnect has to be able to SUCCEED, or "no second dial" and "a
 	// second dial that failed" would look the same from the outside.
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{7}
 	})
-	// Close without answering the very GetSymbolVersion the liveness probe issues:
-	// a real reset inside the armed window, not a timeout. Disarms afterwards, so
-	// the reconnect this used to spawn gets a working link.
+	// Close without answering the liveness probe's GetSymbolVersion: a real reset inside the
+	// armed window. Disarms afterwards so a reconnect would get a working link.
 	srv.dropConnAfter(CommandIDRead, 1)
 
-	// "attempting reconnect" is logged before the rival's tearDownAndReset, so
-	// gating on it parks the rival at the start of the damage instead of leaving
-	// the interleaving to chance.
+	// "attempting reconnect" is logged before the rival's tearDownAndReset, so gating on it
+	// parks the rival at the start of the damage.
 	gate := newGateOnLog("attempting reconnect", "reconnect successful")
 
 	var disconnects atomic.Int64
@@ -1329,16 +1013,15 @@ func TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect(t *testing.T) {
 		t.Fatal("Connect reported success although the link was reset during the liveness probe")
 	}
 
-	// If a rival was spawned it is parked at the gate. Let it run to completion
-	// before asserting, so what gets asserted on is the finished leak rather than
-	// a half-built one.
+	// A rival would be parked at the gate; let it finish so the assertion sees the finished
+	// leak, not a half-built one.
 	spawned := false
 	select {
 	case <-gate.w.reached:
 		spawned = true
 		close(gate.w.release)
 		select {
-		case <-gate.w.signalled:
+		case <-gate.w.signaled:
 		case <-time.After(10 * time.Second):
 			t.Fatal("a rival reconnect was spawned but never finished; cannot assert on a half-built transport")
 		}
@@ -1352,7 +1035,7 @@ func TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect(t *testing.T) {
 		t.Errorf("state = %v after a Connect that returned an error: a rival Reconnect finished the job underneath it", state)
 	}
 	if got := srv.accepts(); got != 1 {
-		t.Errorf("the server accepted %d connections, want 1: a second one was dialled while Connect still owned the transport", got)
+		t.Errorf("the server accepted %d connections, want 1: a second one was dialed while Connect still owned the transport", got)
 	}
 	if c := sess.client.Load(); c != nil && c.ctx != nil && c.ctx.Err() == nil {
 		t.Error("the Client published during the failed Connect is still live: its workers are running on an open socket")
@@ -1372,11 +1055,8 @@ func TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect(t *testing.T) {
 		t.Errorf("onDisconnect fired %d times, want 1", got)
 	}
 
-	// And the session is still retryable, on one new connection - the contract
-	// Connect's own doc states. Connect never cleared tx.disconnected, which only
-	// ever worked because the suppressed Reconnect's dialAndStart did it: with the
-	// spawn gone, the stale flag failed every request on the retry's perfectly
-	// good socket.
+	// The session is still retryable on one new connection: Connect must clear
+	// tx.disconnected, or the stale flag fails every request on the retry's good socket.
 	before := srv.accepts()
 	if rerr := sess.Connect(context.Background()); rerr != nil {
 		t.Fatalf("retry after the failed Connect returned %v, want nil: the session is neither reconnectable nor retryable", rerr)
@@ -1386,36 +1066,24 @@ func TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect(t *testing.T) {
 	}
 }
 
-// TestReconnect_DropDuringTheTailIsNotErased: a drop observed while a reconnect
-// is finishing must not be forgotten by the reconnect that is finishing.
-//
-// Sibling of TestReconnect_DropWhileFinishingIsNotLost above, one step earlier in
-// the tail. That test injects the drop after "reconnect successful" is logged;
-// this one lands it before, while the pre-reconnect handle cleanup is still
-// running - i.e. before Reconnect stores disconnected=false on its way out.
-//
-// The bug: that store is a no-op on the happy path, because dialAndStart already
-// cleared the flag once the workers were up. Its only effect is to erase a drop
-// that landed in between - and tx.disconnected is the SOLE record of it, since
-// the FSM has no Reconnecting->Disconnected edge. Erased, the adopt check in the
-// deferred hand-off sees a healthy transport, nothing redials, and the session
-// sits Connected on a dead socket with IsClosed() false: no data, and no signal
-// the consumer can act on.
+// TestReconnect_DropDuringTheTailIsNotErased: a drop landing while the pre-reconnect handle
+// cleanup runs, before Reconnect stores disconnected=false, must not be erased. That store is
+// a no-op on the happy path and tx.disconnected is the sole record of the drop (the FSM has no
+// Reconnecting->Disconnected edge); erased, the session sits Connected on a dead socket.
 func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{7}
 	})
 
 	sess := newDialableTestSession(t, srv.host, srv.port, 40)
 	sess.lifecycle.autoReconnect = true
-	// One saved handle, so takeNotificationHandles returns non-empty and the
-	// cleanup below logs from inside the window we need to pin.
-	sess.notifications.heartbeatHandle.Store(4242)
-	gate := newGateOnLog("cleaned up pre-reconnect notification handles", "reconnect already in progress")
+	// One owed handle, so the release logs from inside the window we need to pin.
+	oweOnSubs(sess, 4242)
+	gate := newGateOnLog("reconnect: releasing the lost connection's notification handles", "reconnect already in progress")
 	sess.logger = slog.New(gate)
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 	t.Cleanup(func() { _ = sess.Close() })
 
 	first := make(chan error, 1)
@@ -1429,10 +1097,9 @@ func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 		t.Fatal("reconnect never reached the cleanup log")
 	}
 
-	// The gate sits after dialAndStart, so the flag is already clear here. If it
-	// is not, the drop below would be indistinguishable from the state we started
-	// in and the test would prove nothing.
-	if sess.tx.disconnected.Load() {
+	// The gate sits after dialAndStart, so the flag must already be clear or the test proves
+	// nothing.
+	if sess.client.Load().tx.disconnected.Load() {
 		t.Fatal("transport still marked disconnected at the cleanup log — the gate is in the wrong place")
 	}
 	before := srv.accepts()
@@ -1440,22 +1107,16 @@ func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 	// A real drop, delivered the way the read loop delivers one.
 	srv.closeClientConns()
 
-	// Poll until the drop is RECORDED, not merely injected. This is what makes the
-	// ordering deterministic instead of hopeful: the erasing store is downstream of
-	// the gate, so the flag must be observably true before the gate is released.
+	// Poll until the drop is RECORDED: the erasing store is downstream of the gate, so the flag
+	// must be observably true before the gate is released.
 	deadline := time.Now().Add(10 * time.Second)
-	for !sess.tx.disconnected.Load() {
+	for !sess.client.Load().tx.disconnected.Load() {
 		if time.Now().After(deadline) {
 			t.Fatal("the injected drop was never recorded on the transport; the window was not exercised")
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	select {
-	case <-gate.w.signalled:
-	case <-time.After(10 * time.Second):
-		t.Fatal("the drop's reconnect never reported losing the ownership CAS; the window was not exercised")
-	}
 	close(gate.w.release)
 
 	if err := <-first; err != nil {
@@ -1469,7 +1130,7 @@ func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatalf("no redial after a drop during the reconnect tail (accepts stayed at %d): "+
 				"state=%v IsClosed=%v disconnected=%v — the drop was erased on the way out",
-				before, sess.lifecycle.state.load(), sess.IsClosed(), sess.tx.disconnected.Load())
+				before, sess.lifecycle.state.load(), sess.IsClosed(), sess.client.Load().tx.disconnected.Load())
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -1482,15 +1143,9 @@ func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 	}
 }
 
-// TestConnect_ResetNamesTheRouteAsALikelyCause: the error a caller RECEIVES has to
-// carry the diagnosis, not just the log line.
-//
-// Measured against 192.168.3.118 with its route table wiped: discovery resolved
-// the target correctly, Connect then failed, and the caller got
-// "transport dropped during connect: ... client transport closed" — nothing about
-// routes. The useful sentence existed only in a log record at ERROR, so a consumer
-// that surfaces err (which is what the Benthos plugin does) was back to guessing at
-// exactly the failure this library exists to make legible.
+// TestConnect_ResetNamesTheRouteAsALikelyCause: the error a caller receives, not only the log
+// line, must carry the route diagnosis. Without it a consumer surfacing err (as the Benthos
+// plugin does) only sees "transport dropped during connect: ... client transport closed".
 func TestConnect_ResetNamesTheRouteAsALikelyCause(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -1500,7 +1155,7 @@ func TestConnect_ResetNamesTheRouteAsALikelyCause(t *testing.T) {
 
 	sess := newDialableTestSession(t, srv.host, srv.port, 1)
 	t.Cleanup(func() { _ = sess.Close() })
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 
 	err := sess.Connect(context.Background())
 	if err == nil {
@@ -1520,11 +1175,11 @@ func TestConnect_ResetNamesTheRouteAsALikelyCause(t *testing.T) {
 func TestClose_UnresponsivePLCCostsOneTimeout(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, _ []byte) ReturnCode { return ReturnCodeNoErrors })
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode { return ReturnCodeNoErrors })
 	srv.delayBefore(CommandIDWrite, uint32(GroupSymbolReleaseHandle), time.Minute)
 
 	sess := newDialableTestSession(t, srv.host, srv.port, 5)
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 	if err := sess.Reconnect(context.Background()); err != nil {
 		t.Fatalf("initial reconnect: %v", err)
 	}

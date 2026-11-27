@@ -11,6 +11,7 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,14 +21,11 @@ import (
 	"time"
 )
 
-// startStubTCPServer binds 127.0.0.1:0, accepts connections in a background
-// goroutine, and returns the host+port plus a cleanup func that drains the
-// listener. Callers receive a fresh net.Conn on each Dial; the stub never
-// reads or writes — it just keeps the socket alive long enough for the
-// Client lifecycle test to exercise it.
+// startStubTCPServer binds 127.0.0.1:0 and accepts connections without reading or writing,
+// keeping the sockets alive for the Client lifecycle test. The cleanup func drains the listener.
 func startStubTCPServer(t *testing.T) (host string, port int, stop func()) {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -110,10 +108,8 @@ func TestClient_DoubleClose(t *testing.T) {
 }
 
 func TestClient_DialFailsWhenServerUnreachable(t *testing.T) {
-	// Port 1 is reserved (TCPMUX) and almost never open on test machines.
-	// On systems that DO have it open, the test still passes — Dial succeeds
-	// and we Close, asserting only that Dial returns either a usable client
-	// or a wrapped dial error.
+	// Port 1 (TCPMUX) is almost never open; if it is, Dial succeeds and we Close. Asserts
+	// only a usable client or a wrapped dial error.
 	target := AMSAddress{}
 	source := AMSAddress{}
 	c, err := Dial("127.0.0.1", 1, target, source, 250*time.Millisecond)
@@ -132,7 +128,7 @@ func TestClient_OptionsApplied(t *testing.T) {
 
 	called := 0
 	hookFired := false
-	notify := func(ctx context.Context, handle uint32, ts uint64, content []byte) {
+	notify := func(context.Context, uint32, uint64, []byte) {
 		hookFired = true
 	}
 
@@ -173,9 +169,8 @@ func TestClient_TransportClosedSentinel(t *testing.T) {
 	if !errors.Is(ErrTransportClosed, ErrTransportClosed) {
 		t.Fatal("ErrTransportClosed must be matchable via errors.Is")
 	}
-	// Phase 5.a-types: no public method returns this yet. Phase 5.a-dial
-	// + Phase 5.c add the call sites; we declare the sentinel now so the
-	// downstream wiring can target a stable identity.
+	// No public method returns this yet; the sentinel is declared so downstream wiring has a
+	// stable identity.
 	wrapped := wrapErr(ErrTransportClosed)
 	if !errors.Is(wrapped, ErrTransportClosed) {
 		t.Errorf("wrap test: errors.Is failed; wrap was %T", wrapped)
@@ -194,7 +189,7 @@ type errWrap struct{ inner error }
 func (e errWrap) Error() string { return "wrapped: " + e.inner.Error() }
 func (e errWrap) Unwrap() error { return e.inner }
 
-// buildAmsTCPHeader builds the 6-byte amsTCPHeader: 1-byte Reserved + 1-byte System + 4-byte Length (LE).
+// buildAmsTCPHeader builds the 6-byte amsTCPHeader: Reserved(1) + System(1) + Length(4, LE).
 func buildAmsTCPHeader(system uint8, length uint32) []byte {
 	b := make([]byte, 6)
 	b[0] = 0
@@ -212,14 +207,13 @@ func TestListen_TwoSequentialPackets(t *testing.T) {
 	defer client.Close()
 
 	conn := &Session{
-		tx:        &transport{connection: client, systemResponse: make(chan []byte, 2)},
 		logger:    getDefaultLogger(),
 		lifecycle: &sessionLifecycle{},
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	conn.lifecycle.ctx = ctx
 	conn.lifecycle.shutdown = cancel
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, ctx: ctx})
+	conn.client.Store(&Client{tx: &transport{connection: client, systemResponse: make(chan []byte, 2)}, logger: conn.logger, ctx: ctx})
 	conn.client.Load().waitGroup.Add(1)
 
 	var listenDone sync.WaitGroup
@@ -241,11 +235,11 @@ func TestListen_TwoSequentialPackets(t *testing.T) {
 		t.Fatalf("write packet 2: %v", err)
 	}
 
-	got1 := <-conn.tx.systemResponse
+	got1 := <-conn.client.Load().tx.systemResponse
 	if !bytes.Equal(got1, body1) {
 		t.Errorf("packet 1: got %v, want %v", got1, body1)
 	}
-	got2 := <-conn.tx.systemResponse
+	got2 := <-conn.client.Load().tx.systemResponse
 	if !bytes.Equal(got2, body2) {
 		t.Errorf("packet 2: got %v, want %v", got2, body2)
 	}
@@ -264,16 +258,15 @@ func TestListen_OversizePacketTriggersReconnect(t *testing.T) {
 	defer client.Close()
 
 	conn := &Session{
-		tx:        &transport{connection: client, systemResponse: make(chan []byte, 1)},
 		logger:    getDefaultLogger(),
 		lifecycle: &sessionLifecycle{closedCh: make(chan struct{})},
 	}
 	// Mark closed via FSM (legacy closed flag removed in Phase 3.b).
-	conn.lifecycle.state.transitionTo(SessionStateClosed)
+	conn.lifecycle.state.set(SessionStateClosed)
 	ctx, cancel := context.WithCancel(context.Background())
 	conn.lifecycle.ctx = ctx
 	conn.lifecycle.shutdown = cancel
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, ctx: ctx})
+	conn.client.Store(&Client{tx: &transport{connection: client, systemResponse: make(chan []byte, 1)}, logger: conn.logger, ctx: ctx})
 	conn.client.Load().waitGroup.Add(1)
 
 	var listenDone sync.WaitGroup
@@ -297,11 +290,6 @@ func TestListen_OversizePacketTriggersReconnect(t *testing.T) {
 		t.Errorf("listen() did not return after oversized header")
 	}
 }
-
-// TestSendRequestOnce_CtxDoneReturnsCanceled was removed in Phase 5.b.2/3:
-// Session.sendRequestOnce no longer exists. The wait-for-reconnect logic
-// it covered moves to Session-side clientRead / clientWrite wrappers in
-// Phase 5.c; an equivalent test will land alongside that wrapper.
 
 func TestIsRouteHintErr_EOF(t *testing.T) {
 	cases := []struct {
@@ -338,17 +326,11 @@ func TestIsRouteHintErr_ECONNRESET(t *testing.T) {
 	}
 }
 
-// ==========================================================================
-// AMS packet encoding
-// ==========================================================================
+// --- AMS packet encoding ---
 
 func TestEncodePacket(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	conn := &Session{
-		tx:        &transport{},
-		lifecycle: &sessionLifecycle{ctx: ctx},
-		logger:    getDefaultLogger(),
+		logger: getDefaultLogger(),
 		target: AMSAddress{
 			NetID: [6]byte{5, 154, 236, 19, 1, 1},
 			Port:  851,
@@ -358,7 +340,7 @@ func TestEncodePacket(t *testing.T) {
 			Port:  10500,
 		},
 	}
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, target: conn.target, source: conn.source})
+	conn.client.Store(&Client{tx: &transport{}, logger: conn.logger, target: conn.target, source: conn.source})
 
 	data := []byte{0x01, 0x02, 0x03, 0x04}
 	packet, err := conn.client.Load().encode(CommandIDRead, data, 7)
@@ -428,16 +410,12 @@ func TestEncodePacket(t *testing.T) {
 }
 
 func TestEncodePacket_EmptyData(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	conn := &Session{
-		tx:        &transport{},
-		lifecycle: &sessionLifecycle{ctx: ctx},
-		logger:    getDefaultLogger(),
-		target:    AMSAddress{NetID: [6]byte{1, 2, 3, 4, 5, 6}, Port: 851},
-		source:    AMSAddress{NetID: [6]byte{10, 20, 30, 40, 1, 1}, Port: 10500},
+		logger: getDefaultLogger(),
+		target: AMSAddress{NetID: [6]byte{1, 2, 3, 4, 5, 6}, Port: 851},
+		source: AMSAddress{NetID: [6]byte{10, 20, 30, 40, 1, 1}, Port: 10500},
 	}
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, target: conn.target, source: conn.source})
+	conn.client.Store(&Client{tx: &transport{}, logger: conn.logger, target: conn.target, source: conn.source})
 
 	packet, err := conn.client.Load().encode(CommandIDReadDeviceInfo, nil, 0)
 	if err != nil {
@@ -455,13 +433,8 @@ func TestEncodePacket_EmptyData(t *testing.T) {
 	}
 }
 
-// TestEncodePacket_AllCommands round-trips encode against every supported
-// CommandID and asserts the full set of header fields and payload —
-// command, AMS state (request=4), invokeID, target+source AMS addresses,
-// length, and payload bytes. The previous version asserted only the
-// command field, which would have missed bugs in any of the other
-// header positions.
-//
+// TestEncodePacket_AllCommands round-trips every supported CommandID and asserts all
+// header fields (command, state=request, invokeID, target/source, length) and payload.
 // Validates: R-CMD-002 (header layout) per command kind.
 func TestEncodePacket_AllCommands(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -469,13 +442,12 @@ func TestEncodePacket_AllCommands(t *testing.T) {
 	target := AMSAddress{NetID: [6]byte{1, 2, 3, 4, 5, 6}, Port: 851}
 	source := AMSAddress{NetID: [6]byte{10, 20, 30, 40, 1, 1}, Port: 10500}
 	conn := &Session{
-		tx:        &transport{},
 		lifecycle: &sessionLifecycle{ctx: ctx},
 		logger:    getDefaultLogger(),
 		target:    target,
 		source:    source,
 	}
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, target: target, source: source})
+	conn.client.Store(&Client{tx: &transport{}, logger: conn.logger, target: target, source: source})
 
 	commands := []CommandID{
 		CommandIDReadDeviceInfo,
@@ -504,7 +476,7 @@ func TestEncodePacket_AllCommands(t *testing.T) {
 			if got := binary.LittleEndian.Uint32(packet[2:6]); got != uint32(32+len(payload)) {
 				t.Errorf("TCP length = %d, want %d", got, 32+len(payload))
 			}
-			// amsHeader at offset 6: target (8) + source (8) + cmd (2) + state (2) + length (4) + errcode (4) + invokeID (4).
+			// amsHeader at offset 6: target(8) source(8) cmd(2) state(2) length(4) errcode(4) invokeID(4).
 			gotTargetNetID := *(*[6]byte)(packet[6 : 6+6])
 			if gotTargetNetID != target.NetID {
 				t.Errorf("target NetID = %v, want %v", gotTargetNetID, target.NetID)
@@ -543,25 +515,21 @@ func TestEncodePacket_AllCommands(t *testing.T) {
 	}
 }
 
-// ==========================================================================
-// handleReceive — AMS response routing
-// ==========================================================================
+// --- handleReceive: AMS response routing ---
 
 func TestHandleReceive_RoutesToCorrectChannel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	conn := &Session{
-		lifecycle: &sessionLifecycle{ctx: ctx},
-		logger:    getDefaultLogger(),
-		tx:        &transport{activeRequests: make(map[uint32]chan amsReply)},
+		logger: getDefaultLogger(),
 	}
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, ctx: ctx})
+	conn.client.Store(&Client{tx: &transport{activeRequests: make(map[uint32]chan amsReply)}, logger: conn.logger, ctx: ctx})
 
 	// Register a response channel for invokeID 42
 	ch := make(chan amsReply, 1)
-	conn.tx.activeRequestLock.Lock()
-	conn.tx.activeRequests[42] = ch
-	conn.tx.activeRequestLock.Unlock()
+	conn.client.Load().tx.activeRequestLock.Lock()
+	conn.client.Load().tx.activeRequests[42] = ch
+	conn.client.Load().tx.activeRequestLock.Unlock()
 
 	// Build AMS header + data
 	header := AMSHeader{
@@ -592,15 +560,13 @@ func TestHandleReceive_RoutesToCorrectChannel(t *testing.T) {
 	}
 }
 
-func TestHandleReceive_UnknownInvokeID(t *testing.T) {
+func TestHandleReceive_UnknownInvokeID(_ *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	conn := &Session{
-		lifecycle: &sessionLifecycle{ctx: ctx},
-		logger:    getDefaultLogger(),
-		tx:        &transport{activeRequests: make(map[uint32]chan amsReply)},
+		logger: getDefaultLogger(),
 	}
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, ctx: ctx})
+	conn.client.Store(&Client{tx: &transport{activeRequests: make(map[uint32]chan amsReply)}, logger: conn.logger, ctx: ctx})
 
 	// No registered channels — should not panic
 	header := AMSHeader{
@@ -617,23 +583,18 @@ func TestHandleReceive_UnknownInvokeID(t *testing.T) {
 	conn.client.Load().handleReceive(ctx, buf.Bytes())
 }
 
-// TestHandleReceive_TooShort pins WHICH branch a sub-header-sized packet takes.
-// The bare call asserted nothing, and the length guard is redundant behind
-// binary.Read (which fails with ErrUnexpectedEOF on 5 bytes), so deleting the
-// guard left the old version green. Asserting the log record kills that mutant:
-// without the guard the message is "Error parsing header" instead. The guard is
-// still worth pinning — it is the only thing between a future header-size change
-// and the unguarded data[32:] slice.
+// TestHandleReceive_TooShort pins WHICH branch a sub-header packet takes: the length guard
+// is redundant behind binary.Read (ErrUnexpectedEOF), so only the log record ("Error parsing
+// header" without the guard) kills the mutant. The guard still protects the data[32:] slice
+// against a future header-size change.
 func TestHandleReceive_TooShort(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	logs := &testLogHandler{}
 	conn := &Session{
-		lifecycle: &sessionLifecycle{ctx: ctx},
-		logger:    slog.New(logs),
-		tx:        &transport{activeRequests: make(map[uint32]chan amsReply)},
+		logger: slog.New(logs),
 	}
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, ctx: ctx})
+	conn.client.Store(&Client{tx: &transport{activeRequests: make(map[uint32]chan amsReply)}, logger: conn.logger, ctx: ctx})
 
 	// Less than 32 bytes — should return early
 	conn.client.Load().handleReceive(ctx, []byte{1, 2, 3, 4, 5})
@@ -641,14 +602,12 @@ func TestHandleReceive_TooShort(t *testing.T) {
 	if logs.findByMessage("header too short") == nil {
 		t.Error("short packet did not hit the length guard; it fell through to header decode")
 	}
-	if len(conn.tx.activeRequests) != 0 {
-		t.Errorf("short packet touched activeRequests: %d entries", len(conn.tx.activeRequests))
+	if len(conn.client.Load().tx.activeRequests) != 0 {
+		t.Errorf("short packet touched activeRequests: %d entries", len(conn.client.Load().tx.activeRequests))
 	}
 }
 
-// ==========================================================================
-// hexAttr utility
-// ==========================================================================
+// --- hexAttr utility ---
 
 func TestHexAttr(t *testing.T) {
 	attr := hexAttr("data", []byte{0xDE, 0xAD, 0xBE, 0xEF})
@@ -668,21 +627,10 @@ func TestHexAttr_Empty(t *testing.T) {
 	}
 }
 
-// ==========================================================================
-// startEchoTCPServer — stub that replies to AMS Read requests by echoing
-// the request bytes (with the InvokeID preserved) back as a Read-success
-// response. Used by tests that need to drive Client.sendRequest and observe
-// per-invoke multiplexing.
-// ==========================================================================
+// --- startEchoTCPServer: stub echoing AMS Read requests as empty Read-success responses ---
 
-// echoServer reads complete AMS frames from the TCP connection, swaps the
-// state byte to "response", flips error code 0, and writes back a response
-// whose data section is empty (declared length 0 in the Read response
-// header). The InvokeID is preserved so each caller correlates with its
-// own request channel.
-//
-// recordFn (if non-nil) is invoked for each fully-received request frame
-// so tests can assert on inbound bytes.
+// echoServer reads complete AMS frames and writes back a response with an empty data
+// section and the InvokeID preserved. recordFn, if non-nil, sees each received request frame.
 type echoServer struct {
 	host    string
 	port    int
@@ -695,7 +643,7 @@ type echoServer struct {
 
 func startEchoTCPServer(t *testing.T, recordF func(frame []byte)) *echoServer {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -758,13 +706,8 @@ func (s *echoServer) handle(c net.Conn) {
 		if s.recordF != nil {
 			s.recordF(frame)
 		}
-		// Build response: same header but State=5 (response), Length=0,
-		// ErrorCode=0, InvokeID preserved. Body is 4 bytes ReturnCode +
-		// 4 bytes Length(=0) for Read responses; for plain Write responses
-		// just 4 bytes ReturnCode. We always send the longer form because
-		// callers either parse 4 bytes (Write) or 8 bytes (Read/WriteRead/
-		// AddDeviceNotification etc.) — extra bytes after the declared
-		// Length are OK on the wire (Client just decodes the prefix).
+		// Response: same header, State=response, Length=0, ErrorCode=0, InvokeID preserved. Always
+		// the longer form (ReturnCode + Length=0); extra bytes after the declared Length are OK.
 		invokeID := binary.LittleEndian.Uint32(body[28:32])
 		cmd := binary.LittleEndian.Uint16(body[16:18])
 		respBody := make([]byte, 32+8)
@@ -776,16 +719,11 @@ func (s *echoServer) handle(c net.Conn) {
 		binary.LittleEndian.PutUint32(respBody[20:24], 8) // Length of payload
 		binary.LittleEndian.PutUint32(respBody[24:28], 0) // ErrorCode
 		binary.LittleEndian.PutUint32(respBody[28:32], invokeID)
-		// Payload: ReturnCode(0) + extra zero bytes (so Read/WriteRead see Length=0).
-		// Plain Write only reads ReturnCode (first 4 bytes); the extra are ignored.
-		// AddDeviceNotification reads ReturnCode + Handle (handle=0 here).
-		// ReadDeviceInfo expects 24 bytes — handled separately.
-		// For ReadDeviceInfo (cmd=1) the response must be 24 bytes total;
-		// emit a fixed 24-byte payload to satisfy the strict length check.
+		// Payload is ReturnCode(0) plus zero bytes (Read/WriteRead see Length=0). ReadDeviceInfo
+		// (cmd=1) needs a fixed 24-byte payload to satisfy the strict length check.
 		if cmd == 1 { // CommandIDReadDeviceInfo
-			respBody = respBody[:32]
 			binary.LittleEndian.PutUint32(respBody[20:24], 24) // declared Length
-			respBody = append(respBody, make([]byte, 24)...)
+			respBody = slices.Concat(respBody[:32], make([]byte, 24))
 		}
 		respHdr := make([]byte, 6, 6+len(respBody))
 		respHdr[0] = 0
@@ -810,11 +748,8 @@ func (s *echoServer) stop() {
 	}
 }
 
-// TestClient_ConcurrentMultiplexing fires 100 concurrent Read calls through
-// a single Client and asserts each goroutine receives a response keyed by
-// its own InvokeID. The stub server preserves the InvokeID on each
-// response, so any cross-talk would surface as a wrong-payload assertion.
-//
+// TestClient_ConcurrentMultiplexing: 100 concurrent Reads on one Client each receive the
+// response for their own InvokeID; cross-talk shows as a wrong payload.
 // Validates: R-CL-002 (concurrent multiplexing), R-TX-004 (per-invoke ID).
 func TestClient_ConcurrentMultiplexing(t *testing.T) {
 	srv := startEchoTCPServer(t, nil)
@@ -909,10 +844,8 @@ func TestClient_ClosedReturnsErrTransportClosed(t *testing.T) {
 	}
 }
 
-// clientWorkerFrames are the entry points of the goroutines startWorkers spawns.
-// Counting these frames in a full goroutine dump identifies this package's workers
-// specifically, unlike runtime.NumGoroutine, which counts every goroutine in the
-// test binary — including whatever an unrelated test happens to be running.
+// clientWorkerFrames are the entry points of the goroutines startWorkers spawns. Counting
+// them in a goroutine dump is independent of unrelated tests, unlike runtime.NumGoroutine.
 var clientWorkerFrames = []string{
 	"(*Client).listen(",
 	"(*Client).transmitWorker(",
@@ -940,18 +873,9 @@ func countClientWorkers(t *testing.T) int {
 	return total
 }
 
-// TestClient_GoroutineCountBoundedAfterClose asserts that Dial spawns exactly
-// 1 listen + 1 transmit + recvWorkerCount recv workers, and that Close
-// terminates them all.
-//
-// It used to assert an absolute runtime.NumGoroutine() delta in a shared test
-// process, which made it flaky by construction: any unrelated test's goroutines
-// inflate the baseline between the two samples and shrink the observed delta. It
-// failed once under load at delta 16 against a want of 18 while passing in
-// isolation. Both halves are now pinned on the Client's own machinery instead —
-// its worker stack frames, and its waitGroup via Close — so the assertion is
-// independent of the rest of the binary and stays valid under t.Parallel().
-//
+// TestClient_GoroutineCountBoundedAfterClose: Dial spawns 1 listen + 1 transmit +
+// recvWorkerCount recv workers and Close ends them all. Pinned on the Client's own worker
+// frames and waitGroup, not a global NumGoroutine delta, so it holds under t.Parallel().
 // Validates: R-CL-004 (goroutines bounded), R-CL-001 (Close cleans up).
 func TestClient_GoroutineCountBoundedAfterClose(t *testing.T) {
 	host, port, stop := startStubTCPServer(t)
@@ -980,10 +904,8 @@ func TestClient_GoroutineCountBoundedAfterClose(t *testing.T) {
 			started, wantWorkers, baseline)
 	}
 
-	// Close cancels the worker context and then waits on the Client's own
-	// waitGroup, which every worker is registered in before it is spawned. So a
-	// worker that ignores its exit signal blocks Close forever: bound the wait so
-	// that failure lands here with a diagnosis instead of as a package timeout.
+	// Close waits on the Client's waitGroup, so a worker that ignores its exit signal blocks
+	// it forever: bound the wait so the failure lands here with a diagnosis.
 	closed := make(chan error, 1)
 	go func() { closed <- c.Close() }()
 	select {
@@ -996,10 +918,8 @@ func TestClient_GoroutineCountBoundedAfterClose(t *testing.T) {
 			"worker ignored ctx.Done / the closed connection")
 	}
 
-	// Close's Wait returning proves every registered worker called Done. Poll the
-	// frame count back to the baseline as well, which additionally catches a worker
-	// goroutine that leaked without being registered in the waitGroup, plus the
-	// brief window where a goroutine has run its deferred Done but not yet unwound.
+	// Close's Wait proves registered workers called Done. Polling the frame count also catches
+	// an unregistered leaked goroutine and one that has not yet unwound its deferred Done.
 	deadline = time.Now().Add(2 * time.Second)
 	remaining := 0
 	for time.Now().Before(deadline) {
@@ -1015,10 +935,8 @@ func TestClient_GoroutineCountBoundedAfterClose(t *testing.T) {
 	}
 }
 
-// TestClient_ReleaseHandleWritesToReleaseGroup drives Client.ReleaseHandle
-// and asserts the inbound request frame addresses GroupSymbolReleaseHandle
-// with the LE-encoded handle value as the body.
-//
+// TestClient_ReleaseHandleWritesToReleaseGroup: ReleaseHandle sends a request to
+// GroupSymbolReleaseHandle with the LE-encoded handle as the body.
 // Validates: R-CL-006 (ReleaseHandle wraps Write to GroupSymbolReleaseHandle).
 func TestClient_ReleaseHandleWritesToReleaseGroup(t *testing.T) {
 	var captured [][]byte
@@ -1068,10 +986,8 @@ func TestClient_ReleaseHandleWritesToReleaseGroup(t *testing.T) {
 	}
 }
 
-// TestClient_OnDropFiresExactlyOnce installs SetOnDrop and forces the
-// underlying socket closed (via net.Pipe server-side). The listen goroutine
-// must observe the drop and invoke the callback exactly once.
-//
+// TestClient_OnDropFiresExactlyOnce: closing the socket (net.Pipe server side) must make
+// the listen goroutine invoke the SetOnDrop callback exactly once.
 // Validates: R-CL-008 (on-drop fires once on synthetic listen failure).
 func TestClient_OnDropFiresExactlyOnce(t *testing.T) {
 	server, client := net.Pipe()
@@ -1090,11 +1006,8 @@ func TestClient_OnDropFiresExactlyOnce(t *testing.T) {
 		},
 	}
 	c.ctx, c.cancel = context.WithCancel(context.Background())
-	// Real Session installs SetOnDrop with a callback that triggers
-	// reconnect (which cancels ctx); raw clients leave it nil. For this
-	// test we count fires AND cancel ctx so the transmit worker also
-	// exits — without that, transmitWorker blocks forever on sendChannel
-	// and the test would hang.
+	// A real Session's callback triggers reconnect (canceling ctx); raw clients leave it nil.
+	// Count fires AND cancel ctx so transmitWorker exits instead of blocking on sendChannel.
 	c.SetOnDrop(func() {
 		fires.Add(1)
 		c.tx.disconnected.Store(true)
@@ -1113,10 +1026,8 @@ func TestClient_OnDropFiresExactlyOnce(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("workers did not exit after server-side close")
 	}
-	// Even though both listen and transmit may attempt a callOnDrop,
-	// the production code as of Phase 5.a-dial does NOT gate
-	// callOnDrop. Per R-CL-008 the contract is exactly-once; we observe
-	// the actual count to surface any regression.
+	// Listen and transmit may both attempt callOnDrop and production does not gate it; R-CL-008
+	// requires exactly-once, so the observed count surfaces a regression.
 	got := fires.Load()
 	if got != 1 {
 		t.Errorf("on-drop fired %d times, want exactly 1 (R-CL-008)", got)
@@ -1132,9 +1043,8 @@ func TestWithOnDrop_RegistersCallback(t *testing.T) {
 	called := make(chan struct{}, 1)
 	opt := WithOnDrop(func() { called <- struct{}{} })
 
-	// A real transport: callOnDrop marks it down and releases waiters, so the
-	// zero-value Client this test used to build is not a shape that exists
-	// (Dial and NewSession both construct tx).
+	// A real transport: callOnDrop marks it down and releases waiters; Dial and NewSession
+	// both construct tx.
 	c := &Client{tx: &transport{}, dropped: make(chan struct{})}
 	opt(c)
 
@@ -1160,11 +1070,9 @@ func TestSystemResponseChannelIsBuffered(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
-	defer c.Close() //nolint:errcheck
+	defer c.Close()
 
-	c.tx.chanMu.Lock()
 	chanCap := cap(c.tx.systemResponse)
-	c.tx.chanMu.Unlock()
 
 	if chanCap < 1 {
 		t.Fatalf("systemResponse channel capacity = %d, want >= 1", chanCap)
@@ -1193,14 +1101,10 @@ func TestWriteProcessOutputBit_ByteOffsetOverflow(t *testing.T) {
 	}
 }
 
-// TestSetSource_TakesEffectOnTheWire: what the local-mode handshake learns has to
-// reach the packets.
-//
-// The Client holds the source AMS address by value, copied at construction. In
-// local mode the handshake cannot run until the Client exists (it is itself a
-// request), so the address the router assigns arrives afterwards — and nothing
-// propagated it. Every request for the rest of the session went out with the
-// auto-derived placeholder (127.0.0.1.1.1 and a random port) instead.
+// TestSetSource_TakesEffectOnTheWire: the Client copies the source AMS address at
+// construction, but in local mode the router-assigned address arrives only after the
+// handshake (itself a request), so setSource must propagate it to later packets instead
+// of the auto-derived placeholder.
 func TestSetSource_TakesEffectOnTheWire(t *testing.T) {
 	placeholder := AMSAddress{NetID: [6]byte{127, 0, 0, 1, 1, 1}, Port: 33333}
 	assigned := AMSAddress{NetID: [6]byte{192, 168, 3, 52, 1, 1}, Port: 32905}
@@ -1236,17 +1140,12 @@ func TestSetSource_TakesEffectOnTheWire(t *testing.T) {
 	}
 }
 
-// TestReadFrames_SourceRaceWithLocalHandshake: the transport-fault log line reads
-// c.source from the listen goroutine while the local-mode handshake writes it.
-//
-// setSource holds tx.connMu; the "PLC closed connection" log line read the field
-// bare. Both setSource callers publish the Client — and so start listen — before
-// the handshake runs, because the handshake is itself an ADS request. So the two
-// accesses genuinely overlap, and this test is the configuration no existing test
-// had: live workers plus setSource on the same Client. The race detector is the
-// oracle; the log assertion only proves the branch under test executed.
+// TestReadFrames_SourceRaceWithLocalHandshake: the transport-fault log reads c.source in
+// the listen goroutine while the local handshake writes it via setSource (tx.connMu). Both
+// overlap since the Client is published before the handshake; the race detector is the
+// oracle, the log assertion only proves the branch ran.
 func TestReadFrames_SourceRaceWithLocalHandshake(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -1255,9 +1154,8 @@ func TestReadFrames_SourceRaceWithLocalHandshake(t *testing.T) {
 		_ = ln.Close()
 		t.Fatalf("unexpected addr type: %T", ln.Addr())
 	}
-	// The server holds the accepted connection until dropConn, then closes it:
-	// readFrames sees io.EOF, which isLikelyMissingRoute accepts, so the log
-	// line that reads c.source runs.
+	// The server holds the connection until dropConn, then closes it: readFrames sees io.EOF,
+	// which isLikelyMissingRoute accepts, so the log line reading c.source runs.
 	dropConn := make(chan struct{})
 	served := make(chan struct{})
 	go func() {
@@ -1324,20 +1222,9 @@ func TestReadFrames_SourceRaceWithLocalHandshake(t *testing.T) {
 }
 
 // TestGetSymbol_TraceLogDoesNotRaceNotificationWriter: the trace line at the end of
-// getSymbol must not hand the live *symbol to the logger.
-//
-// slog formats a *symbol by reflection and reads Value / Valid / ValueParsed /
-// LastUpdateTime. Those are written by updateValue under cache.lock, from the
-// Client's recvWorker via handleNotification → dispatchSample. getSymbol logged the
-// pointer after releasing cache.lock, so a subscribed session with trace logging on
-// read a string header and a multi-word time.Time unsynchronised.
-//
-// The configuration no other test had is the enabled LevelTrace handler: slog skips
-// its args at a disabled level, which is the only reason the suite was green. So this
-// test enables LevelTrace while notifications flow. -race is the oracle.
-//
-// Lives in client_test.go rather than beside getSymbol only because of file ownership
-// during the concurrent fix waves.
+// getSymbol must not hand the live *symbol to the logger, which reflects over fields that
+// updateValue writes under cache.lock from recvWorker. Needs an enabled LevelTrace
+// handler (disabled levels skip args); -race is the oracle.
 func TestGetSymbol_TraceLogDoesNotRaceNotificationWriter(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -1428,31 +1315,20 @@ func TestGetSymbol_TraceLogDoesNotRaceNotificationWriter(t *testing.T) {
 	}
 }
 
-// TestHandleReceive_AMSErrorSurfacesAsItself: an AMS-level rejection must reach the
-// caller as that error, not as a guess parsed from the body.
-//
-// AMSHeader.ErrorCode was only ever written, never read. So when the router refused
-// a request — target port not found, no runtime, invalid NetID — the library parsed
-// the accompanying body as though it were a response. Measured against a TC3.1.4024
-// system in CONFIG, where every request to the runtime port comes back with
-// ErrorCode 6: a read of index group 0xF008 was reported as
-// "ADS error in Read: 0xF008: unknown error code". That is the index group echoed
-// back, formatted as a return code. Every "unknown error code" in this project's
-// logs came from this, and it sent two diagnoses down the wrong path.
+// An AMS-level rejection (TC3 in CONFIG answers ErrorCode 6 for the runtime port) reaches the
+// caller as that error, not parsed as a body ("unknown error code" for the echoed index group).
 func TestHandleReceive_AMSErrorSurfacesAsItself(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	conn := &Session{
-		lifecycle: &sessionLifecycle{ctx: ctx},
-		logger:    getDefaultLogger(),
-		tx:        &transport{activeRequests: make(map[uint32]chan amsReply)},
+		logger: getDefaultLogger(),
 	}
-	conn.client.Store(&Client{tx: conn.tx, logger: conn.logger, ctx: ctx})
+	conn.client.Store(&Client{tx: &transport{activeRequests: make(map[uint32]chan amsReply)}, logger: conn.logger, ctx: ctx})
 
 	ch := make(chan amsReply, 1)
-	conn.tx.activeRequestLock.Lock()
-	conn.tx.activeRequests[7] = ch
-	conn.tx.activeRequestLock.Unlock()
+	conn.client.Load().tx.activeRequestLock.Lock()
+	conn.client.Load().tx.activeRequests[7] = ch
+	conn.client.Load().tx.activeRequestLock.Unlock()
 
 	// What a system in CONFIG actually sends: ErrorCode 6, and a body that is the
 	// echoed request rather than a response.
@@ -1529,7 +1405,7 @@ func TestNotifications_DeliveredInOrderPerHandle(t *testing.T) {
 	var mu sync.Mutex
 	var got []uint16
 	done := make(chan struct{})
-	c.SetNotificationHandler(func(_ context.Context, handle uint32, _ uint64, content []byte) {
+	c.SetNotificationHandler(func(_ context.Context, _ uint32, _ uint64, content []byte) {
 		v := binary.LittleEndian.Uint16(content)
 		if v%10 == 0 {
 			time.Sleep(5 * time.Millisecond) // a slow sample must not be overtaken
@@ -1588,5 +1464,36 @@ func TestClient_OnDropCallbackRunsOnceForTwoReports(t *testing.T) {
 
 	if n := fires.Load(); n != 1 {
 		t.Errorf("on-drop callback ran %d times, want 1", n)
+	}
+}
+
+// A reconnect's new connection continues the invoke IDs: a capture of both
+// connections never shows the same ID for two requests.
+func TestSession_InvokeIDsIncreaseAcrossConnections(t *testing.T) {
+	srv := startPipeServer(t)
+	newFakeHandlePLC(t, srv, "MAIN.x")
+	sess := pipeSession(t, srv, WithAutoReconnect(true), WithoutNotificationHeartbeat())
+	t.Cleanup(func() { _ = sess.Close() })
+	if err := sess.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	first := len(srv.frames())
+	srv.closeClientConns()
+	if err := sess.Reconnect(context.Background()); err != nil {
+		t.Fatalf("Reconnect: %v", err)
+	}
+	var last uint32
+	for i, f := range srv.frames() {
+		if len(f) < 38 {
+			continue
+		}
+		id := binary.LittleEndian.Uint32(f[34:38])
+		if id <= last {
+			t.Fatalf("frame %d (%d before the reconnect) has invoke ID %d after %d", i, first, id, last)
+		}
+		last = id
+	}
+	if len(srv.frames()) <= first {
+		t.Fatal("no frames after the reconnect")
 	}
 }

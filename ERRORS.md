@@ -70,7 +70,6 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.session.closed` | transient | session closed while an operation ran | `ErrDisconnected`, `ErrTransportClosed` |
 | `ads.session.disconnected` | transient | session lost transport; reconnect starts |  |
 | `ads.session.flapping` | plc | reconnects keep failing soon after success |  |
-| `ads.session.fsm_invalid` | bug | invalid session state transition |  |
 | `ads.session.handshake_unbalanced` | bug | handshake counter imbalance |  |
 | `ads.session.not_connected` | config | call before Connect | `ErrDisconnected` |
 | `ads.session.reconnect_exhausted` | transient | max attempts reached; session closed |  |

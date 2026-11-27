@@ -12,13 +12,9 @@ import (
 	"time"
 )
 
-// TestBrowseAllSymbols connects to the PLC, loads all symbols slowly (chunked),
-// and writes a .var file listing every symbol with its type, size, group, and offset.
-//
-// Run for each PLC:
-//
-//	set -a && source .env.integration && set +a && go test -tags integration -run TestBrowseAllSymbols -v -timeout 60s
-//
+// TestBrowseAllSymbols loads all symbols slowly (chunked) and writes a .var file listing every
+// symbol with its type, size, group and offset. Run per PLC after sourcing .env.integration, with
+// -tags integration -run TestBrowseAllSymbols -timeout 60s.
 // Validates: R-CACHE-001, R-VIEW-005.
 func TestBrowseAllSymbols(t *testing.T) {
 	conn := browseSetupConnection(t)
@@ -56,14 +52,14 @@ func TestBrowseAllSymbols(t *testing.T) {
 
 	// Build .var file content.
 	var buf strings.Builder
-	buf.WriteString(fmt.Sprintf("(* symbol dump from %s — %s v%d.%d.%d *)\n",
-		ip, info.DeviceName, info.Major, info.Minor, info.Version))
-	buf.WriteString(fmt.Sprintf("(* %d symbols, generated %s *)\n\n",
-		len(symbols), time.Now().Format("2006-01-02 15:04:05")))
+	fmt.Fprintf(&buf, "(* symbol dump from %s — %s v%d.%d.%d *)\n",
+		ip, info.DeviceName, info.Major, info.Minor, info.Version)
+	fmt.Fprintf(&buf, "(* %d symbols, generated %s *)\n\n",
+		len(symbols), time.Now().Format("2006-01-02 15:04:05"))
 
 	// Header line
-	buf.WriteString(fmt.Sprintf("%-60s %-20s %6s  %10s  %10s  %s\n",
-		"Name", "DataType", "Size", "Group", "Offset", "Comment"))
+	fmt.Fprintf(&buf, "%-60s %-20s %6s  %10s  %10s  %s\n",
+		"Name", "DataType", "Size", "Group", "Offset", "Comment")
 	buf.WriteString(strings.Repeat("-", 120) + "\n")
 
 	for _, name := range names {
@@ -72,12 +68,12 @@ func TestBrowseAllSymbols(t *testing.T) {
 		if sym.Comment != "" {
 			comment = sym.Comment
 		}
-		buf.WriteString(fmt.Sprintf("%-60s %-20s %6d  0x%08X  0x%08X  %s\n",
-			sym.FullName, sym.DataType, sym.Length, sym.Group, sym.Offset, comment))
+		fmt.Fprintf(&buf, "%-60s %-20s %6d  0x%08X  0x%08X  %s\n",
+			sym.FullName, sym.DataType, sym.Length, sym.Group, sym.Offset, comment)
 	}
 
 	filename := fmt.Sprintf("plc_%s.var", strings.ReplaceAll(ip, ".", "_"))
-	err = os.WriteFile(filename, []byte(buf.String()), 0o644)
+	err = os.WriteFile(filename, []byte(buf.String()), 0o600)
 	if err != nil {
 		t.Fatalf("failed to write %s: %v", filename, err)
 	}

@@ -25,10 +25,8 @@ const (
 // on the ports where a TwinCAT 2 runtime's tasks answer.
 var errTaskStatsUnsupported = errors.New("the PLC exposes no task statistics")
 
-// taskStat is one PLC task's counters as the real-time system keeps them, read
-// from the task's own ADS port: what the task's Online tab in TwinCAT XAE shows.
-// Cycles, CPU and Total are free-running 32-bit counters that wrap; compare two
-// snapshots with loadSince rather than reading them as absolute values.
+// taskStat is one PLC task's counters, read from the task's own ADS port. Cycles, CPU and
+// Total are free-running 32-bit counters that wrap; compare snapshots with loadSince.
 type taskStat struct {
 	Index     int // 1-based, as TwinCAT_SystemInfoVarList._TaskInfo
 	Name      string
@@ -52,13 +50,9 @@ func (s *taskStat) decodeCounters(b []byte) error {
 	return nil
 }
 
-// loadSince returns the share of the cycle time the task spent computing between
-// prev and s, two snapshots of the same task taken less than a few minutes apart
-// (the CPU counter wraps after 2^32 ticks). ok is false when no cycle ran.
-// Where the cycle time is unknown (TwinCAT 2) it is measured from the read
-// times; where the PLC reports no CPU time (TwinCAT 2.10) the total time is
-// used, which includes interruptions and so overstates the load.
-func (s taskStat) loadSince(prev taskStat) (load float64, ok bool) {
+// loadSince returns the share of cycle time spent computing between snapshots; ok is false if
+// no cycle ran. Unknown cycle time (TC2) is measured; no CPU time (TC2.10) uses total, overstating.
+func (s *taskStat) loadSince(prev taskStat) (load float64, ok bool) {
 	cycles := s.Cycles - prev.Cycles // unsigned subtraction survives one wrap
 	if cycles == 0 {
 		return 0, false
@@ -78,10 +72,8 @@ func (s taskStat) loadSince(prev taskStat) (load float64, ok bool) {
 	return float64(busy) / (float64(cycles) * float64(cycle)), true
 }
 
-// taskStat reads every PLC task's counters: two small reads per task on its own
-// ADS port, plus the task table on the first call per connection. On TwinCAT 2,
-// which has no task table, the tasks are found on the runtime's port + 1, + 2, ...
-// and carry no name or cycle time.
+// readTaskStats reads two small counters per task on its own ADS port, plus the task table
+// on the first call per connection. TwinCAT 2 has none: tasks are on port + 1, + 2, ..., unnamed.
 func (sess *Session) readTaskStats(ctx context.Context) ([]taskStat, error) {
 	if err := sess.requireClient(); err != nil {
 		return nil, err
@@ -116,8 +108,8 @@ func (sess *Session) readTaskStats(ctx context.Context) ([]taskStat, error) {
 		if err != nil {
 			return nil, fmt.Errorf("task %q counters on port %d: %w", s.Name, s.Port, err)
 		}
-		if err := s.decodeCounters(b); err != nil {
-			return nil, fmt.Errorf("task %q on port %d: %w", s.Name, s.Port, err)
+		if decErr := s.decodeCounters(b); decErr != nil {
+			return nil, fmt.Errorf("task %q on port %d: %w", s.Name, s.Port, decErr)
 		}
 		s.ReadAt = time.Now()
 		e, err := c.readOnPort(ctx, s.Port, taskCountersGroup, taskExceedOffset, 4)
@@ -132,9 +124,8 @@ func (sess *Session) readTaskStats(ctx context.Context) ([]taskStat, error) {
 	return stats, nil
 }
 
-// twinCAT2Tasks finds the tasks of a TwinCAT 2 runtime, which has no task table:
-// its Task 0, 1, ... answer on the runtime's port + 1, + 2, ... Cycle times are
-// unknown there; loadSince measures them instead.
+// twinCAT2Tasks finds TwinCAT 2 tasks (no task table) on the runtime's port + 1, + 2, ...
+// Cycle times are unknown there; loadSince measures them.
 func twinCAT2Tasks(ctx context.Context, c *Client) []taskStat {
 	var stats []taskStat
 	for i := 1; i <= maxPLCTasks; i++ {
@@ -150,7 +141,7 @@ func twinCAT2Tasks(ctx context.Context, c *Client) []taskStat {
 
 // readOnPort is Read addressed to another ADS port of the same target, such as a
 // task's own port.
-func (c *Client) readOnPort(ctx context.Context, port uint16, group, offset, length uint32) ([]byte, error) {
+func (c *Client) readOnPort(ctx context.Context, port uint16, group uint32, offset uint32, length uint32) ([]byte, error) {
 	target := c.target
 	target.Port = port
 	return c.readOn(ctx, target, group, offset, length)
@@ -159,9 +150,8 @@ func (c *Client) readOnPort(ctx context.Context, port uint16, group, offset, len
 // taskLoadWarn is the share of its cycle a task may use before the monitor warns.
 const taskLoadWarn = 0.8
 
-// checkTasks warns when the real-time CPU load nears its limit, compares fresh
-// task statistics with prev for overruns and high load, and returns them for the
-// next check. Each warning is once per connection; later episodes go to Debug.
+// checkTasks warns on CPU load near its limit, task overruns and high load versus prev,
+// and returns fresh stats. Each warning is once per connection; later ones go to Debug.
 func (sess *Session) checkTasks(prev map[int]taskStat) map[int]taskStat {
 	ctx, cancel := context.WithTimeout(sess.currentLifecycleCtx(), 10*time.Second)
 	defer cancel()
@@ -216,9 +206,7 @@ const (
 	cpuNearLimit = 0.9
 )
 
-// cpuLoad is the real-time CPU load as TwinCAT reports it, the value of the
-// TC_CpuUsage function block, and the CPU limit configured for the real-time
-// system, both in percent.
+// cpuLoad is the real-time CPU load (TC_CpuUsage) and the configured CPU limit, in percent.
 type cpuLoad struct {
 	Percent uint32
 	Limit   uint32

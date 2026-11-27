@@ -1,4 +1,4 @@
-.PHONY: all all-log lint fmt vet test test-race test-cover build build-examples hardware hardware-log hardware-parallel test-docker test-docker-tc3 test-docker-tc3-118 test-docker-tc2 test-native-tc3 test-native-tc2 clean
+.PHONY: all all-log lint fmt vet test mutation test-race test-cover build build-examples hardware hardware-log hardware-parallel test-docker test-docker-tc3 test-docker-tc3-118 test-docker-tc2 test-native-tc3 test-native-tc2 clean
 
 # Software tests (CI-safe, no PLC needed)
 all: fmt lint vet test
@@ -23,11 +23,9 @@ hardware-log:
 lint:
 	golangci-lint run
 
-# go run rather than a local binary: CI's golangci-lint-action resolves `latest`,
-# and a locally-installed gofumpt that is even slightly older disagrees with it.
-# That is how two pre-existing formatting nits passed here and failed CI.
+# The formatters (gofumpt, gci) live in .golangci.yml, so formatting follows
+# the golangci-lint version CI pins.
 fmt:
-	go run mvdan.cc/gofumpt@latest -w .
 	golangci-lint fmt
 
 # Second pass compiles the integration-tagged files, which the normal
@@ -36,6 +34,7 @@ fmt:
 vet:
 	go vet ./...
 	go vet -tags integration ./...
+	go vet -tags symbol_version_hardware ./...
 
 test:
 	go test -v -timeout 600s ./...
@@ -50,6 +49,10 @@ test-cover:
 
 build:
 	go build ./...
+
+# Mutation-test the lines changed since BASE (default: the merge base with main).
+mutation:
+	tools/mutation.sh $(BASE)
 
 build-examples:
 	cd examples/simple && go build ./...

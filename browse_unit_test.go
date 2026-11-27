@@ -51,10 +51,8 @@ func TestBrowseSymbols_VirtualChildGroupingPreservesCase(t *testing.T) {
 	sess := newTestConnection()
 	defer sess.lifecycle.shutdown()
 
-	// Seed: "MAIN_DP1.stStruct.nField" — no symbol for "MAIN_DP1" or
-	// "MAIN_DP1.stStruct" themselves. browseChildren("MAIN_DP1") falls
-	// through to the prefix-scan branch (no exact-match symbol with
-	// Children present), exercising the virtual-middle-grouping case.
+	// Seed has only "MAIN_DP1.stStruct.nField", no symbol for its parents, so
+	// browseChildren("MAIN_DP1") takes the prefix-scan branch (virtual middle grouping).
 	sess.cache.symbols[symbolKey("MAIN_DP1.stStruct.nField")] = &symbol{
 		FullName: "MAIN_DP1.stStruct.nField",
 		Name:     "nField",

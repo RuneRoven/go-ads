@@ -14,6 +14,15 @@ CX7000) and two TwinCAT 2.
 
 ### Behaviour that changes for existing callers
 
+- **Breaking for raw `Client` callers:** `SumRead`, `SumWrite`, `SumAddDeviceNotification`,
+  `SumDeleteDeviceNotification` and `DownloadInChunks` send the one request they name and return
+  the PLC's answer or refusal as it is. They used to fall back to single requests, try other
+  SumRead commands, remember refusals per connection, and turn in-context notification modes into
+  standard ones. A PLC without sum commands now returns `0x701` (service not supported) from them;
+  a caller that wants the fallback uses a `Session`, which keeps all of it. `SumAddDeviceNotification`
+  sends in-context modes as given: TwinCAT 2 accepts them and never delivers a sample.
+  The raw `AddDeviceNotification` and `DeleteDeviceNotification` no longer log a refusal at Warn,
+  since they return it; Session paths log their own.
 - The library logs nothing unless given a logger. A `Session` without `WithLogger`, a `Client`
   without `WithClientLogger`, and the standalone functions used to write to `slog.Default()`.
   For the old output, pass `WithLogger(slog.Default())`, or call
@@ -23,6 +32,15 @@ CX7000) and two TwinCAT 2.
   after a reconnect, and a write whose answer was lost on the dropped connection could then
   reach the PLC twice. A failed write now returns its error; repeating it is the caller's
   decision. Reads still retry once across a reconnect.
+- The check after an online change no longer reloads on a dropped connection. A drop during
+  the check used to start a full reload on the dead link, report `EventSymbolsReloaded` with
+  no error and `EventOnlineChangeApplied` although nothing was checked; now the check ends
+  and the reconnect reloads. A check that fails on a live connection is retried after 1, 2
+  and 4 s before everything is reloaded; it used to reload at once. Reads and writes wait
+  for the check meanwhile, bounded by their context. An auto-reload (`SymbolVersionAutoReload`)
+  interrupted by a drop also ends there: it used to retry on the new connection next to the
+  reconnect's own reload and fire `onReconnect` a second time. A reload whose PLC leaves RUN
+  while it retries now waits for RUN instead of holding reads through its retries.
 - `ReadFromSymbol` always reads from the PLC. It used to return the value decoded in the
   last 50 ms from cache, so a caller polling faster got the old value again with nothing to
   say it was old. `ReadMultipleSymbols` never cached.
@@ -41,6 +59,16 @@ CX7000) and two TwinCAT 2.
   same call, so a slow TwinCAT 2 does not leave the caller with skipped entries.
 - Calls after `Close` fail with an error that matches both `ErrDisconnected` and
   `ErrTransportClosed`.
+- Cancelling the context passed to `Reconnect` ends that call only. It used to close the
+  session. Without auto-reconnect the session now stops retrying and stays Disconnected,
+  so `Reconnect` can be called again; with auto-reconnect it keeps trying. `Close` ends a
+  session, and running out of `WithMaxReconnectAttempts` still closes it.
+- `WithOnDisconnect`, `WithOnReconnect` and the symbol-version callback run one at a time on
+  the session's callbacks goroutine, in the order things happened, together with
+  `WithOnEvent`. Each used to run on its own goroutine, so a reconnect callback could run
+  before the disconnect callback of the same drop. A callback that blocks now delays the
+  later ones, never the connection; one running over 5 s logs a Warn. While one blocks,
+  queued calls keep the latest connection state and one version call per reason.
 - A dropped connection, a failed socket write and a request timeout log at Warn, not Error:
   the reconnect handles them. During a route handshake they stay at Debug. A full inbound
   queue warns once a minute instead of once per dropped frame.
@@ -87,6 +115,11 @@ CX7000) and two TwinCAT 2.
   the ADS state) for the item; it is added when RUN returns. `DeleteDeviceNotification` of a
   number that is not one of the session's while disconnected returns `ErrDisconnected`.
 
+### Deprecated
+
+- `Client.AcceptPeerConn`, `NotificationStream`, `StampHeader` and `NotificationSample`. A
+  Session adopts peer connections and decodes notifications itself. They go unexported in v3.
+
 ### Symbols and datatypes
 
 - Datatypes are fetched on demand, so whole structs decode without `LoadSymbols`.
@@ -120,8 +153,8 @@ CX7000) and two TwinCAT 2.
 - `Close` releases a subscribe that was still waiting for the PLC's answer. Before, its
   registration could stay on the PLC and stream to the next session from the same NetID.
 - A subscribe chunk the PLC refuses item by item logs one line for the chunk, with the
-  count, the first symbol and its code; each symbol is logged at Debug. Before, every
-  refused symbol logged its own Error.
+  count, the count per code (`by_code`) and the first symbol and its code; each symbol is
+  logged at Debug. Before, every refused symbol logged its own Error.
 - A re-subscribe that fails because the link is down, the connection drops, or the router
   does not answer no longer counts toward the three attempts per subscription. Before, a
   60 s outage followed by a flapping reconnect dropped all 550 subscriptions for good.

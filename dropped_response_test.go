@@ -7,17 +7,16 @@ import (
 	"time"
 )
 
-// TestDroppedDoesNotDiscardArrivedReply: a PLC that answers and then closes must
-// still yield its answer. listen() queues the frame for a recvWorker but closes
-// the dropped channel on its own goroutine immediately, so the drop signal can
-// overtake the response and sendRequest can return ErrTransportClosed for a
-// request that WAS answered.
+// TestDroppedDoesNotDiscardArrivedReply: a PLC that answers and then closes must still yield its
+// answer. listen() queues the frame for a recvWorker but closes the dropped channel on its own
+// goroutine at once, so the drop signal can overtake the response and sendRequest returns
+// ErrTransportClosed for an answered request.
 func TestDroppedDoesNotDiscardArrivedReply(t *testing.T) {
 	const runs = 40
 	lost, got := 0, 0
 	for i := 0; i < runs; i++ {
 		srv := startScriptableServer(t)
-		srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+		srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 			return ReturnCodeNoErrors, []byte{42}
 		})
 		srv.answerThenClose(CommandIDRead, 1)
@@ -43,11 +42,10 @@ func TestDroppedDoesNotDiscardArrivedReply(t *testing.T) {
 	if lost > 0 {
 		t.Errorf("%d of %d replies were discarded despite having arrived", lost, runs)
 	}
-	// Without this the test passes while proving nothing: an unexpected error on
-	// every run leaves got and lost both at 0, the default branch only logs, and
-	// the check above is satisfied by never having delivered anything.
+	// Without this the test passes vacuously: an unexpected error every run leaves got and lost at
+	// 0, the default branch only logs, and the check above is satisfied by delivering nothing.
 	if got+lost != runs {
 		t.Errorf("only %d of %d runs reached a known outcome (%d delivered, %d lost); the rest failed some other way "+
-			"and this test cannot speak to the behaviour it exists to pin", got+lost, runs, got, lost)
+			"and this test cannot speak to the behavior it exists to pin", got+lost, runs, got, lost)
 	}
 }

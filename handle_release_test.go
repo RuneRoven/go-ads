@@ -10,9 +10,9 @@ import (
 
 // releaseCounter counts single handle releases and sum-write releases on srv;
 // sum writes answer success for every sub-request.
-func releaseCounter(srv *scriptableServer) (singles, sums, released *atomic.Int32) {
+func releaseCounter(srv *scriptableServer) (singles *atomic.Int32, sums *atomic.Int32, released *atomic.Int32) {
 	singles, sums, released = &atomic.Int32{}, &atomic.Int32{}, &atomic.Int32{}
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, _ []byte) ReturnCode {
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode {
 		singles.Add(1)
 		released.Add(1)
 		return ReturnCodeNoErrors
@@ -74,7 +74,7 @@ func TestReleaseHandles_SumWriteRefusingReleasesFallsBack(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	var singles, sums atomic.Int32
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, _ []byte) ReturnCode {
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode {
 		singles.Add(1)
 		return ReturnCodeNoErrors
 	})

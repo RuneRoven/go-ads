@@ -10,10 +10,8 @@ import (
 	"time"
 )
 
-// sleepCtx sleeps for d or returns early on ctx cancellation.
-// Returns ctx.Err() on cancellation, nil otherwise. Non-positive d
-// returns nil immediately without checking ctx (matches time.Sleep
-// semantics).
+// sleepCtx sleeps for d or returns ctx.Err() on cancellation.
+// Non-positive d returns nil at once without checking ctx.
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil
@@ -28,13 +26,8 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// isChunkedDownloadUnsupportedErr reports whether err from the first
-// chunked-download Read indicates the PLC genuinely does not implement
-// offset-based reads on the upload groups (TwinCAT 2 behaviour).
-// Conservative: only ADS-level rejections that name the service / offset
-// as the cause count. Transport, context, marshaling, and arbitrary
-// device errors are deliberately excluded so a transient failure cannot
-// poison the session-wide ChunkedDownloadSupported flag.
+// isChunkedDownloadUnsupportedErr reports whether the PLC lacks offset reads on the upload
+// groups (TwinCAT 2). Only service/offset rejections count: no poisoning the session flag.
 func isChunkedDownloadUnsupportedErr(err error) bool {
 	var rc ReturnCode
 	if !errors.As(err, &rc) {
@@ -49,12 +42,8 @@ func isChunkedDownloadUnsupportedErr(err error) bool {
 	}
 }
 
-// ListSymbols returns the full symbol table.
-// Requires LoadSymbols() or LoadSymbolsSlow() to have been called first.
-// Returns an error if full discovery has not been performed.
-//
-// ListSymbols returns read-only SymbolViews for every symbol discovered
-// via LoadSymbols/LoadSymbolsSlow. Keys are PLC-cased FullNames.
+// ListSymbols returns read-only SymbolViews keyed by PLC-cased FullName. It errors
+// unless LoadSymbols or LoadSymbolsSlow has run.
 func (sess *Session) ListSymbols() (map[string]SymbolView, error) {
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
@@ -68,20 +57,15 @@ func (sess *Session) ListSymbols() (map[string]SymbolView, error) {
 	return out, nil
 }
 
-// LoadSymbols performs full symbol and datatype discovery from the PLC.
-// After calling this, ListSymbols() returns all symbols, and struct/array
-// children are available. Write operations with type aliases also work.
-// This downloads the entire symbol and datatype tables in single requests,
-// which may cause real-time jitter on the PLC. For large programs, consider
-// LoadSymbolsSlow() instead.
+// LoadSymbols downloads the whole symbol and datatype tables, enabling ListSymbols, struct
+// and array children, and type-alias writes. Single large requests can jitter the PLC's
+// real time; for large programs use LoadSymbolsSlow.
 func (sess *Session) LoadSymbols(ctx context.Context) error {
 	if err := sess.requireClient(); err != nil {
 		return err
 	}
-	// Refuse outside RUN rather than produce a misleading failure: in CONFIG the
-	// runtime port does not exist, so this cannot succeed, and the PLC's answer is
-	// an AMS "port not found" rather than anything about symbols. Permits when no
-	// state has been observed — see requireRunningRuntime.
+	// Refuse outside RUN: in CONFIG the runtime port is absent and the PLC answers with
+	// an AMS "port not found". Permits when no state was observed (requireRunningRuntime).
 	if err := sess.requireRunningRuntime("LoadSymbols"); err != nil {
 		return err
 	}
@@ -125,10 +109,8 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	if err := sess.requireClient(); err != nil {
 		return err
 	}
-	// Gated like LoadSymbols: which discovery mode a caller picked should not change
-	// whether a PLC in CONFIG produces a clear refusal or an obscure AMS error. The
-	// unexported loadSymbols stays ungated on purpose — the reconnect loop calls it
-	// and handles the not-running case itself.
+	// Gated like LoadSymbols. The unexported loadSymbols stays ungated: the reconnect
+	// loop calls it and handles the not-running case itself.
 	if err := sess.requireRunningRuntime("LoadSymbolsSlow"); err != nil {
 		return err
 	}
@@ -150,12 +132,12 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 		return fmt.Errorf("failed to get symbol upload info: %w", err)
 	}
 
-	if err := sleepCtx(ctx, cfg.ChunkDelay); err != nil {
-		return err
+	if sleepErr := sleepCtx(ctx, cfg.ChunkDelay); sleepErr != nil {
+		return sleepErr
 	}
 
 	// Step 3: Download datatypes in chunks
-	datatypesData, err := sess.client.Load().DownloadInChunks(ctx,
+	datatypesData, err := sess.client.Load().downloadInChunksMemo(ctx,
 		uint32(GroupSymbolDataTypeUpload),
 		uploadInfo.DataTypeLength,
 		cfg.ChunkSize,
@@ -174,12 +156,12 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 		return fmt.Errorf("failed to parse datatypes: %w", err)
 	}
 
-	if err := sleepCtx(ctx, cfg.ChunkDelay); err != nil {
-		return err
+	if sleepErr := sleepCtx(ctx, cfg.ChunkDelay); sleepErr != nil {
+		return sleepErr
 	}
 
 	// Step 4: Download symbols in chunks
-	symbolsData, err := sess.client.Load().DownloadInChunks(ctx,
+	symbolsData, err := sess.client.Load().downloadInChunksMemo(ctx,
 		uint32(GroupSymbolUpload),
 		uploadInfo.SymbolLength,
 		cfg.ChunkSize,
@@ -202,9 +184,8 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	sess.cache.lock.Lock()
 	sess.cache.datatypes = datatypes
 	sess.cache.missingTypes = nil
-	// Stamp the session's logger onto every symbol as the cache takes ownership,
-	// so records produced later while parsing or serialising them reach the
-	// caller's handler instead of stderr. See symbol.logger.
+	// Stamp the session logger on every symbol so later records reach the caller's
+	// handler, not stderr. See symbol.logger.
 	stampLoggerOnAll(symbols, sess.logger)
 	retired := retireHandles(sess.cache.symbols)
 	defer sess.releaseRetiredHandles(sess.client.Load(), retired)
@@ -221,16 +202,25 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	return nil
 }
 
-// downloadInChunks reads a large blob in chunkSize pieces via the Read command's
-// offset, with an optional inter-chunk delay, so the loaders do not overwhelm the
-// PLC's real-time loop. Returns immediately when chunking is already known to be
-// unsupported, so the caller takes the single-request fallback.
+// DownloadInChunks reads a large blob in chunkSize pieces via the Read command's
+// offset, with an optional delay between chunks, and returns the first error as
+// it is.
 func (c *Client) DownloadInChunks(ctx context.Context, group uint32, totalLength uint32, chunkSize uint32, delay time.Duration) ([]byte, error) {
+	return c.downloadInChunks(ctx, group, totalLength, chunkSize, delay, false)
+}
+
+// downloadInChunksMemo is the Session's download: it remembers a refusal of
+// chunked reads for the connection, so the loaders go straight to one request.
+func (c *Client) downloadInChunksMemo(ctx context.Context, group uint32, totalLength uint32, chunkSize uint32, delay time.Duration) ([]byte, error) {
+	if c.capabilities.chunkedDownloadChecked.Load() && !c.capabilities.chunkedDownloadSupported.Load() {
+		return nil, errors.New("chunked download not supported by this PLC")
+	}
+	return c.downloadInChunks(ctx, group, totalLength, chunkSize, delay, true)
+}
+
+func (c *Client) downloadInChunks(ctx context.Context, group uint32, totalLength uint32, chunkSize uint32, delay time.Duration, memo bool) ([]byte, error) {
 	if totalLength == 0 {
 		return []byte{}, nil
-	}
-	if c.capabilities.ChunkedDownloadCheckedLoad() && !c.capabilities.ChunkedDownloadSupportedLoad() {
-		return nil, fmt.Errorf("chunked download not supported by this PLC")
 	}
 	const maxDownloadSize = 64 * 1024 * 1024 // 64 MB sanity limit
 	if totalLength > maxDownloadSize {
@@ -246,12 +236,11 @@ func (c *Client) DownloadInChunks(ctx context.Context, group uint32, totalLength
 		}
 		chunk, err := c.Read(ctx, group, offset, readLen)
 		if err != nil {
-			// Flip the capability only on an unambiguous "not implemented", and only
-			// on the first chunk: a transient error would otherwise poison the
-			// session-wide flag and send every later call down the fallback.
-			if offset == 0 && !c.capabilities.ChunkedDownloadCheckedLoad() && isChunkedDownloadUnsupportedErr(err) {
-				c.capabilities.ChunkedDownloadSupportedStore(false)
-				c.capabilities.ChunkedDownloadCheckedStore(true)
+			// Flip only on an unambiguous "not implemented" at the first chunk: a transient
+			// error would poison the session-wide flag and force every call to the fallback.
+			if memo && offset == 0 && !c.capabilities.chunkedDownloadChecked.Load() && isChunkedDownloadUnsupportedErr(err) {
+				c.capabilities.chunkedDownloadSupported.Store(false)
+				c.capabilities.chunkedDownloadChecked.Store(true)
 			}
 			return nil, fmt.Errorf("chunk read at offset %d failed: %w", offset, err)
 		}
@@ -266,9 +255,9 @@ func (c *Client) DownloadInChunks(ctx context.Context, group uint32, totalLength
 			}
 		}
 	}
-	if !c.capabilities.ChunkedDownloadCheckedLoad() {
-		c.capabilities.ChunkedDownloadSupportedStore(true)
-		c.capabilities.ChunkedDownloadCheckedStore(true)
+	if memo && !c.capabilities.chunkedDownloadChecked.Load() {
+		c.capabilities.chunkedDownloadSupported.Store(true)
+		c.capabilities.chunkedDownloadChecked.Store(true)
 	}
 	if uint32(len(result)) != totalLength {
 		return nil, fmt.Errorf("downloaded %d bytes but expected %d", len(result), totalLength)
@@ -289,11 +278,8 @@ func (sess *Session) GetSymbol(ctx context.Context, symbolName string) (SymbolVi
 	return sym.view(sess), nil
 }
 
-// logSymbolGot traces a symbol without handing the live *symbol to the logger:
-// slog would format it by reflection, reading the very fields updateValue writes
-// under cache.lock from the recvWorker. -race stayed green only because slog skips
-// args at a disabled level, so the defect was armed for the field, never CI. The
-// snapshot is taken under the lock and logged after releasing it.
+// logSymbolGot traces a symbol from a snapshot taken under the lock, logged after release:
+// slog would reflect over the live *symbol, racing updateValue's writes under cache.lock.
 func (sess *Session) logSymbolGot(sym *symbol) {
 	ctx := context.Background()
 	if !sess.logger.Enabled(ctx, LevelTrace) {
@@ -308,9 +294,6 @@ func (sess *Session) logSymbolGot(sym *symbol) {
 		"value", value, "valid", valid, "valueParsed", parsed, "lastUpdate", updated)
 }
 
-// getSymbol returns the internal *symbol for the named symbol. Used by
-// in-package code paths that need direct access to mutable symbol state
-// (notifications, reads, writes). External callers should use GetSymbol.
 // symbolLookupError codes a lookup the PLC refused because it does not know
 // the name; any other failure keeps its own code.
 func symbolLookupError(name string, err error) error {
@@ -320,6 +303,8 @@ func symbolLookupError(name string, err error) error {
 	return newError(CodeSymbolNotFound, "", fmt.Errorf("symbol %q: %w", name, err))
 }
 
+// getSymbol returns the internal *symbol, acquiring its handle if it has none.
+// External callers use GetSymbol.
 func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol, error) {
 	sess.cache.lock.Lock()
 	localSymbol, ok := sess.cache.symbols[symbolKey(symbolName)]
@@ -338,13 +323,8 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 				return nil, err
 			}
 			sess.cache.lock.Lock()
-			// Re-check the cache map for our entry. LoadSymbols /
-			// reloadSymbolsAndResubscribe can swap sess.cache.symbols
-			// wholesale while GetHandleByName is in flight. If the swap
-			// happened, localSymbol now points to a stranded *symbol —
-			// writing the acquired handle into it would leak the PLC
-			// handle (no live cache entry tracks it) and leave the live
-			// entry with Handle=0.
+			// Re-check: a reload can swap sess.cache.symbols mid-flight, stranding localSymbol;
+			// writing the handle there would leak it and leave the live entry with Handle=0.
 			currentEntry, stillInMap := sess.cache.symbols[symbolKey(symbolName)]
 			swapped := !stillInMap || currentEntry != localSymbol
 			switch {
@@ -376,8 +356,8 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	}
 	// Members are linked before the symbol is shared; an incomplete lookup is
 	// not cached, so the next call asks again.
-	if err := sess.ensureTypes(ctx, []*symbol{sym}); err != nil {
-		return nil, fmt.Errorf("symbol %q: %w", symbolName, err)
+	if typesErr := sess.ensureTypes(ctx, []*symbol{sym}); typesErr != nil {
+		return nil, fmt.Errorf("symbol %q: %w", symbolName, typesErr)
 	}
 
 	handle, err := sess.client.Load().GetHandleByName(ctx, symbolName)
@@ -404,11 +384,8 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	sess.cache.onDemandSymbols[symbolKey(symbolName)] = true
 	sess.cache.lock.Unlock()
 
-	// Debug, not Info: one record per symbol per resolution. A consumer with 40
-	// symbols got 40 of these against a handful of lines that actually describe the
-	// connection, which is what drove benthos-umh to filter any Info record
-	// carrying a symbol attribute. Per-item bookkeeping is Debug; per-connection
-	// events stay Info.
+	// Debug, not Info: one record per symbol. Per-item bookkeeping is Debug;
+	// per-connection events stay Info.
 	sess.logger.Debug("symbol resolved on-demand",
 		"symbol", symbolName,
 		"dataType", sym.DataType,
@@ -424,13 +401,9 @@ func (sess *Session) releaseSymbolHandle(ctx context.Context, name string, handl
 	}
 }
 
-// getSymbolInfoByName queries a single symbol's metadata from the PLC
-// using GroupSymbolInfoByNameEx (0xF009).
-// GetSymbolInfoByName resolves a single symbol on the PLC and returns a
-// populated symbol with Group, Offset, Length, DataType, etc. Does NOT
-// populate Children (struct / array children require full discovery via
-// LoadSymbols / LoadSymbolList + LoadDataTypes). This is a raw RPC and bypasses the symbol cache; the caller is responsible for decoding the response.
-func (c *Client) GetSymbolInfoByName(ctx context.Context, symbolName string) (*symbol, error) {
+// GetSymbolInfoByName resolves one symbol via GroupSymbolInfoByNameEx (0xF009). It bypasses
+// the symbol cache and leaves Children unset: struct/array children need LoadSymbols.
+func (c *Client) GetSymbolInfoByName(ctx context.Context, symbolName string) (*symbol, error) { //nolint:revive // exporting the type is the Client API change of stage 3.4
 	resp, err := c.WriteRead(
 		ctx,
 		uint32(GroupSymbolInfoByNameEx),
@@ -499,7 +472,7 @@ func (c *Client) GetHandleByName(ctx context.Context, symbolName string) (uint32
 // GetSymbolUploadInfo reads the symbol-table size header from the PLC.
 // Tries extended info (0xF00F, 24 bytes) first; falls back to basic info
 // (0xF00C, 16 bytes) for older PLCs. Used by LoadSymbols / LoadSymbolList /
-// LoadDataTypes to size the subsequent download. This is a raw RPC and bypasses the symbol cache; the caller is responsible for decoding the response.
+// LoadDataTypes to size the subsequent download. Raw RPC: bypasses the symbol cache.
 func (c *Client) GetSymbolUploadInfo(ctx context.Context) (SymbolUploadInfo, error) {
 	var uploadInfo SymbolUploadInfo
 	res, err := c.Read(ctx, uint32(GroupSymbolUploadInfo2), 0, 24)
@@ -535,7 +508,7 @@ func (c *Client) GetSymbolUploadInfo(ctx context.Context) (SymbolUploadInfo, err
 }
 
 // DownloadSymbolList downloads the raw symbol-table bytes (group 0xF00B).
-// Caller decodes per parseUploadSymbolInfoSymbols. This is a raw RPC and bypasses the symbol cache; the caller is responsible for decoding the response.
+// Caller decodes per parseUploadSymbolInfoSymbols. Raw RPC: bypasses the symbol cache.
 func (c *Client) DownloadSymbolList(ctx context.Context, length uint32) ([]byte, error) {
 	res, err := c.Read(ctx, uint32(GroupSymbolUpload), 0, length)
 	if err != nil {
@@ -545,7 +518,7 @@ func (c *Client) DownloadSymbolList(ctx context.Context, length uint32) ([]byte,
 }
 
 // DownloadDataTypes downloads the raw datatype-table bytes (group 0xF00E).
-// Caller decodes via parseUploadSymbolInfoDataTypes. This is a raw RPC and bypasses the symbol cache; the caller is responsible for decoding the response.
+// Caller decodes via parseUploadSymbolInfoDataTypes. Raw RPC: bypasses the symbol cache.
 func (c *Client) DownloadDataTypes(ctx context.Context, length uint32) ([]byte, error) {
 	res, err := c.Read(ctx, uint32(GroupSymbolDataTypeUpload), 0x0, length)
 	if err != nil {
@@ -555,7 +528,7 @@ func (c *Client) DownloadDataTypes(ctx context.Context, length uint32) ([]byte, 
 }
 
 // GetSymbolVersion reads the current PLC symbol version (single byte).
-// Increments on online-change or download. This is a raw RPC and bypasses the symbol cache; the caller is responsible for decoding the response.
+// Increments on online-change or download. Raw RPC: bypasses the symbol cache.
 func (c *Client) GetSymbolVersion(ctx context.Context) (uint8, error) {
 	data, err := c.Read(ctx, uint32(GroupSymbolVersion), 0, 1)
 	if err != nil {
@@ -567,13 +540,10 @@ func (c *Client) GetSymbolVersion(ctx context.Context) (uint8, error) {
 	return data[0], nil
 }
 
-// CheckSymbolVersion compares the current PLC symbol version against the stored version.
-// Returns true if the version has changed. It only reports: RefreshSymbols
-// reloads, and the session already watches the version on its own (heartbeat
-// and every ReadMultipleSymbols). The version does not move on an online
-// change; the session's online-change watch catches those.
+// CheckSymbolVersion reports whether the PLC symbol version differs from the stored one;
+// RefreshSymbols reloads. The version does not move on an online change (separate watch).
 func (sess *Session) CheckSymbolVersion(ctx context.Context) (changed bool, err error) {
-	if err := sess.requireClient(); err != nil {
+	if err = sess.requireClient(); err != nil {
 		return false, err
 	}
 	version, err := sess.client.Load().GetSymbolVersion(ctx)
@@ -593,7 +563,7 @@ func (sess *Session) CheckSymbolVersion(ctx context.Context) (changed bool, err 
 }
 
 // RefreshSymbols reloads the symbol table if the symbol version has changed.
-// It releases old handles, reloads symbol/datatype tables, and re-acquires handles for active symbols.
+// It releases old handles, reloads both tables, and re-acquires handles for active symbols.
 func (sess *Session) RefreshSymbols(ctx context.Context) error {
 	if err := sess.requireClient(); err != nil {
 		return err
@@ -655,7 +625,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	time.Sleep(cfg.ChunkDelay)
 
 	// Download symbols in chunks
-	symbolsData, err := sess.client.Load().DownloadInChunks(ctx,
+	symbolsData, err := sess.client.Load().downloadInChunksMemo(ctx,
 		uint32(GroupSymbolUpload),
 		uploadInfo.SymbolLength,
 		cfg.ChunkSize,
@@ -677,9 +647,8 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	}
 
 	sess.cache.lock.Lock()
-	// Stamp the session's logger onto every symbol as the cache takes ownership,
-	// so records produced later while parsing or serialising them reach the
-	// caller's handler instead of stderr. See symbol.logger.
+	// Stamp the session logger on every symbol so later records reach the caller's
+	// handler, not stderr. See symbol.logger.
 	stampLoggerOnAll(symbols, sess.logger)
 	retired := retireHandles(sess.cache.symbols)
 	defer sess.releaseRetiredHandles(sess.client.Load(), retired)
@@ -720,7 +689,7 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 	time.Sleep(cfg.ChunkDelay)
 
 	// Download datatypes in chunks
-	datatypesData, err := sess.client.Load().DownloadInChunks(ctx,
+	datatypesData, err := sess.client.Load().downloadInChunksMemo(ctx,
 		uint32(GroupSymbolDataTypeUpload),
 		uploadInfo.DataTypeLength,
 		cfg.ChunkSize,

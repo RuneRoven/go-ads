@@ -12,26 +12,11 @@ import (
 	"time"
 )
 
-// peer_route_test.go — talking to a device that answers on its OWN connection.
-//
-// Measured on a TC3.1.4026 TC/RTOS device (192.168.3.224): it accepts our TCP
-// connection, accepts and PROCESSES our requests, and then sends every response
-// over a connection it opens back to us on 48898. Decoded from the wire:
-//
-//	target 192.168.3.52.1.1:10900   source 5.154.236.19.1.1:851
-//	command 0x0002 Read   state 0x0005 (ADS command + response)   invokeID 1
-//
-// i.e. the answer to our own first GetSymbolVersion. Nothing was ever lost; a
-// client-only library simply has nowhere to receive it, so every request appears
-// to time out. TC2 2.10 and TC3.1.4024/CE on the same network answer on our
-// connection and never dial back, so this is per-device route-entry behaviour.
-//
-// Registration cannot ask for anything different: Beckhoff's own AddRemoteRoute
-// sends the same five tags we do (computerName, password, username, netid,
-// routename) with no route-type or unidirectional flag, and their Linux AdsLib
-// never binds a listening socket — so it cannot talk to a device in this state at
-// all. Accepting the inbound connection is therefore a capability, not a
-// workaround for a mistake of ours.
+// A peer-route device (TC3.1.4026 RTOS) answers over its own connection to us on 48898, so a
+// client-only library times out; TC2 2.10 and TC3.1.4024/CE answer inline.
+
+// Registration cannot request otherwise: AddRemoteRoute sends the same five tags we do, and the
+// Linux AdsLib never listens. Accepting inbound is a capability, not a workaround.
 
 // TestPeerRoute_ResponsesOnInboundConnection: with the peer listener enabled, a
 // device that answers only on its own connection must work normally.
@@ -40,7 +25,7 @@ func TestPeerRoute_ResponsesOnInboundConnection(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{42}
 	})
 
@@ -83,7 +68,7 @@ func TestPeerRoute_DisabledStillFailsClearly(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{7}
 	})
 	port := freeLocalPort(t)
@@ -113,14 +98,8 @@ func TestPeerRoute_DisabledStillFailsClearly(t *testing.T) {
 	if sess.lifecycle.state.load() == SessionStateConnected {
 		t.Error("session left in Connected after a failed connect")
 	}
-	// The fallback must have RUN and failed honestly, not been skipped. Asserting
-	// only "Connect failed" passed even with tryPeerFallback gutted to an
-	// unconditional error, and would also pass on a host where the port is simply
-	// taken.
-	//
-	// Evidence is the bind log line, not a surviving sess.peerLn: a failed Connect
-	// releases the listener now (see the defer in Connect), so the live field says
-	// nothing about whether the fallback ran.
+	// The fallback must have RUN and failed, not been skipped: "Connect failed" alone passes with
+	// tryPeerFallback gutted. Evidence is the bind log line, since a failed Connect releases peerLn.
 	if rec := logs.findByMessage("listening for inbound PLC connections"); rec == nil {
 		t.Error("no listener was ever bound: the fallback did not run, so this test would pass with it deleted")
 	}
@@ -129,16 +108,14 @@ func TestPeerRoute_DisabledStillFailsClearly(t *testing.T) {
 	}
 }
 
-// TestPeerRoute_CloseDoesNotHangWithAdoptedConnection: an adopted inbound
-// connection has its own reader goroutine, blocked in Read on a socket that
-// nothing else touches. Teardown waits on the Client's waitGroup, so unless those
-// sockets are closed first the wait never returns — observed hanging a real
-// session against .224 after the route-table probe finished.
+// TestPeerRoute_CloseDoesNotHangWithAdoptedConnection: an adopted inbound connection's reader
+// blocks in Read on a socket nothing else touches; teardown waits on the Client's waitGroup, so
+// those sockets must be closed first or the wait never returns.
 func TestPeerRoute_CloseDoesNotHangWithAdoptedConnection(t *testing.T) {
 	isolatePeerRouteCache(t)
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{5}
 	})
 
@@ -168,34 +145,12 @@ func TestPeerRoute_CloseDoesNotHangWithAdoptedConnection(t *testing.T) {
 	}
 }
 
-// isolatePeerRouteCache gives one test the process-wide peerRouteHosts cache to
-// itself, and hands it back exactly as it was found.
-//
-// peerRouteHosts is a package-level sync.Map keyed by "host:port" that lives for
-// the whole process, and nothing in a test binary ever expires it. Its
-// self-invalidation (forgetPeerRouteHostIfUnused) only fires for a device that
-// answered without an inbound connection, which is exactly what a RESCUED stub did
-// not do — so every rescued session still leaves an entry behind, by design:
-// measured at two per run of this file, from
-// TestPeerRoute_AutomaticFallback and TestPeerRoute_FallbackCanBeDisabled's first
-// arm — and every stub in the binary lives on 127.0.0.1, so a later stub that the
-// OS hands a recycled ephemeral port INHERITS that entry.
-//
-// The consequence is not subtle, and is not confined to this file. Connect
-// pre-binds the inbound listener for a host it believes needs one, and with no
-// WithAmsPeerListen that listener is wildcard :48898. Measured: seeding one entry
-// for a stub's own address makes a session against a perfectly HEALTHY device
-// seize :48898 for its entire lifetime — which is then the port these two tests
-// need. Nothing in the failing test names the cause, and the trigger is a port
-// collision, so it reproduces roughly never.
-//
-// Clearing on the way in as well as on the way out is deliberate: restoring alone
-// would stop this file from poisoning others, but would leave these tests at the
-// mercy of residue from whatever ran before them.
+// isolatePeerRouteCache clears the process-wide peerRouteHosts and restores it later: a stale
+// entry on a recycled loopback port makes Connect pre-bind :48898 and starve tests.
 func isolatePeerRouteCache(t *testing.T) {
 	t.Helper()
 	inherited := map[string]struct{}{}
-	peerRouteHosts.Range(func(k, _ any) bool {
+	peerRouteHosts.Range(func(k any, _ any) bool {
 		if key, ok := k.(string); ok {
 			inherited[key] = struct{}{}
 			peerRouteHosts.Delete(key)
@@ -203,7 +158,7 @@ func isolatePeerRouteCache(t *testing.T) {
 		return true
 	})
 	t.Cleanup(func() {
-		peerRouteHosts.Range(func(k, _ any) bool {
+		peerRouteHosts.Range(func(k any, _ any) bool {
 			if key, ok := k.(string); ok {
 				peerRouteHosts.Delete(key)
 			}
@@ -215,39 +170,27 @@ func isolatePeerRouteCache(t *testing.T) {
 	})
 }
 
-// TestPeerRoute_HealthyDeviceDropsTheRememberedHost: a session that gets its
-// answers on its OWN connection must drop the remembered peer-route fact for that
-// device, whether or not it registered a route.
-//
-// forgetPeerRouteHost was reachable only from Connect's route-registration branch,
-// so a caller that does not use WithRoute never invalidated anything: once a device
-// was remembered, every later session in the process pre-bound the inbound AMS port
-// — wildcard :48898 by default — for the rest of the process's life, even after the
-// device's route table had been repaired. That is the configuration umh-core runs in
-// a container, and the doc comment on forgetPeerRouteHost claimed the entry
-// "self-invalidates as soon as an ordinary probe succeeds", which it did not.
-//
-// Two assertions, because the entry is not the harm: the harm is the port it makes
-// the NEXT session seize.
+// TestPeerRoute_HealthyDeviceDropsTheRememberedHost: a session answered on its OWN connection
+// must drop the remembered peer-route fact even without WithRoute (forgetPeerRouteHost was only
+// reachable from route registration), else later sessions pre-bind wildcard :48898. Asserts the
+// entry and the port the NEXT session seizes, since the port is the harm.
 func TestPeerRoute_HealthyDeviceDropsTheRememberedHost(t *testing.T) {
 	isolatePeerRouteCache(t)
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	// A healthy device: it answers on the connection we opened, and never dials us.
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{5}
 	})
 
-	// Seed the fact, as a genuine peer-route device (or a stub on a recycled port)
-	// would have. Deliberately no WithRoute anywhere in this test — that is the path
-	// that had no invalidation at all.
+	// Seed the fact as a genuine peer-route device would; deliberately no WithRoute, the path that
+	// had no invalidation.
 	key := net.JoinHostPort(srv.host, strconv.Itoa(srv.port))
 	rememberPeerRouteHost(key)
 
-	// Deliberately no WithAmsPeerListen: that option binds unconditionally, so it
-	// would hide the very thing under test. The pre-bind this exercises is the
-	// implicit one, on the wildcard protocol port.
+	// No WithAmsPeerListen: it binds unconditionally and would hide the implicit wildcard pre-bind
+	// under test.
 	if perr := protocolPortIsBindable(t); perr != nil {
 		t.Skipf("port %d unavailable on this host (%v); the pre-bind cannot be observed", amsPeerListenPort, perr)
 	}
@@ -294,39 +237,19 @@ func TestPeerRoute_HealthyDeviceDropsTheRememberedHost(t *testing.T) {
 	}
 }
 
-// protocolPortIsBindable reports whether the fallback could bind the AMS port.
-//
-// Wildcard, because that is what startPeerListener binds. A 127.0.0.1 probe is
-// worse than no probe at all: on macOS SO_REUSEADDR lets a loopback bind succeed
-// while another socket in this very process holds :48898 wildcard, so the guard
-// reports "clear", the test proceeds, and the bind it was guarding then fails.
-// Measured directly — 127.0.0.1:48898 accepted a listener while :48898 was held.
+// protocolPortIsBindable reports whether the fallback could bind the AMS port; wildcard like
+// startPeerListener, since on macOS a 127.0.0.1 bind succeeds even while :48898 wildcard is held.
 func protocolPortIsBindable(t *testing.T) error {
 	t.Helper()
-	probe, err := net.Listen("tcp4", net.JoinHostPort("", strconv.Itoa(amsPeerListenPort)))
+	probe, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp4", net.JoinHostPort("", strconv.Itoa(amsPeerListenPort)))
 	if err != nil {
 		return err
 	}
 	return probe.Close()
 }
 
-// skipIfPortTaken turns a lost race for the protocol port into a skip.
-//
-// The fallback binds 48898 by definition, and the port is a single system-wide
-// resource: an integration run against a peer-route device holds it for the whole
-// run, and these tests share the binary. Probing the port up front is not enough,
-// because it can be taken between the probe and the bind — which is exactly what
-// happened during a sweep against 192.168.3.224.
-//
-// This is the one coupling in this file that cannot be engineered away.
-// TestPeerRoute_AutomaticFallback and TestPeerRoute_FallbackCanBeDisabled bind
-// :48898 for real, because refusing to bind it is the behaviour under test, and
-// a port is a property of the machine rather than of the test. The two are
-// therefore mutually exclusive with each other, with any other binder of :48898
-// in this binary, and with a local TwinCAT router — so they must stay serial, and
-// must be excluded from any future t.Parallel() sweep. Every other test in this
-// file binds only an ephemeral port from freeLocalPort and has no such
-// constraint.
+// skipIfPortTaken skips on a lost race for :48898 (machine-wide; can be taken after the probe).
+// The tests that bind it for real (AutomaticFallback, FallbackCanBeDisabled) must stay serial.
 func skipIfPortTaken(t *testing.T, err error) {
 	t.Helper()
 	if err != nil && strings.Contains(err.Error(), "address already in use") {
@@ -335,13 +258,9 @@ func skipIfPortTaken(t *testing.T, err error) {
 	}
 }
 
-// TestPeerRoute_AutomaticFallback: with no option set at all, a Connect that
-// proves total silence must bind the AMS port, discover the device is answering
-// there, and carry on — announcing it, because a device in this state is worth an
-// operator's attention.
-//
-// This is the path that matters in production: the benthos plugin only ever calls
-// Connect, so a session that needs this has no way to ask for it.
+// TestPeerRoute_AutomaticFallback: with no option set, a Connect that proves total silence must
+// bind the AMS port, find the device answering there, and carry on, announcing it. This is the
+// production path: the benthos plugin only calls Connect.
 func TestPeerRoute_AutomaticFallback(t *testing.T) {
 	isolatePeerRouteCache(t)
 	// The fallback binds the protocol port, so the stub has to answer there.
@@ -351,7 +270,7 @@ func TestPeerRoute_AutomaticFallback(t *testing.T) {
 
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{9}
 	})
 	srv.answerViaPeerConnection(localAddr(amsPeerListenPort))
@@ -382,25 +301,17 @@ func TestPeerRoute_AutomaticFallback(t *testing.T) {
 	} else if rec.Level < slog.LevelWarn {
 		t.Errorf("fallback logged at %v; it should be at least Warn so it is not missed", rec.Level)
 	}
-	// The other half of forgetPeerRouteHostIfUnused: learning this costs a full
-	// probe timeout plus the route-activation budget, so a device that really does
-	// answer on its own connection must stay remembered. Without this, invalidating
-	// on every successful Connect would look correct and quietly re-learn the same
-	// ~15s fact for every session.
+	// Learning this costs a probe timeout plus route-activation budget, so a device answering on its
+	// own connection must stay remembered; invalidating on every Connect re-learns per session.
 	if !isKnownPeerRouteHost(net.JoinHostPort(srv.host, strconv.Itoa(srv.port))) {
 		t.Error("the rescued device was not remembered, so every later session in this process pays the discovery cost again")
 	}
 }
 
-// TestPeerRoute_FallbackCanBeDisabled: hosts that already run a TwinCAT router own
-// the AMS port, so binding it must be refusable — and refusing it must be the ONLY
-// difference from the default.
-//
-// Two arms in one test on purpose. Asserting only "Connect failed and the message
-// names the option" passed even with tryPeerFallback gutted to an unconditional
-// error, and asserting "no socket was bound" does not help either, because a gutted
-// fallback binds nothing too. The contrast is what discriminates: the same silent
-// device must be rescued without the option and refused with it.
+// TestPeerRoute_FallbackCanBeDisabled: hosts with a TwinCAT router own the AMS port, so binding
+// must be refusable, and refusing must be the ONLY difference. Two arms: a gutted tryPeerFallback
+// also passes "Connect failed" or "nothing bound", so require rescue without the option and
+// refusal with it.
 func TestPeerRoute_FallbackCanBeDisabled(t *testing.T) {
 	isolatePeerRouteCache(t)
 	// The default arm binds the protocol port, so skip if this host cannot.
@@ -412,7 +323,7 @@ func TestPeerRoute_FallbackCanBeDisabled(t *testing.T) {
 		t.Helper()
 		srv := startScriptableServer(t)
 		t.Cleanup(srv.stop)
-		srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+		srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 			return ReturnCodeNoErrors, []byte{9}
 		})
 		// Answers only on a connection it opens to us, on the protocol port.
@@ -449,14 +360,8 @@ func TestPeerRoute_FallbackCanBeDisabled(t *testing.T) {
 		t.Error("rescued without binding a listener — then the rescue came from somewhere else and this test proves nothing")
 	}
 
-	// Hand :48898 back before arm B runs. Leaving arm A listening made arm B's
-	// refusal over-determined: arm A's accept loop swallowed arm B's stub's
-	// dial-back, so arm B saw silence whatever the option did, and if the option
-	// had been ignored arm B's own bind would merely have failed with "address
-	// already in use" — an error that reads like a busy host, not like a bug.
-	// Released, arm B's stub gets ECONNREFUSED, and an ignored WithoutAmsPeerFallback
-	// binds successfully and RESCUES arm B, which the assertions below then catch.
-	// Close is idempotent, so the t.Cleanup above still fires harmlessly.
+	// Release :48898 before arm B, else arm A's accept loop swallows B's dial-back and B sees
+	// silence whatever the option does. Close is idempotent, so t.Cleanup still fires.
 	_ = rescued.Close()
 
 	// Arm B — opted out: the same device must be refused, and nothing bound.
@@ -475,17 +380,10 @@ func TestPeerRoute_FallbackCanBeDisabled(t *testing.T) {
 	}
 }
 
-// TestPeerRoute_AdoptionAfterTeardownIsRefused: once the adopted connections have
-// been dropped for a teardown, the Client must refuse any further one.
-//
-// A peer-route device dials us again after every drop, which is precisely when
-// teardown runs. tearDownAndReset does closePeerConns() and then waits on the
-// Client's WaitGroup, so an adoption landing in between is three bugs at once: the
-// connection is appended to a slice that was just nil'd so nobody ever closes it
-// (one leaked fd per reconnect, and a half-open socket the PLC counts against its
-// one-connection-per-IP limit), its reader blocks in io.ReadFull so the wait never
-// returns, and the WaitGroup.Add races a Wait that may already be at zero, which
-// is documented misuse and panics the process.
+// TestPeerRoute_AdoptionAfterTeardownIsRefused: after teardown dropped the adopted connections
+// the Client must refuse further ones; the device re-dials after every drop. An adoption between
+// closePeerConns() and the WaitGroup wait leaks the conn and its fd, blocks that wait in
+// io.ReadFull, and races WaitGroup.Add against Wait (panic).
 func TestPeerRoute_AdoptionAfterTeardownIsRefused(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -500,7 +398,7 @@ func TestPeerRoute_AdoptionAfterTeardownIsRefused(t *testing.T) {
 	// about to wait for the readers.
 	c.closePeerConns()
 
-	inbound, err := net.Dial("tcp", localAddr(srv.port))
+	inbound, err := (&net.Dialer{}).DialContext(context.Background(), "tcp", localAddr(srv.port))
 	if err != nil {
 		t.Fatalf("dial inbound: %v", err)
 	}
@@ -530,13 +428,9 @@ func TestPeerRoute_AdoptionAfterTeardownIsRefused(t *testing.T) {
 	}
 }
 
-// TestPeerRoute_AdoptedConnectionIsClosedWhenItsReaderExits: the reader owns the
-// socket it was handed.
-//
-// readFrames returns on ctx.Done() and on any read error without touching conn,
-// and nothing pruned peerConns, so every connection the PLC ever opened cost an fd
-// and a slice entry for the life of the Client. A device that re-dials on each of
-// its own drops accumulates them.
+// TestPeerRoute_AdoptedConnectionIsClosedWhenItsReaderExits: the reader owns the socket it was
+// handed. readFrames returns without touching conn and peerConns was never pruned, so every
+// dial-back leaked an fd and a slice entry for the Client's life.
 func TestPeerRoute_AdoptedConnectionIsClosedWhenItsReaderExits(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -574,19 +468,14 @@ func TestPeerRoute_AdoptedConnectionIsClosedWhenItsReaderExits(t *testing.T) {
 	}
 }
 
-// TestPeerListener_RetryAfterAFailedBind: a bind failure must not be latched.
-//
-// The listener used sync.Once, which runs its body once whether it succeeded or
-// not, and kept the error in a closure local — so after a failed bind every later
-// call returned nil with nothing listening. A Connect retry then believed the
-// listener was up, and tryPeerFallback went on to announce "listening for one it
-// may open to us" and probe a port it had never bound, swallowing the one hint that
-// names the real cause.
+// TestPeerListener_RetryAfterAFailedBind: a bind failure must not be latched. A sync.Once with
+// the error in a closure local made later calls return nil with nothing listening, so a Connect
+// retry announced a listener it never bound and probed that port, hiding the real cause.
 func TestPeerListener_RetryAfterAFailedBind(t *testing.T) {
 	port := freeLocalPort(t)
 	// Bind the same address the listener will: on macOS occupying 127.0.0.1:port
 	// does not conflict with a wildcard bind, so the block has to be wildcard too.
-	blocker, err := net.Listen("tcp4", net.JoinHostPort("", strconv.Itoa(port)))
+	blocker, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp4", net.JoinHostPort("", strconv.Itoa(port)))
 	if err != nil {
 		t.Fatalf("occupy the port: %v", err)
 	}
@@ -618,18 +507,10 @@ func TestPeerListener_RetryAfterAFailedBind(t *testing.T) {
 	}
 }
 
-// TestConnect_ReleasesPeerListenerOnFailure: a Connect that fails must not leave
-// the inbound AMS listener bound.
-//
-// Connect binds it before dialing (WithAmsPeerListen), and the rollback only
-// restored the FSM — so every failed attempt left the port held plus its accept
-// loop running. Callers respond to a Connect error by discarding the session and
-// building a new one, never by calling Close, so with a retry loop the leak is
-// unbounded: measured as one held port and ~19 surviving goroutines per attempt.
-//
-// The release must be non-latching, or the documented retry (the FSM rolls back to
-// Disconnected, and Disconnected -> Connecting is legal) can never bind again —
-// hence the second arm.
+// TestConnect_ReleasesPeerListenerOnFailure: a failed Connect must not leave the inbound AMS
+// listener bound (callers discard the session instead of Close, so each retry leaked the port and
+// accept loop). The release must be non-latching so the retry (FSM rolls back to Disconnected)
+// can bind again; hence the second arm.
 func TestConnect_ReleasesPeerListenerOnFailure(t *testing.T) {
 	isolatePeerRouteCache(t)
 	port := freeLocalPort(t)
@@ -659,10 +540,9 @@ func TestConnect_ReleasesPeerListenerOnFailure(t *testing.T) {
 	if ln != nil {
 		t.Error("the inbound listener is still bound after a failed Connect: the port and its accept loop leak per attempt")
 	}
-	// Independent of the field: the port itself has to be free again, and the accept
-	// loop gone. A wildcard bind, because that is what startPeerListener uses — on
-	// macOS a 127.0.0.1 bind does not conflict with a wildcard one.
-	rebind, err := net.Listen("tcp4", net.JoinHostPort("", strconv.Itoa(port)))
+	// The port must be free and the accept loop gone, independent of the field; bind wildcard as
+	// startPeerListener does, since on macOS a 127.0.0.1 bind does not conflict with a wildcard one.
+	rebind, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp4", net.JoinHostPort("", strconv.Itoa(port)))
 	if err != nil {
 		t.Fatalf("port %d is still bound after a failed Connect: %v", port, err)
 	}
@@ -678,14 +558,10 @@ func TestConnect_ReleasesPeerListenerOnFailure(t *testing.T) {
 	}
 }
 
-// TestPeerListener_StopDoesNotHangWhenRacingStart: Close must not deadlock against
-// a Connect that is bringing the listener up.
-//
-// peerLn was a plain field written inside the Once, and Close reads it from another
-// goroutine with no happens-before edge. Reading nil made Close skip closing the
-// listener and then block forever in peerWG.Wait() — the accept loop is parked in
-// Accept, and its isClosed() escape only runs once a connection arrives, which on a
-// dead PLC never happens. Run with -race, this also pins the race itself.
+// TestPeerListener_StopDoesNotHangWhenRacingStart: Close must not deadlock against a Connect
+// bringing the listener up. peerLn is written in the Once and read by Close with no
+// happens-before; reading nil skipped the close and blocked in peerWG.Wait(), as Accept only
+// exits on a connection. -race pins it.
 func TestPeerListener_StopDoesNotHangWhenRacingStart(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		sess := &Session{

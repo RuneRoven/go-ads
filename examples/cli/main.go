@@ -392,7 +392,7 @@ func (r *repl) cmdState() {
 		for h := range r.subs {
 			handles = append(handles, h)
 		}
-		sort.Slice(handles, func(i, j int) bool { return handles[i] < handles[j] })
+		sort.Slice(handles, func(i int, j int) bool { return handles[i] < handles[j] })
 		for _, h := range handles {
 			fmt.Printf("    handle=%d symbol=%s\n", h, r.subs[h])
 		}
@@ -768,7 +768,7 @@ func runClientDemo(ctx context.Context, logger *slog.Logger) error {
 
 // ----- shared helpers -------------------------------------------------------
 
-func readEnv() (ip, targetAMS string, targetPort int, localAMS string, localPort int, symbolName, routeName, routeUser, routePass string) {
+func readEnv() (ip string, targetAMS string, targetPort int, localAMS string, localPort int, symbolName string, routeName string, routeUser string, routePass string) {
 	ip = getEnvOrDefault("ADS_PLC_IP", "192.168.1.100")
 	targetAMS = getEnvOrDefault("ADS_TARGET_AMS", "5.1.2.3.1.1")
 	targetPort = getEnvIntOrDefault("ADS_TARGET_PORT", 851)
@@ -781,7 +781,7 @@ func readEnv() (ip, targetAMS string, targetPort int, localAMS string, localPort
 	return
 }
 
-func getEnvOrDefault(key, def string) string {
+func getEnvOrDefault(key string, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}

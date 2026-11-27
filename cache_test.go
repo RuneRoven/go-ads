@@ -11,19 +11,11 @@ import (
 	"time"
 )
 
-// cache_test.go — symbolCache unit tests.
-//
-// Covers:
-//   - R-CACHE-002 (cache.lock guards mutations under -race)
-//   - R-CACHE-003 (epoch bumps on swap, NOT on insert)
-//   - R-CACHE-007 (concurrent on-demand resolve duplicate-handle release —
-//     marked TODO until a stub Client can be wired without real PLC I/O).
-//   - R-CACHE-008 — deliberately NOT covered by a runtime test; see the note
-//     where its test used to live, below TestCacheEpoch_BumpsOnSwapNotInsert.
+// cache_test.go — symbolCache tests: R-CACHE-002 (cache.lock guards mutations under -race),
+// R-CACHE-003 (epoch bumps on swap, not insert), R-CACHE-007 (duplicate handle release).
 
-// newCacheTestSession builds a minimal Session sufficient for cache-only
-// tests. No client, no transport workers. The session FSM is left in the
-// zero-value Constructed state so bumpEpoch / epoch read paths work.
+// newCacheTestSession builds a minimal Session for cache-only tests: no client or workers, FSM left
+// in zero-value Constructed so bumpEpoch and epoch reads work.
 func newCacheTestSession() *Session {
 	return &Session{
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
@@ -33,21 +25,9 @@ func newCacheTestSession() *Session {
 	}
 }
 
-// TestCacheLock_GuardsMutations drives the two PRODUCTION families that touch
-// cache.symbols concurrently: the on-demand resolve path (sess.getSymbol, which
-// inserts into cache.symbols) and the notification dispatch path (drivePacket →
-// dispatchSample, which reads the map and mutates the symbol under parse). The
-// race detector is the oracle for the locking; the assertions below pin that both
-// families actually did their work, so a silently-empty run cannot pass.
-//
-// The version this replaced hand-rolled cache.lock Lock/Unlock in test code and
-// called no production function at all — stripping every production cache.lock
-// call from the package left it green under -race. This shape goes red under
-// that same mutation (verified before landing). Note two other tests already
-// kill it — TestAddSymbolNotification_StrandedSymbol_DetectedByEpoch and
-// TestReadFromSymbol_SymbolNotFoundReResolvesTheCachedHandle — so this is the
-// dedicated pin, not the only one; do not delete those thinking it is.
-//
+// TestCacheLock_GuardsMutations drives on-demand resolve (getSymbol inserts) and notification
+// dispatch (drivePacket → dispatchSample) concurrently; -race is the oracle, assertions pin
+// both did work. Goes red if production cache.lock calls are stripped; other tests also kill that.
 // Validates: R-CACHE-002 (race-detector clean cache).
 func TestCacheLock_GuardsMutations(t *testing.T) {
 	srv := startScriptableServer(t)
@@ -62,7 +42,7 @@ func TestCacheLock_GuardsMutations(t *testing.T) {
 	srv.onWriteRead(GroupSymbolHandleByName, func(_ []byte) []byte {
 		return buildHandlePayload(nextHandle.Add(1))
 	})
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, _ []byte) ReturnCode {
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode {
 		return ReturnCodeNoErrors
 	})
 
@@ -72,9 +52,8 @@ func TestCacheLock_GuardsMutations(t *testing.T) {
 	client.SetNotificationHandler(sess.handleNotification)
 	ctx := context.Background()
 
-	// The dispatch side needs one live subscription. Resolve its symbol through
-	// production getSymbol, then register the handle: seeding activeNotifications
-	// is setup, the cache access under test is dispatchSample's own.
+	// The dispatch side needs one live subscription: resolve its symbol via production getSymbol,
+	// then register the handle; seeding activeNotifications is setup, not the access under test.
 	const dispatchName = "MAIN.dispatched"
 	const dispatchHandle uint32 = 0x0BAD0001
 	dispatched, err := sess.getSymbol(ctx, dispatchName)
@@ -161,10 +140,8 @@ func TestCacheLock_GuardsMutations(t *testing.T) {
 	}
 }
 
-// TestCacheEpoch_BumpsOnSwapNotInsert confirms cache.generation (now
-// sessionFSM.epoch) is incremented when cache.symbols is REPLACED, not on
-// in-place insert.
-//
+// TestCacheEpoch_BumpsOnSwapNotInsert confirms the epoch (sessionFSM.epoch) is incremented when
+// cache.symbols is REPLACED, not on in-place insert.
 // Validates: R-CACHE-003 (generation increments on swap, NOT on insert).
 func TestCacheEpoch_BumpsOnSwapNotInsert(t *testing.T) {
 	sess := newCacheTestSession()
@@ -197,29 +174,15 @@ func TestCacheEpoch_BumpsOnSwapNotInsert(t *testing.T) {
 	}
 }
 
-// R-CACHE-008 ("never hold cache.lock and notifications.lock simultaneously")
-// has no runtime test here, deliberately. TestCacheLockOrdering_NoSimultaneousHold
-// used to sit at this spot; it hand-rolled both lock families in test code and
-// released lock 1 before taking lock 2, so the simultaneous hold it named could
-// not occur in its own code and the production paths were never invoked — it
-// survived stripping every production cache.lock call in the package.
-//
-// It was deleted rather than rewritten because the invariant is STATIC: no
-// production path holds both locks (notification_api.go:19, and the ordering
-// comments in dispatchSample). A deadlock only materialises when TWO paths each
-// hold both in opposite order, so no single-site mutation can turn a runtime
-// probe red — verifying a rewrite would mean injecting the bug twice, in two
-// files, which is not a defect any realistic edit produces. What is worth
-// keeping — a deadlock reporting as a failure instead of a package timeout — is
-// carried by the bounded wg.Wait in TestCacheLock_GuardsMutations above, which
-// drives the subscribe/resolve and dispatch families concurrently through
-// production code.
+// R-CACHE-008 (never hold cache.lock and notifications.lock together) has no runtime test: it is
+// static (notification_api.go, dispatchSample ordering comments); no one-site mutation breaks it.
 
-// TestCache_OnDemandResolve_DuplicateHandleReleased is the canonical R-CACHE-007
-// test: two goroutines call sess.getSymbol(context.Background(), "MAIN.x") concurrently; one
-// must observe the in-cache symbol from the other; the loser must release
-// the duplicate handle to the PLC via Write(GroupSymbolReleaseHandle, ...).
-//
+// A deadlock reporting as a failure, not a package timeout, is covered by the bounded wg.Wait in
+// TestCacheLock_GuardsMutations.
+
+// TestCache_OnDemandResolve_DuplicateHandleReleased: two goroutines call getSymbol for MAIN.x
+// concurrently; the loser must observe the winner's cached symbol and release its duplicate handle
+// via Write(GroupSymbolReleaseHandle, ...).
 // Validates: R-CACHE-007 (concurrent on-demand resolve duplicate-handle release).
 func TestCache_OnDemandResolve_DuplicateHandleReleased(t *testing.T) {
 	srv := startScriptableServer(t)
@@ -239,7 +202,7 @@ func TestCache_OnDemandResolve_DuplicateHandleReleased(t *testing.T) {
 	srv.delayBefore(CommandIDReadWrite, uint32(GroupSymbolHandleByName), 50*time.Millisecond)
 
 	var releases atomic.Int32
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, data []byte) ReturnCode {
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, data []byte) ReturnCode {
 		if len(data) == 4 && binary.LittleEndian.Uint32(data) == fakeHandle {
 			releases.Add(1)
 		}
@@ -281,11 +244,8 @@ func TestCache_OnDemandResolve_DuplicateHandleReleased(t *testing.T) {
 	if got != 1 {
 		t.Errorf("cache.symbols size = %d, want 1", got)
 	}
-	// At least one duplicate handle must have been released. Production
-	// code's TOCTOU loser releases its just-acquired handle. With N=4 and
-	// a 50ms delay all four hit the network; one wins the commit race and
-	// 3 must release. Allow >=1 to keep the assertion robust against
-	// scheduler variations on slow CI.
+	// At least one duplicate must be released: the TOCTOU loser releases its handle. With N=4 and
+	// a 50ms delay one wins and 3 release; >=1 keeps it robust to scheduler variation.
 	if rel := releases.Load(); rel < 1 {
 		t.Errorf("ReleaseHandle calls = %d, want at least 1 (duplicate-handle release path)", rel)
 	}

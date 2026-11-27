@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -15,11 +16,8 @@ import (
 
 func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploadDataType) (string, error) {
 	start := offset
-	// reject oversized s.Length before arithmetic. uint32 → int
-	// conversion wraps on 32-bit Go; an attacker-controlled or buggy symbol
-	// entry with Length = 0xFFFFFFFF produces a negative int that bypasses
-	// the bounds guard and panics on slice. Compare in uint64 space to dodge
-	// the wrap entirely.
+	// Reject oversized s.Length before arithmetic: uint32 to int wraps on 32-bit Go and a huge Length
+	// goes negative, bypassing the bounds guard. Compare in uint64 space.
 	if uint64(s.Length) > uint64(len(data)) {
 		return "", fmt.Errorf("parse %s: s.Length %d exceeds data buffer size %d", s.DataType, s.Length, len(data))
 	}
@@ -47,7 +45,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 	switch s.DataType {
 	case "BOOL":
 		if stop-start != 1 {
-			return "", fmt.Errorf("BOOL Size Wrong")
+			return "", errors.New("BOOL Size Wrong")
 		}
 		if data[start:stop][0] > 0 {
 			newValue = "true"
@@ -56,61 +54,61 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		}
 	case "BYTE", "USINT": // Unsigned Short INT 0 to 255
 		if stop-start != 1 {
-			return "", fmt.Errorf("BYTE Size Wrong")
+			return "", errors.New("BYTE Size Wrong")
 		}
 		newValue = strconv.FormatUint(uint64(data[start]), 10)
 	case "SINT": // Short INT -128 to 127
 		if stop-start != 1 {
-			return "", fmt.Errorf("SINT Size Wrong")
+			return "", errors.New("SINT Size Wrong")
 		}
 		newValue = strconv.FormatInt(int64(int8(data[start])), 10)
 	case "UINT", "WORD", "UINT16":
 		if stop-start != 2 {
-			return "", fmt.Errorf("WORD Size Wrong")
+			return "", errors.New("WORD Size Wrong")
 		}
 		i := binary.LittleEndian.Uint16(data[start:stop])
 		newValue = strconv.FormatUint(uint64(i), 10)
 	case "UDINT", "DWORD":
 		if stop-start != 4 {
-			return "", fmt.Errorf("DWORD Size Wrong")
+			return "", errors.New("DWORD Size Wrong")
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		newValue = strconv.FormatUint(uint64(i), 10)
 	case "INT", "INT16":
 		if stop-start != 2 {
-			return "", fmt.Errorf("INT Size Wrong")
+			return "", errors.New("INT Size Wrong")
 		}
 		i := int16(binary.LittleEndian.Uint16(data[start:stop]))
 		newValue = strconv.FormatInt(int64(i), 10)
 	case "DINT":
 		if stop-start != 4 {
-			return "", fmt.Errorf("DINT Size Wrong")
+			return "", errors.New("DINT Size Wrong")
 		}
 		i := int32(binary.LittleEndian.Uint32(data[start:stop]))
 		newValue = strconv.FormatInt(int64(i), 10)
 	case "REAL":
 		if stop-start != 4 {
-			return "", fmt.Errorf("REAL Size Wrong")
+			return "", errors.New("REAL Size Wrong")
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		f := math.Float32frombits(i)
 		newValue = strconv.FormatFloat(float64(f), 'f', -1, 32)
 	case "LREAL":
 		if stop-start != 8 {
-			return "", fmt.Errorf("LREAL Size Wrong")
+			return "", errors.New("LREAL Size Wrong")
 		}
 		i := binary.LittleEndian.Uint64(data[start:stop])
 		f := math.Float64frombits(i)
 		newValue = strconv.FormatFloat(f, 'f', -1, 64)
 	case "LINT":
 		if stop-start != 8 {
-			return "", fmt.Errorf("LINT Size Wrong")
+			return "", errors.New("LINT Size Wrong")
 		}
 		i := int64(binary.LittleEndian.Uint64(data[start:stop]))
 		newValue = strconv.FormatInt(i, 10)
 	case "ULINT", "LWORD":
 		if stop-start != 8 {
-			return "", fmt.Errorf("ULINT Size Wrong")
+			return "", errors.New("ULINT Size Wrong")
 		}
 		i := binary.LittleEndian.Uint64(data[start:stop])
 		newValue = strconv.FormatUint(i, 10)
@@ -138,7 +136,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		newValue = string(utf16.Decode(runes))
 	case "TIME":
 		if stop-start != 4 {
-			return "", fmt.Errorf("TIME Size Wrong")
+			return "", errors.New("TIME Size Wrong")
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		t := time.Unix(0, int64(uint64(i)*uint64(time.Millisecond))).UTC()
@@ -146,7 +144,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		newValue = t.Truncate(time.Millisecond).Format("15:04:05.999999999")
 	case "TOD", "TIME_OF_DAY":
 		if stop-start != 4 {
-			return "", fmt.Errorf("TOD Size Wrong")
+			return "", errors.New("TOD Size Wrong")
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		t := time.Unix(0, int64(uint64(i)*uint64(time.Millisecond))).UTC()
@@ -154,7 +152,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		newValue = t.Truncate(time.Millisecond).Format("15:04")
 	case "DATE":
 		if stop-start != 4 {
-			return "", fmt.Errorf("DATE Size Wrong")
+			return "", errors.New("DATE Size Wrong")
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		t := time.Unix(int64(i), 0).UTC()
@@ -162,7 +160,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		newValue = t.Format("2006-01-02")
 	case "DT", "DATE_AND_TIME":
 		if stop-start != 4 {
-			return "", fmt.Errorf("DT Size Wrong")
+			return "", errors.New("DT Size Wrong")
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		t := time.Unix(int64(i), 0).UTC()
@@ -187,13 +185,8 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		// Use ADST_ numeric type code from protocol (authoritative).
 		// The PLC sends the correct base type (e.g., ADSTReal32=4 for a REAL-based alias).
 		if resolved := adsTypeToString(s.BaseType); resolved != "" {
-			// An array reports its element's ADST_ code with the whole array's
-			// Length, so resolving on BaseType alone would hand the scalar case
-			// 40 bytes to read a 4-byte DINT. That reports "DINT Size Wrong" --
-			// a type the caller never asked for, and no hint that the datatype
-			// table is what is missing. Children (and with them per-element
-			// parsing) are only linked when that table resolves the type, so
-			// name the real problem.
+			// An array reports its element's ADST_ code with the whole array's Length, so BaseType alone
+			// reads 40 bytes as a DINT; children link only if the datatype table resolves it.
 			if w := adsTypeWidth(s.BaseType); w > 0 && w != s.Length {
 				return "", fmt.Errorf("cannot parse %s: %d bytes, but its base type %s is %d bytes — "+
 					"this looks like an array or struct, which needs the datatype table; call LoadSymbols()",
@@ -208,10 +201,8 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 			s.updateValue(val)
 			return s.Value, nil
 		}
-		// Last resort: infer base type from symbol size when ADST_ code is
-		// unavailable (BaseType=0 or BIGTYPE) and the datatype table didn't
-		// resolve. Only 1- and 2-byte widths are inferred — see
-		// inferBaseType doc for why 4/8 are refused.
+		// Last resort: infer the base type from size when the ADST_ code is unavailable (BaseType=0 or
+		// BIGTYPE) and the datatype table did not resolve it; 1/2 bytes only, see inferBaseType.
 		if inferred := inferBaseType(s.Length, s.BaseType); inferred != "" {
 			s.warnInferenceOnce("inferring base type from size (no datatype table loaded; LoadSymbols() recommended for user-defined types)",
 				"symbol", s.DataType, "size", s.Length, "baseType", s.BaseType, "inferred", inferred)
@@ -268,13 +259,8 @@ var parseableTypes = []string{
 	"LWORD",
 }
 
-// inferBaseType guesses a base type from a symbol's byte size, the last resort
-// when neither the ADST_ code nor the datatype table resolves it.
-//
-// Only 1- and 2-byte widths, where no IEEE-754 form exists. At 4 and 8 the layout
-// is ambiguous (DINT/REAL, LINT/LREAL) and reading a REAL as a DINT silently
-// corrupts every parse, so those return "" and the caller points at LoadSymbols.
-// baseType is threaded through for the chain; only size is inspected today.
+// inferBaseType guesses a base type from byte size, the last resort. Only 1- and 2-byte widths,
+// which have no IEEE-754 form; at 4 and 8 (DINT/REAL, LINT/LREAL) a guess corrupts, so "" returns.
 func inferBaseType(size uint32, baseType ADSDataType) string {
 	_ = baseType // reserved for future width+type tightening; see godoc above.
 	switch size {
@@ -283,9 +269,7 @@ func inferBaseType(size uint32, baseType ADSDataType) string {
 	case 2:
 		return "INT"
 	default:
-		// 4 and 8 deliberately omitted — DINT/REAL and LINT/LREAL share
-		// these widths and the byte layout cannot be disambiguated without
-		// the datatype table.
+		// 4 and 8 omitted: DINT/REAL and LINT/LREAL share widths and need the datatype table.
 		return ""
 	}
 }
@@ -329,9 +313,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 			if !ok {
 				raw = fields[jsonKey(name)]
 			}
-			// Convert JSON value to string for writeToNode:
-			// - JSON strings ("hello") → unquoted (hello)
-			// - numbers/bools (42, true) → raw text (42, true)
+			// JSON strings are written unquoted (hello); numbers and bools as raw text (42, true)
 			var childValue string
 			if len(raw) > 0 && raw[0] == '"' {
 				if err := json.Unmarshal(raw, &childValue); err != nil {
@@ -358,9 +340,8 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	dt := s.DataType
 
 	if !slices.Contains(parseableTypes, dt) {
-		// Try datatype-table lookup first. If that fails or yields a non-parseable
-		// type, fall back to size-based inference — mirrors the read path
-		// at parse() so unknown types can round-trip via writeToSymbol.
+		// Datatype-table lookup first; else fall back to size inference, as the read path in parse()
+		// does.
 		if datatypes != nil {
 			if dtEntry, ok := datatypes[dt]; ok {
 				if slices.Contains(parseableTypes, dtEntry.DataType) {
@@ -368,27 +349,25 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 				}
 			}
 		}
-		// If still not parseable after table lookup, infer from byte size.
-		// Only 1/2 byte widths are inferred (signed-int) — see inferBaseType
-		// doc for why 4/8 are refused (REAL/LREAL ambiguity).
-		// Then the base type the PLC reported, as parse does; an array reports its
-		// element's, so only a matching width counts.
+		// Then the base type the PLC reported, as parse does; an array reports its element's, so only a
+		// matching width counts.
 		if !slices.Contains(parseableTypes, dt) {
 			if resolved := adsTypeToString(s.BaseType); resolved != "" && adsTypeWidth(s.BaseType) == s.Length {
 				dt = resolved
 			}
 		}
+		// Still unparseable: infer from byte size (1/2 bytes only, see inferBaseType).
 		if !slices.Contains(parseableTypes, dt) {
-			if inferred := inferBaseType(s.Length, s.BaseType); inferred != "" {
-				s.warnInferenceOnce("inferring base type from size for write (no datatype table loaded; LoadSymbols() recommended)",
-					"symbol", s.DataType,
-					"size", s.Length,
-					"baseType", s.BaseType,
-					"inferred", inferred)
-				dt = inferred
-			} else {
+			inferred := inferBaseType(s.Length, s.BaseType)
+			if inferred == "" {
 				return nil, fmt.Errorf("data type %q not parseable and size %d not inferable (only 1/2 byte sizes auto-inferred to avoid REAL/LREAL ambiguity); call LoadSymbols() first or use a known type", s.DataType, s.Length)
 			}
+			s.warnInferenceOnce("inferring base type from size for write (no datatype table loaded; LoadSymbols() recommended)",
+				"symbol", s.DataType,
+				"size", s.Length,
+				"baseType", s.BaseType,
+				"inferred", inferred)
+			dt = inferred
 		}
 	}
 	switch dt {
@@ -538,9 +517,8 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 			return nil, fmt.Errorf("binary.Write DT failed: %w", err)
 		}
 	case "STRING":
-		// refuse to write to a STRING declared with Length=0. The PLC
-		// expects at least 1 byte for the null terminator; a 0-byte payload
-		// is silently truncating and indistinguishable from caller error.
+		// Refuse a STRING with Length=0: the PLC needs 1 byte for the terminator and a 0-byte payload
+		// silently truncates.
 		if s.Length < 1 {
 			return nil, fmt.Errorf("STRING write requires s.Length >= 1, got %d", s.Length)
 		}
@@ -563,9 +541,8 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 		maxChars := (int(s.Length) - 2) / 2 // reserve 2 bytes for null terminator
 		if len(encoded) > maxChars {
 			encoded = encoded[:maxChars]
-			// If truncation lands inside a UTF-16 surrogate pair (high
-			// surrogate at the end with no following low surrogate), drop
-			// the high surrogate to avoid emitting an invalid sequence.
+			// Truncating inside a UTF-16 surrogate pair: drop the trailing high surrogate (invalid
+			// sequence).
 			if len(encoded) > 0 {
 				last := encoded[len(encoded)-1]
 				if last >= 0xD800 && last <= 0xDBFF {

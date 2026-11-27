@@ -83,7 +83,7 @@ func TestSession_CallsAfterCloseReturnClosed(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	sess := newDialableTestSession(t, srv.host, srv.port, 5)
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 	if err := sess.Reconnect(context.Background()); err != nil {
 		t.Fatalf("reconnect: %v", err)
 	}

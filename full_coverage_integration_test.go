@@ -42,7 +42,7 @@ func fullTableNames(sess *Session) []string {
 		groups[m[1]] = append(groups[m[1]], n)
 	}
 	for _, g := range groups {
-		sort.Slice(g, func(i, j int) bool {
+		sort.Slice(g, func(i int, j int) bool {
 			return slices.Compare(indexTuple(lastIndex, g[i]), indexTuple(lastIndex, g[j])) < 0
 		})
 		out = append(out, g[0])
@@ -107,7 +107,7 @@ func typeKeyOf(dt string) string {
 
 // sameShape compares JSON structure; for scalars the kind, and for user types
 // (alias, enum) also the rough size, so a wrong-type decode does not pass.
-func sameShape(a, b, dt string) bool {
+func sameShape(a string, b string, dt string) bool {
 	var x, y any
 	ex, ey := json.Unmarshal([]byte(a), &x), json.Unmarshal([]byte(b), &y)
 	_, xm := x.(map[string]any)
@@ -123,7 +123,7 @@ func sameShape(a, b, dt string) bool {
 
 // sameScalar: both bools, both strings, or two numbers (of similar magnitude
 // when checkSize; a REAL decoded as DINT lands around 1e9).
-func sameScalar(a, b string, checkSize bool) bool {
+func sameScalar(a string, b string, checkSize bool) bool {
 	fa, ea := strconv.ParseFloat(a, 64)
 	fb, eb := strconv.ParseFloat(b, 64)
 	switch {
@@ -415,7 +415,7 @@ func mutateJSON(v any) any {
 }
 
 // jsonApproxEqual compares two JSON values, numbers within a small tolerance.
-func jsonApproxEqual(a, b any) bool {
+func jsonApproxEqual(a any, b any) bool {
 	switch x := a.(type) {
 	case map[string]any:
 		y, ok := b.(map[string]any)

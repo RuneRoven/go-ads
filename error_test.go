@@ -14,7 +14,7 @@ import (
 	"testing"
 )
 
-var updateErrorsDoc = flag.Bool("update-errors", false, "rewrite ERRORS.md from the catalogue")
+var updateErrorsDoc = flag.Bool("update-errors", false, "rewrite ERRORS.md from the catalog")
 
 func TestError_IsMatchesCodeAndSentinels(t *testing.T) {
 	err := fmt.Errorf("outer: %w", newError(CodeSessionClosed, "ReadFromSymbol", nil))
@@ -84,21 +84,21 @@ func TestCategoryOf(t *testing.T) {
 
 var codeForm = regexp.MustCompile(`^(ams|ads)\.[a-z][a-z0-9_]*\.[a-z][a-z0-9_]*$`)
 
-// Every declared code is well formed, in the catalogue, and the catalogue holds
+// Every declared code is well formed, in the catalog, and the catalog holds
 // nothing else.
 func TestErrorCatalogue_CodesWellFormed(t *testing.T) {
 	declared := declaredCodes(t)
-	if len(declared) != len(catalogue) {
-		t.Errorf("%d codes declared, %d in the catalogue", len(declared), len(catalogue))
+	if len(declared) != len(catalog) {
+		t.Errorf("%d codes declared, %d in the catalog", len(declared), len(catalog))
 	}
 	for _, c := range declared {
 		if !codeForm.MatchString(string(c)) || strings.Contains(string(c), "0x") {
 			t.Errorf("code %q is not layer.area.case in snake_case", c)
 		}
-		def, ok := catalogue[c]
+		def, ok := catalog[c]
 		switch {
 		case !ok:
-			t.Errorf("code %q is declared but not in the catalogue", c)
+			t.Errorf("code %q is declared but not in the catalog", c)
 		case def.doc == "":
 			t.Errorf("code %q has no doc", c)
 		case def.category == "":
@@ -122,7 +122,10 @@ func declaredCodes(t *testing.T) []Code {
 			continue
 		}
 		for _, s := range g.Specs {
-			vs := s.(*ast.ValueSpec)
+			vs, ok := s.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
 			if id, ok := vs.Type.(*ast.Ident); !ok || id.Name != "Code" {
 				continue
 			}
@@ -152,7 +155,7 @@ func TestErrorCatalogue_EverySentinelMapped(t *testing.T) {
 	}
 	for name, s := range sentinels {
 		found := false
-		for _, def := range catalogue {
+		for _, def := range catalog {
 			found = found || slices.Contains(def.sentinels, s)
 		}
 		if !found {
@@ -161,11 +164,11 @@ func TestErrorCatalogue_EverySentinelMapped(t *testing.T) {
 	}
 }
 
-// ERRORS.md is the catalogue as a reference table; regenerate with -update-errors.
+// ERRORS.md is the catalog as a reference table; regenerate with -update-errors.
 func TestErrorCatalogueMatchesDoc(t *testing.T) {
 	want := errorsDoc()
 	if *updateErrorsDoc {
-		if err := os.WriteFile("ERRORS.md", []byte(want), 0o644); err != nil {
+		if err := os.WriteFile("ERRORS.md", []byte(want), 0o600); err != nil {
 			t.Fatalf("write ERRORS.md: %v", err)
 		}
 	}
@@ -174,7 +177,7 @@ func TestErrorCatalogueMatchesDoc(t *testing.T) {
 		t.Fatalf("read ERRORS.md (run with -update-errors): %v", err)
 	}
 	if string(got) != want {
-		t.Error("ERRORS.md differs from the catalogue; run go test -run TestErrorCatalogueMatchesDoc -update-errors")
+		t.Error("ERRORS.md differs from the catalog; run go test -run TestErrorCatalogueMatchesDoc -update-errors")
 	}
 }
 
@@ -190,14 +193,14 @@ func errorsDoc() string {
 	b.WriteString("| plc | the PLC owner: overloaded, not in RUN, or misconfigured on its side |\n")
 	b.WriteString("| bug | the library authors |\n\n")
 	b.WriteString("| Code | Category | Meaning | Also matches |\n|---|---|---|---|\n")
-	codes := make([]string, 0, len(catalogue))
-	for c := range catalogue {
+	codes := make([]string, 0, len(catalog))
+	for c := range catalog {
 		codes = append(codes, string(c))
 	}
 	slices.Sort(codes)
 	names := sentinelNames()
 	for _, c := range codes {
-		def := catalogue[Code(c)]
+		def := catalog[Code(c)]
 		cat := string(def.category)
 		if def.byReturnCode {
 			cat = "by return code"
@@ -233,7 +236,7 @@ func TestReturnCodeCategory_MatchesProtocolDoc(t *testing.T) {
 	}
 	for rc := range returnCodeCategories {
 		if !strings.Contains(string(doc), fmt.Sprintf("| 0x%04X |", uint32(rc))) {
-			t.Errorf("return code 0x%04X is categorised but not listed in PROTOCOL.md", uint32(rc))
+			t.Errorf("return code 0x%04X is categorized but not listed in PROTOCOL.md", uint32(rc))
 		}
 	}
 }

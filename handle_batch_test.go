@@ -83,9 +83,8 @@ type fakeHandlePLC struct {
 	garbageTerm bool                          // TC2 2.11: garbage instead of NUL after the name
 	onBatch     func(items []handleBatchItem) // test hook, runs under f.mu
 	refuse      atomic.Bool                   // fail every symbol info lookup
-	// poolLeft, when >= 0, is how many handles the PLC's pool still gives out;
-	// past it each name is refused with poolCode until the next batch, by which
-	// time the pool has grown, as on a freshly started PLC.
+	// poolLeft, when >= 0, is how many handles the PLC's pool still gives out; past it each name is
+	// refused with poolCode until the next batch, by which time the pool has grown.
 	poolLeft atomic.Int32
 	poolCode ReturnCode
 }
@@ -170,7 +169,7 @@ func newFakeHandlePLC(t *testing.T, srv *scriptableServer, names ...string) *fak
 		// handle 0, which no test here asks for over this path.
 		return buildHandlePayload(h)
 	})
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, data []byte) ReturnCode {
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, data []byte) ReturnCode {
 		f.mu.Lock()
 		f.released = append(f.released, binary.LittleEndian.Uint32(data))
 		f.mu.Unlock()
@@ -253,7 +252,7 @@ func testNames(prefix string, n int) []string {
 
 func TestEncodeHandleBatch(t *testing.T) {
 	names := []string{"MAIN.a", "GVL.bb"}
-	writeData, readLen := encodeHandleBatch(names)
+	writeData, readLen := encodeSumRW(handleRequests(names))
 
 	var want bytes.Buffer
 	for _, n := range names {
@@ -264,10 +263,10 @@ func TestEncodeHandleBatch(t *testing.T) {
 	want.WriteString("MAIN.a\x00GVL.bb\x00")
 
 	if !bytes.Equal(writeData, want.Bytes()) {
-		t.Errorf("encodeHandleBatch(%q) write data:\n got %x\nwant %x", names, writeData, want.Bytes())
+		t.Errorf("handle batch for %q: write data:\n got %x\nwant %x", names, writeData, want.Bytes())
 	}
 	if wantLen := uint32(2*8 + 2*4); readLen != wantLen {
-		t.Errorf("encodeHandleBatch(%q) readLen = %d, want %d (N headers + N handles)", names, readLen, wantLen)
+		t.Errorf("handle batch for %q: readLen = %d, want %d (N headers + N handles)", names, readLen, wantLen)
 	}
 }
 
@@ -844,7 +843,7 @@ func TestGetHandlesByName_ChunksByRequestBytes(t *testing.T) {
 	}
 	start := 0
 	for _, n := range sizes {
-		w, _ := encodeHandleBatch(names[start : start+n])
+		w, _ := encodeSumRW(handleRequests(names[start : start+n]))
 		if len(w) > maxHandleBatchBytes {
 			t.Errorf("chunk of %d names is %d B, over the %d B cap", n, len(w), maxHandleBatchBytes)
 		}
@@ -888,7 +887,7 @@ func TestWithoutBatchHandleAcquisition_UsesPerSymbolLookups(t *testing.T) {
 
 // sumReadEcho answers SumReadEx2 with a 4-byte value per item derived from its
 // offset (offset+1), so a read through the right handle/address is checkable.
-func sumReadEcho(t *testing.T, srv *scriptableServer, plc *fakeHandlePLC) {
+func sumReadEcho(t *testing.T, srv *scriptableServer, _ *fakeHandlePLC) {
 	t.Helper()
 	srv.onWriteRead(GroupSumupReadEx2, func(req []byte) []byte {
 		n := len(req) / 12
@@ -1306,4 +1305,13 @@ func TestRetryHandlePoolRefusal_AsksOnlyForRefusedNames(t *testing.T) {
 			t.Errorf("result %d (%s) = %+v, want handle 0x%X", i, n, got[i], plc.handleFor(n))
 		}
 	}
+}
+
+// parseHandleBatchResponse decodes a handle batch answer as getHandleChunk does.
+func parseHandleBatchResponse(resp []byte, n int) ([]handleResult, error) {
+	items, err := parseSumRWResponse(resp, n)
+	if err != nil {
+		return nil, err
+	}
+	return handleResults(items), nil
 }

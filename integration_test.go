@@ -17,20 +17,15 @@ import (
 	"time"
 )
 
-// Integration tests require a real Beckhoff PLC.
-// Run with: go test -tags integration -v -timeout 30s ./...
-//
-// Environment variables:
-//   ADS_PLC_IP       - PLC IP address (default: 192.168.3.224)
-//   ADS_TARGET_AMS   - PLC AMS NetID (default: 5.154.236.19.1.1)
-//   ADS_TARGET_PORT  - PLC AMS port (default: 851)
-//   ADS_LOCAL_AMS    - Local AMS NetID (default: auto-derived from local IP)
-//   ADS_HOST_IP      - Local IP the PLC should use to reach us (default: auto-derived)
-//   ADS_SYMBOL_NAME  - symbol to read (default: first found)
-//   ADS_ROUTE_USER   - PLC admin username for auto-creating AMS route (optional)
-//   ADS_ROUTE_PASS   - PLC admin password for auto-creating AMS route (optional)
+// Needs a real PLC. Run: go test -tags integration -v -timeout 30s ./...
 
-func getEnvOrDefault(key, fallback string) string {
+// Env: ADS_PLC_IP, ADS_TARGET_AMS (NetID), ADS_TARGET_PORT (default 851), ADS_SYMBOL_NAME
+// (default: first found).
+
+// Local side: ADS_LOCAL_AMS and ADS_HOST_IP default to auto-derived from the local IP.
+// ADS_ROUTE_USER / ADS_ROUTE_PASS (optional) are PLC admin credentials for auto-creating the route.
+
+func getEnvOrDefault(key string, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
 	}
@@ -89,10 +84,8 @@ func pickParseableSymbols(symbols map[string]SymbolView, n int) []string {
 	return names
 }
 
-// asBatchError recovers the per-item detail of a partial batch read or write.
-// A non-nil result means the call's map is still usable and holds every item
-// that succeeded; nil with a non-nil err means transport failure, where no
-// item's outcome is known and the map must not be trusted.
+// asBatchError recovers per-item detail of a partial batch. Non-nil: the map still holds every
+// success. Nil with err != nil is a transport failure; no outcome is known, do not trust the map.
 func asBatchError(err error) *BatchError {
 	var batchErr *BatchError
 	if errors.As(err, &batchErr) {
@@ -101,12 +94,8 @@ func asBatchError(err error) *BatchError {
 	return nil
 }
 
-// batchFailureReport renders a *BatchError one item per line, splitting library
-// skips from PLC verdicts, so a hardware run is diagnosable from the test output
-// alone. Example, one absent symbol out of five:
-//
-//	batch read: 1 of 5 symbols failed, 4 succeeded
-//	  MAIN.bMissing                             PLC verdict: 0x710 (symbol not found)
+// batchFailureReport renders a *BatchError one item per line, splitting library skips from PLC
+// verdicts. Example: "MAIN.bMissing    PLC verdict: 0x710 (symbol not found)".
 func batchFailureReport(batchErr *BatchError) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "batch %s: %d of %d symbols failed, %d succeeded",
@@ -124,10 +113,8 @@ func batchFailureReport(batchErr *BatchError) string {
 	return b.String()
 }
 
-// requireBatchOK fails the test on any error from a batch call, naming the
-// per-item reasons when the error is a *BatchError. Use it where the test's
-// purpose is "every one of these symbols works"; a site that can legitimately
-// tolerate a partial batch must branch on asBatchError itself and say why.
+// requireBatchOK fails on any batch error, naming per-item reasons for a *BatchError. Use it when
+// every symbol must work; a test tolerating a partial batch must branch on asBatchError.
 func requireBatchOK(t *testing.T, op string, err error) {
 	t.Helper()
 	if err == nil {
@@ -139,11 +126,8 @@ func requireBatchOK(t *testing.T, op string, err error) {
 	t.Fatalf("%s: transport failure, no item outcome is known: %v", op, err)
 }
 
-// reportFailedRestore fails the test for a batch write that was putting the
-// PLC's original values back. A restore that half-succeeded is a hazard beyond
-// the failing test: every later test in the run then sees this test's values on
-// those symbols. Errorf rather than Fatalf so any read-back the caller does
-// afterwards still runs and shows the operator what the symbols actually hold.
+// reportFailedRestore fails for a batch restore of original values that did not fully land,
+// which would leak values into later tests. Errorf, not Fatalf, so the caller's read-back runs.
 func reportFailedRestore(t *testing.T, err error) {
 	t.Helper()
 	if err == nil {
@@ -315,9 +299,8 @@ func TestIntegrationReadStructWithEnum(t *testing.T) {
 
 	// Every child must have a parsed value after reading the struct
 	for childName, child := range sym.Children() {
-		// F-31: empty Value is valid for empty STRING/WSTRING leaves and for
-		// non-leaf nodes (their value is computed from children via GetJSON,
-		// which may produce an empty/{} string).
+		// F-31: empty Value is valid for empty STRING/WSTRING leaves and for non-leaf nodes
+		// (computed from children via GetJSON, possibly empty or {}).
 		if len(child.Children()) == 0 && child.Value == "" && child.DataType != "STRING" && child.DataType != "WSTRING" {
 			t.Errorf("child %q has empty Value after struct read", childName)
 		}
@@ -610,7 +593,7 @@ func TestIntegrationHandleLeakMultipleSubscriptions(t *testing.T) {
 	}
 
 	// Subscribe to multiple symbols
-	var handles []uint32
+	handles := make([]uint32, 0, len(symbolNames))
 	for _, name := range symbolNames {
 		handle, err := conn.AddSymbolNotification(context.Background(), name, 100*time.Millisecond, 100*time.Millisecond, TransModeServerOnChange, ch)
 		if err != nil {
@@ -701,7 +684,7 @@ func TestIntegrationCloseReleasesNotificationHandles(t *testing.T) {
 	}
 
 	ch := make(chan *Update, 100)
-	var handles []uint32
+	handles := make([]uint32, 0, len(symbolNames))
 	for _, name := range symbolNames {
 		handle, err := conn.AddSymbolNotification(context.Background(), name, 100*time.Millisecond, 100*time.Millisecond, TransModeServerOnChange, ch)
 		if err != nil {
@@ -724,9 +707,8 @@ func TestIntegrationCloseReleasesNotificationHandles(t *testing.T) {
 	conn.Close()
 	t.Logf("Close() completed, released %d notification handles", len(handles))
 
-	// Reconnect and verify no stale handles exist by subscribing to the same
-	// symbols again — if Close() didn't release, the PLC would eventually
-	// run out of handles.
+	// Subscribe to the same symbols again: if Close() did not release handles, the PLC would
+	// eventually run out.
 	opts2 := []SessionOption{WithRequestTimeout(5 * time.Second), WithLocalAMS(AMSAddress{Port: 10501})}
 	if localAMS != "auto" && localAMS != "" {
 		local, err := NewAMSAddress(localAMS, 10501)
@@ -779,9 +761,8 @@ func TestIntegrationCloseReleasesNotificationHandles(t *testing.T) {
 	t.Logf("re-subscription successful: %d handles on fresh connection", resubCount)
 }
 
-// writeTestCase defines a single write-and-confirm test case.
-// altValue is used when the PLC's current value already equals testValue,
-// ensuring the test always writes a different value.
+// writeTestCase is one write-and-confirm case. altValue is written when the PLC already holds
+// testValue, so the test always writes a different value.
 type writeTestCase struct {
 	envVar    string
 	testValue string
@@ -815,14 +796,9 @@ var writeTestCases = []writeTestCase{
 	{"ADS_WRITE_TOD", "13:45", "00:01"},
 }
 
-// valuesApproxEqual compares two value strings. For float types (REAL/LREAL),
-// it uses approximate comparison to handle float32/float64 round-trip differences.
-// The envVar hint (e.g. "ADS_WRITE_REAL") is used when available; otherwise it
-// falls back to trying numeric parsing.
-// isLiveValue reports whether name's value changes between reads (a PLC
-// counter), so a batch and a later single read cannot be compared: every read
-// goes to the PLC. It reads the symbol in a batch again and compares.
-func isLiveValue(t *testing.T, conn *Session, name, earlier string) bool {
+// isLiveValue reports whether name changes between reads (a PLC counter), so a batch and a later
+// single read cannot be compared. It re-reads the symbol in a batch and compares.
+func isLiveValue(t *testing.T, conn *Session, name string, earlier string) bool {
 	t.Helper()
 	again, err := conn.ReadMultipleSymbols(context.Background(), []string{name})
 	if err != nil {
@@ -835,7 +811,9 @@ func isLiveValue(t *testing.T, conn *Session, name, earlier string) bool {
 	return false
 }
 
-func valuesApproxEqual(expected, actual, envVar string) bool {
+// valuesApproxEqual compares value strings, approximately for REAL/LREAL (float32/64 round-trip).
+// envVar (e.g. "ADS_WRITE_REAL") hints the type; otherwise numeric parsing is tried.
+func valuesApproxEqual(expected string, actual string, envVar string) bool {
 	if expected == actual {
 		return true
 	}
@@ -860,7 +838,6 @@ func valuesApproxEqual(expected, actual, envVar string) bool {
 
 func TestIntegrationWriteAndConfirm(t *testing.T) {
 	for _, tc := range writeTestCases {
-		tc := tc
 		symbolName := os.Getenv(tc.envVar)
 		if symbolName == "" {
 			continue
@@ -967,9 +944,8 @@ func TestIntegrationWriteMultipleSymbols(t *testing.T) {
 		writeValues[p.name] = v
 	}
 
-	// 3. Write all via WriteMultipleSymbols.
-	// Every symbol here came from an ADS_WRITE_* env var and was just read
-	// successfully, so a per-item failure is a real defect, not a config gap.
+	// Every symbol came from an ADS_WRITE_* env var and was just read, so a per-item failure is
+	// a real defect, not a config gap.
 	codes, err := conn.WriteMultipleSymbols(context.Background(), writeValues)
 	requireBatchOK(t, "WriteMultipleSymbols", err)
 
@@ -994,12 +970,8 @@ func TestIntegrationWriteMultipleSymbols(t *testing.T) {
 		t.Logf("confirmed %s = %s", p.name, readBack)
 	}
 
-	// 6. Restore originals and confirm.
-	// A half-succeeded restore leaves the PLC holding this test's values for
-	// every later test in the run, so it must be loud and it must name the
-	// symbols that were not put back. Reported with Errorf rather than Fatalf
-	// deliberately: the read-back loop below then shows the operator the actual
-	// state of each symbol, which is what they need to fix it by hand.
+	// Restore originals. A half-restore leaves test values for later tests, so name the failed
+	// symbols; Errorf, not Fatalf, so the read-back below shows each symbol's actual state.
 	restoreCodes, err := conn.WriteMultipleSymbols(context.Background(), originals)
 	reportFailedRestore(t, err)
 	for name, code := range restoreCodes {
@@ -1034,9 +1006,8 @@ func TestIntegrationReadMultipleSymbols(t *testing.T) {
 		t.Skip("need at least 2 parseable symbols for ReadMultipleSymbols test")
 	}
 
-	// Every name came out of the PLC's own symbol table moments ago, so a
-	// per-item refusal here is the defect this test exists to catch — not a
-	// config gap. Fail, and name the reasons.
+	// Every name came from the PLC's symbol table, so a per-item refusal is the defect this test
+	// catches, not a config gap.
 	values, err := conn.ReadMultipleSymbols(context.Background(), names)
 	requireBatchOK(t, "ReadMultipleSymbols", err)
 
@@ -1188,18 +1159,16 @@ func TestIntegrationReadProcessData(t *testing.T) {
 	}
 }
 
-// waitForReconnect waits for the full reconnect cycle: first waits for the
-// connection to become disconnected (confirming the error was detected), then
-// waits for reconnect to fully complete (disconnected=false AND reconnecting=false).
+// waitForReconnect waits for the disconnect to be detected, then for the reconnect to finish
+// (disconnected=false AND reconnecting=false).
 func waitForReconnect(t *testing.T, conn *Session, timeout time.Duration) {
 	t.Helper()
 	deadline := time.After(timeout)
 	tick := time.NewTicker(50 * time.Millisecond)
 	defer tick.Stop()
 
-	// Phase 1: wait for disconnect to be detected. IsDisconnected() is FSM-
-	// based and true in {Disconnected, Reconnecting} — both indicate the
-	// drop was observed.
+	// Phase 1: wait for the drop. IsDisconnected() is FSM-based, true in {Disconnected,
+	// Reconnecting}.
 	for !conn.IsDisconnected() {
 		select {
 		case <-deadline:
@@ -1256,13 +1225,10 @@ func TestIntegrationReconnect(t *testing.T) {
 		t.Log("no pre-reconnect notification (continuing)")
 	}
 
-	// 3. Simulate network drop by closing TCP connection.
-	// Expect "listen read error, triggering reconnect" in logs — this is the
-	// detection mechanism firing after we deliberately close the socket.
+	// Simulate a network drop by closing TCP; expect "listen read error, triggering reconnect"
+	// in logs (the detection firing).
 	t.Log("simulating network drop (expect 'listen read error' log)...")
-	conn.tx.connMu.Lock()
-	conn.tx.connection.Close()
-	conn.tx.connMu.Unlock()
+	conn.client.Load().closeConn()
 
 	// 4. Wait for reconnect to complete
 	waitForReconnect(t, conn, 15*time.Second)
@@ -1284,22 +1250,10 @@ func TestIntegrationReconnect(t *testing.T) {
 	}
 }
 
-// TestIntegrationRouteForceRegistration is R-ROUTE-005's designated test (T-I-040),
-// which never existed: WithForceRouteRegistration must register the route on Connect
-// AND again on every Reconnect, against a real AMS router.
-//
-// The unit test (TestReconnect_ForceRegistrationRegistersOnEveryReconnect) pins the
-// decision against a stub router; only hardware can show that a TwinCAT router
-// accepts a second registration of the same route on a live session and keeps
-// serving it. That is the risk this option carries: TwinCAT keys its TC3 route table
-// by ADDRESS, and duplicate entries for one NetID are what took two devices in this
-// lab mute (see route.go). So the assertions are both halves — the registration was
-// attempted, and the session still works afterwards.
-//
-// Deliberately no new route name: this reuses the same name every other integration
-// test registers (ADS_ROUTE_NAME, else derived from ADS_HOST_IP), because a second
-// name for the same NetID adds a SECOND runtime entry, which is the litter that
-// causes the failure this test is watching for.
+// TestIntegrationRouteForceRegistration is R-ROUTE-005's designated test (T-I-040):
+// WithForceRouteRegistration must register on Connect AND every Reconnect, against a real
+// router. TC3 keys routes by ADDRESS, so duplicate entries go mute; reuse the shared route
+// name, since a new one adds a duplicate.
 func TestIntegrationRouteForceRegistration(t *testing.T) {
 	if os.Getenv("ADS_ROUTE_USER") == "" || os.Getenv("ADS_ROUTE_PASS") == "" {
 		t.Skip("ADS_ROUTE_USER / ADS_ROUTE_PASS not set: forced registration has no credentials to register with")
@@ -1315,27 +1269,23 @@ func TestIntegrationRouteForceRegistration(t *testing.T) {
 		routeName: "go-ads-test",
 	}, WithForceRouteRegistration(), WithLogger(slog.New(logs)))
 
-	// Connect has always honoured the option; assert it so a failure further down
+	// Connect has always honored the option; assert it so a failure further down
 	// is unambiguous about which half broke.
 	if n := logs.countByMessage("registering route (force mode)"); n != 1 {
 		t.Fatalf("connect registered the route %d times, want 1: force mode must register on Connect", n)
 	}
 
-	// Drop the socket and let the automatic reconnect run, exactly as
-	// TestIntegrationReconnect does — the point is what the production reconnect
-	// path does with the option, not what a hand-driven Reconnect does.
+	// Drop the socket and let the automatic reconnect run, as TestIntegrationReconnect does:
+	// the production reconnect path is under test, not a hand-driven Reconnect.
 	t.Log("simulating network drop (expect 'listen read error' log)...")
-	conn.tx.connMu.Lock()
-	conn.tx.connection.Close()
-	conn.tx.connMu.Unlock()
+	conn.client.Load().closeConn()
 	waitForReconnect(t, conn, 30*time.Second)
 
 	if n := logs.countByMessage("registering route (forced/fallback)"); n < 1 {
 		t.Errorf("the reconnect registered the route %d times, want at least 1: WithForceRouteRegistration promises registration on every Reconnect (R-ROUTE-005)", n)
 	}
-	// The exact line the once-per-session latch logs when it overrules force. Its
-	// presence is the defect this test was written for, so name it rather than
-	// relying only on the count above.
+	// The once-per-session latch logs this line when it overrules force; name it as the defect
+	// this test exists for.
 	if rec := logs.findByMessage("route already registered by this session"); rec != nil {
 		t.Errorf("the latch overruled force mode on reconnect: %q", rec.Message)
 	}
@@ -1362,12 +1312,8 @@ func TestIntegrationReconnectDuringBatchRead(t *testing.T) {
 		t.Skip("need at least 2 parseable symbols")
 	}
 
-	// 1. Successful batch read before reconnect.
-	// Judgement: fail on a partial batch here. This read is the test's baseline
-	// on a freshly connected session whose symbol table was just loaded, so
-	// nothing about it is stale — a refused item means the batch read is broken
-	// before the reconnect under test even happens, and comparing against a
-	// half-empty baseline afterwards would prove nothing.
+	// Baseline batch read before reconnect. Fail on a partial batch: a refused item here means
+	// the batch read is broken, and a half-empty baseline would prove nothing.
 	values1, err := conn.ReadMultipleSymbols(context.Background(), names)
 	requireBatchOK(t, "pre-reconnect ReadMultipleSymbols", err)
 	t.Logf("pre-reconnect batch read: %d symbols", len(values1))
@@ -1375,34 +1321,17 @@ func TestIntegrationReconnectDuringBatchRead(t *testing.T) {
 		t.Logf("  %s = %s", name, val)
 	}
 
-	// 2. Simulate network drop.
-	// Expect "listen read error, triggering reconnect" in logs — this is the
-	// detection mechanism firing after we deliberately close the socket.
+	// Simulate a network drop by closing TCP; expect "listen read error, triggering reconnect"
+	// in logs (the detection firing).
 	t.Log("simulating network drop (expect 'listen read error' log)...")
-	conn.tx.connMu.Lock()
-	conn.tx.connection.Close()
-	conn.tx.connMu.Unlock()
+	conn.client.Load().closeConn()
 
 	// 3. Wait for reconnect
 	waitForReconnect(t, conn, 15*time.Second)
 	t.Log("reconnect completed")
 
-	// 4. Batch read again — must succeed, proving handles and SumRead work after reconnect.
-	//
-	// Judgement: fail on a partial batch here too, and this is the deliberate
-	// call. Stale handles ARE expected across a reconnect — every handle from
-	// the dead socket is refused — but recovering from that is precisely the
-	// library's job and the thing this test guards: Reconnect() calls
-	// reloadSymbols(), which zeroes every cached handle, and waitForReconnect
-	// above returned only after that finished, so getSymbol re-resolves each
-	// name before this read reaches the wire. A per-item stale code (0x710 /
-	// 0x711) surviving to the caller therefore means a handle was not refreshed
-	// — the regression, not the contract. Tolerating it would make this test
-	// pass whatever the PLC returns, which is worse than no test.
-	//
-	// The per-item report matters most here: it tells the operator whether the
-	// items came back as PLC verdicts (handles not refreshed) or as library
-	// skips (re-resolution itself failed), which are different bugs.
+	// Batch read again must succeed: reloadSymbols() zeroes cached handles, so a surviving
+	// per-item 0x710/0x711 means a handle was not refreshed (PLC verdict vs library skip differ).
 	values2, err := conn.ReadMultipleSymbols(context.Background(), names)
 	requireBatchOK(t, "post-reconnect ReadMultipleSymbols", err)
 	t.Logf("post-reconnect batch read: %d symbols", len(values2))
@@ -1415,11 +1344,9 @@ func TestIntegrationReconnectDuringBatchRead(t *testing.T) {
 	}
 }
 
-// TestIntegrationReconnectReadDuringDisconnect verifies that sendRequest's
-// built-in retry handles the race window between TCP death and reconnect
-// completion. Instead of waiting for reconnect first, we issue a read
-// immediately after killing the connection — the library must retry
-// transparently.
+// TestIntegrationReconnectReadDuringDisconnect: sendRequest's retry must cover the window
+// between TCP death and reconnect completion, so a read issued immediately after killing the
+// connection succeeds transparently.
 func TestIntegrationReconnectReadDuringDisconnect(t *testing.T) {
 	conn := setupConnection(t)
 
@@ -1440,13 +1367,10 @@ func TestIntegrationReconnectReadDuringDisconnect(t *testing.T) {
 	}
 	t.Logf("pre-disconnect: %s = %s", symbolName, val1)
 
-	// 2. Kill TCP — triggers reconnect in background.
-	// Expect "listen read error, triggering reconnect" in logs — this is the
-	// detection mechanism firing after we deliberately close the socket.
+	// Kill TCP, triggering reconnect; expect "listen read error, triggering reconnect" in logs
+	// (the detection firing).
 	t.Log("simulating network drop (expect 'listen read error' log)...")
-	conn.tx.connMu.Lock()
-	conn.tx.connection.Close()
-	conn.tx.connMu.Unlock()
+	conn.client.Load().closeConn()
 
 	// 3. Immediately read WITHOUT waiting for reconnect.
 	// sendRequest's retry loop should handle this transparently.
@@ -1456,9 +1380,8 @@ func TestIntegrationReconnectReadDuringDisconnect(t *testing.T) {
 	}
 	t.Logf("read during reconnect succeeded: %s = %s", symbolName, val2)
 
-	// 4. Before Close() runs, the session must be connected and serve reads:
-	// either the transport's retry already reconnected (the read above went
-	// to the PLC), or the session's reconnect completes.
+	// Before Close() the session must be connected and serve reads: either the transport retry
+	// already reconnected, or the session's reconnect completes.
 	deadline := time.Now().Add(15 * time.Second)
 	for {
 		_, rerr := conn.ReadFromSymbol(context.Background(), symbolName)
@@ -1486,7 +1409,7 @@ func TestIntegrationBatchNotification(t *testing.T) {
 
 	ch := make(chan *Update, 50)
 
-	var configs []NotificationConfig
+	configs := make([]NotificationConfig, 0, len(names))
 	for _, name := range names {
 		configs = append(configs, NotificationConfig{
 			SymbolName:       name,
@@ -1520,7 +1443,7 @@ func TestIntegrationBatchNotification(t *testing.T) {
 
 	// Batch delete via SumDeleteDeviceNotification
 	conn.notifications.lock.Lock()
-	var handles []uint32
+	handles := make([]uint32, 0, len(conn.notifications.activeNotifications))
 	for h := range conn.notifications.activeNotifications {
 		handles = append(handles, h)
 	}
@@ -1565,7 +1488,7 @@ func TestIntegrationProbeSumCommands(t *testing.T) {
 		group  uint32
 		offset uint32
 	}
-	var reqs []symReq
+	reqs := make([]symReq, 0, 2)
 	for _, name := range names[:2] {
 		sym, err := conn.getSymbol(context.Background(), name)
 		if err != nil {
@@ -1608,6 +1531,7 @@ func TestIntegrationProbeSumCommands(t *testing.T) {
 			readLen = uint32(n*4) + totalLen // [n errors][data]
 		case GroupSumupReadEx, GroupSumupReadEx2:
 			readLen = uint32(n*8) + totalLen // [n*(error,length)][data]
+		default:
 		}
 
 		resp, err := conn.client.Load().WriteRead(context.Background(), uint32(cmd.group), uint32(n), readLen, writeData)
@@ -1685,9 +1609,7 @@ func TestIntegrationProbeSumCommands(t *testing.T) {
 	}
 }
 
-// ============================================================
-// Fallback path tests — force atomic flags to bypass sum commands
-// ============================================================
+// Fallback path tests: force atomic flags to bypass sum commands
 
 func TestIntegrationSumReadFallbackForced(t *testing.T) {
 	conn := setupConnection(t)
@@ -1701,11 +1623,10 @@ func TestIntegrationSumReadFallbackForced(t *testing.T) {
 	}
 
 	// Force fallback: mark sum read as unsupported
-	conn.client.Load().capabilities.SumReadCmdStore(1)
+	conn.client.Load().capabilities.sumReadCmd.Store(1)
 
-	// The point of this test is that the per-symbol fallback path returns the
-	// same values as the sum path, so a refused item makes the comparison
-	// meaningless — fail and name it.
+	// The per-symbol fallback must return the same values as the sum path, so a refused item
+	// makes the comparison meaningless: fail and name it.
 	values, err := conn.ReadMultipleSymbols(context.Background(), names)
 	requireBatchOK(t, "ReadMultipleSymbols (fallback)", err)
 	if len(values) != len(names) {
@@ -1755,7 +1676,7 @@ func TestIntegrationSumWriteFallbackForced(t *testing.T) {
 	}
 
 	// Force fallback
-	conn.client.Load().capabilities.SumWriteStateStore(2) // 2 = checked + unsupported (forces fallback)
+	conn.client.Load().capabilities.sumWriteState.Store(2) // 2 = checked + unsupported (forces fallback)
 
 	// Save originals
 	originals := make(map[string]string)
@@ -1794,9 +1715,8 @@ func TestIntegrationSumWriteFallbackForced(t *testing.T) {
 		}
 	}
 
-	// Restore. Reported, not discarded: this test forced the fallback write
-	// path, so a half-restore here leaves the PLC holding test values for every
-	// later test in the run.
+	// Restore, reported not discarded: the forced fallback write path leaves test values for
+	// later tests if only half-restored.
 	if _, err := conn.WriteMultipleSymbols(context.Background(), originals); err != nil {
 		reportFailedRestore(t, err)
 	}
@@ -1814,10 +1734,10 @@ func TestIntegrationSumNotifFallbackForced(t *testing.T) {
 	}
 
 	// Force fallback
-	conn.client.Load().capabilities.SumAddNotifStateStore(2) // 2 = checked + unsupported (forces fallback)
+	conn.client.Load().capabilities.sumAddNotifState.Store(2) // 2 = checked + unsupported (forces fallback)
 
 	ch := make(chan *Update, 50)
-	var configs []NotificationConfig
+	configs := make([]NotificationConfig, 0, len(names))
 	for _, name := range names {
 		configs = append(configs, NotificationConfig{
 			SymbolName:       name,
@@ -1835,7 +1755,7 @@ func TestIntegrationSumNotifFallbackForced(t *testing.T) {
 	// Verify handles tracked
 	conn.notifications.lock.Lock()
 	activeCount := len(conn.notifications.activeNotifications)
-	var handles []uint32
+	handles := make([]uint32, 0, len(conn.notifications.activeNotifications))
 	for h := range conn.notifications.activeNotifications {
 		handles = append(handles, h)
 	}
@@ -1877,8 +1797,8 @@ func TestIntegrationSumNotifFallbackDowngrade(t *testing.T) {
 		t.Skip("no parseable symbol")
 	}
 
-	// Check ContextMask — with ContextMask=0, InContext mode gets downgraded at AddSymbolNotifications level.
-	// Then we also force the sum command fallback path which has its own downgrade.
+	// ContextMask=0 downgrades InContext mode at AddSymbolNotifications level; the forced sum
+	// fallback has its own downgrade.
 	sym, err := conn.GetSymbol(context.Background(), symbolName)
 	if err != nil {
 		t.Fatalf("GetSymbol failed: %v", err)
@@ -1886,7 +1806,7 @@ func TestIntegrationSumNotifFallbackDowngrade(t *testing.T) {
 	t.Logf("symbol %q: ContextMask=%d flags=0x%04X (fallback test)", symbolName, sym.ContextMask, uint32(sym.Flags))
 
 	// Force notification fallback — v2 modes should be downgraded to v1
-	conn.client.Load().capabilities.SumAddNotifStateStore(2) // 2 = checked + unsupported (forces fallback)
+	conn.client.Load().capabilities.sumAddNotifState.Store(2) // 2 = checked + unsupported (forces fallback)
 
 	ch := make(chan *Update, 20)
 	configs := []NotificationConfig{{
@@ -1933,9 +1853,7 @@ done:
 	}
 }
 
-// ============================================================
 // Partial batch failure tests
-// ============================================================
 
 func TestIntegrationSumReadPartialFailure(t *testing.T) {
 	conn := setupConnection(t)
@@ -2050,9 +1968,8 @@ func TestIntegrationSumWritePartialFailure(t *testing.T) {
 	}
 	t.Logf("mixed batch: valid=0x%X, bogus=0x%X", uint32(results[0].Error), uint32(results[1].Error))
 
-	// Check if valid write in mixed batch was actually applied.
-	// Some PLCs roll back the entire batch when any entry fails (atomic behavior).
-	// Others apply entries independently. Both are valid PLC implementations.
+	// Some PLCs roll back the whole batch when any entry fails (atomic), others apply entries
+	// independently; both are valid. Check whether the valid write in the mixed batch applied.
 	mixedReadBack, _ := conn.ReadFromSymbol(context.Background(), symbolName)
 	if valuesApproxEqual(mixedWriteVal, mixedReadBack, "ADS_WRITE_INT") {
 		t.Logf("mixed batch: valid write applied independently (non-atomic)")
@@ -2064,13 +1981,9 @@ func TestIntegrationSumWritePartialFailure(t *testing.T) {
 	_ = conn.WriteToSymbol(context.Background(), symbolName, original)
 }
 
-// ============================================================
 // SumWrite raw debug diagnostic
-// ============================================================
 
-// ============================================================
 // SumRead/SumWrite functional verification
-// ============================================================
 
 func TestIntegrationSumWriteVerifyData(t *testing.T) {
 	type symbolPair struct {
@@ -2114,9 +2027,8 @@ func TestIntegrationSumWriteVerifyData(t *testing.T) {
 		envVarMap[p.name] = p.envVar
 	}
 
-	// Batch write. This test's whole subject is that SumWrite put the right
-	// bytes on the right symbols, so an item that never got written leaves
-	// nothing to verify.
+	// This test checks SumWrite put the right bytes on the right symbols, so an unwritten item
+	// leaves nothing to verify.
 	codes, err := conn.WriteMultipleSymbols(context.Background(), writeValues)
 	requireBatchOK(t, "WriteMultipleSymbols", err)
 	for name, code := range codes {
@@ -2221,9 +2133,7 @@ func TestIntegrationSumReadKnownValues(t *testing.T) {
 	}
 }
 
-// ============================================================
 // 64-bit integration tests
-// ============================================================
 
 func TestIntegrationWrite64BitTypes(t *testing.T) {
 	testCases := []struct {
@@ -2247,7 +2157,6 @@ func TestIntegrationWrite64BitTypes(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		tc := tc
 		symbolName := os.Getenv(tc.envVar)
 		if symbolName == "" {
 			t.Logf("skipping %s (env var not set)", tc.envVar)
@@ -2330,9 +2239,7 @@ func TestIntegrationRead64BitCounter(t *testing.T) {
 	t.Logf("ULINT counter: %d -> %d (delta=%d)", n1, n2, n2-n1)
 }
 
-// ============================================================
 // Enum & struct tests
-// ============================================================
 
 func TestIntegrationEnumOnDemandRead(t *testing.T) {
 	// Deliberately do NOT call LoadSymbols — force on-demand resolution
@@ -2482,9 +2389,7 @@ func TestIntegrationStructMultipleEnumChildren(t *testing.T) {
 	}
 }
 
-// ============================================================
 // Transmission mode tests
-// ============================================================
 
 func TestIntegrationNotificationServerCycle(t *testing.T) {
 	conn := setupConnection(t)
@@ -2703,7 +2608,7 @@ done:
 
 	// Cleanup
 	conn.notifications.lock.Lock()
-	var handles []uint32
+	handles := make([]uint32, 0, len(conn.notifications.activeNotifications))
 	for h := range conn.notifications.activeNotifications {
 		handles = append(handles, h)
 	}
@@ -2711,9 +2616,7 @@ done:
 	_, _ = conn.SumDeleteDeviceNotification(context.Background(), handles)
 }
 
-// ============================================================
 // Large batch stress tests
-// ============================================================
 
 func TestIntegrationLargeBatchRead(t *testing.T) {
 	conn := setupConnection(t)
@@ -2738,11 +2641,8 @@ func TestIntegrationLargeBatchRead(t *testing.T) {
 	start := time.Now()
 	values, err := conn.ReadMultipleSymbols(context.Background(), names)
 	elapsed := time.Since(start)
-	// Every name here had its handle acquired successfully above, so a per-item
-	// failure is a defect and this test fails on it. Reported with Errorf rather
-	// than Fatalf so the per-symbol diagnostics below still run: at 50 symbols
-	// the pattern of which ones failed (all of them, the tail of the batch, only
-	// the nested ones) is what tells the operator where to look.
+	// Every handle was acquired above, so a per-item failure is a defect. Errorf, not Fatalf,
+	// so the diagnostics below run: which symbols failed (all, tail, nested) says where to look.
 	if batchErr := asBatchError(err); batchErr != nil {
 		t.Errorf("large batch read: %s", batchFailureReport(batchErr))
 	} else if err != nil {
@@ -2792,7 +2692,7 @@ func TestIntegrationLargeBatchNotification(t *testing.T) {
 	}
 
 	ch := make(chan *Update, 500)
-	var configs []NotificationConfig
+	configs := make([]NotificationConfig, 0, len(names))
 	for _, name := range names {
 		configs = append(configs, NotificationConfig{
 			SymbolName:       name,
@@ -2834,7 +2734,7 @@ done:
 
 	// Bulk cleanup
 	conn.notifications.lock.Lock()
-	var handles []uint32
+	handles := make([]uint32, 0, len(conn.notifications.activeNotifications))
 	for h := range conn.notifications.activeNotifications {
 		handles = append(handles, h)
 	}
@@ -3094,15 +2994,8 @@ func TestIntegrationWSTRING(t *testing.T) {
 		t.Fatalf("ListSymbols failed: %v", err)
 	}
 
-	// Find a WSTRING symbol to write to, preferring one this suite owns.
-	//
-	// Map iteration order is random, so this used to pick a different symbol on
-	// every run — including ones the PLC program writes itself
-	// (PRG_Machine.fbStringCycler.wsValue, GVL_ProcessData.wsStatusMessage,
-	// PRG_Diagnostics.sShadowWstring). Writing to those and reading back races the
-	// running program, which failed ~1 run in 7 and twice looked like a regression
-	// in the library. Prefer the write-test namespace, and pick deterministically
-	// so a failure is reproducible.
+	// Find a WSTRING symbol to write, preferring the write-test namespace and picking
+	// deterministically: PLC-program-written symbols race the read-back and look like regressions.
 	var candidates []string
 	for name, sym := range symbols {
 		if sym.DataType == "WSTRING" {
@@ -3194,12 +3087,8 @@ func TestIntegrationBitSymbol(t *testing.T) {
 	t.Logf("value: %s", val)
 }
 
-// skipIfNoProcessImage skips the test when the PLC reports the process
-// image is unavailable. Two distinct ADS error wordings cover the same
-// "no physical I/O configured" condition:
-//
-//   - "service not supported" → TC3 (0x0701)
-//   - "device is not in a ready state" → TC2 (0x0707)
+// skipIfNoProcessImage skips when the PLC reports no process image (no physical I/O): TC3 says
+// "service not supported" (0x0701), TC2 "device is not in a ready state" (0x0707).
 func skipIfNoProcessImage(t *testing.T, err error) {
 	t.Helper()
 	if err == nil {
@@ -3267,13 +3156,9 @@ func TestIntegrationReadProcessInputBit(t *testing.T) {
 	t.Logf("input bit 0.0 = %v", val)
 }
 
-// TestIntegrationDP3HandleLeak validates R-CACHE-016: eager LoadSymbols after
-// on-demand GetSymbol replaces the table. Open question per spec is whether
-// PLC-side handles acquired during on-demand resolve are released or leaked
-// when the cache is replaced. Approach: run 20 cycles of GetSymbol followed
-// by LoadSymbols, log the handle values, and let the caller inspect for
-// strict monotonic growth (= leak signal). 20 cycles is a balance — enough
-// to expose a per-cycle leak, gentle enough to avoid PLC strain.
+// TestIntegrationDP3HandleLeak validates R-CACHE-016: LoadSymbols after on-demand GetSymbol
+// replaces the table; are PLC handles from the on-demand resolve released or leaked? Runs 20
+// GetSymbol+LoadSymbols cycles and logs handle values; strictly monotonic growth means a leak.
 func TestIntegrationDP3HandleLeak(t *testing.T) {
 	conn := setupConnection(t)
 
@@ -3317,9 +3202,8 @@ func TestIntegrationDP3HandleLeak(t *testing.T) {
 		t.Logf("cycle %2d  handles=%v", s.cycle, s.handles)
 	}
 
-	// Heuristic: if first symbol's handle is strictly monotonic across all
-	// cycles, that is a strong leak signal (PLC handle table never reuses).
-	// If it cycles or stays bounded, the leak is non-existent or tolerable.
+	// A strictly monotonic first-symbol handle across all cycles is a strong leak signal (the
+	// PLC never reuses); cycling or bounded means no leak or a tolerable one.
 	leak := true
 	for i := 1; i < len(samples); i++ {
 		if samples[i].handles[0] <= samples[i-1].handles[0] {
@@ -3334,11 +3218,9 @@ func TestIntegrationDP3HandleLeak(t *testing.T) {
 	}
 }
 
-// TestIntegrationDP3LoadOrderEquivalence validates R-CACHE-015: LoadSymbolList
-// and LoadDataTypes are commutative — calling one then the other yields the
-// same symbol.Children tree as the reverse order. Compares structural fields
-// (Name, DataType, Length) recursively; Value is excluded because live PLC
-// values change between the two connections.
+// TestIntegrationDP3LoadOrderEquivalence validates R-CACHE-015: LoadSymbolList and
+// LoadDataTypes commute; compares Name, DataType, Length recursively (Value excluded: live
+// values change between the two connections).
 func TestIntegrationDP3LoadOrderEquivalence(t *testing.T) {
 	probeSym := os.Getenv("ADS_READ_STRUCT")
 	if probeSym == "" {
@@ -3443,9 +3325,8 @@ var baseNameTypes = map[string]bool{
 	"TIME_OF_DAY": true, "DATE": true, "DT": true, "DATE_AND_TIME": true,
 }
 
-// checkBaseType asserts one symbol's base type. A declared primitive must come
-// back as itself; anything else must resolve only when the caller says a table
-// can answer for it — a struct legitimately has no primitive base type.
+// checkBaseType asserts one symbol's base type. A primitive must come back as itself; others
+// resolve only when the caller says a table can answer (a struct has no primitive base type).
 func checkBaseType(t *testing.T, s SymbolView, path string, requireResolved bool) {
 	t.Helper()
 	got := s.BaseTypeName()

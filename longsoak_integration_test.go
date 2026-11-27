@@ -17,25 +17,10 @@ import (
 	"time"
 )
 
-// Long soak over counters and structs the PLC updates every task cycle, so every
-// sample can be checked: values only rise, steps match the cycle, no tag stalls.
-// Skipped unless ADS_LONGSOAK_MINUTES is set. Environment:
-//
-//	ADS_LONGSOAK_MINUTES     run length per test (required)
-//	ADS_LONGSOAK_N           counters to use (default 1000)
-//	ADS_LONGSOAK_STRUCTS     aSoakStruct elements to use (default 0)
-//	ADS_LONGSOAK_WHOLE       "1" also subscribes or reads the whole aSoakStruct array
-//	ADS_LONGSOAK_BASE        counter array name (default GVL.aSoakCounter, .aSoakCounter on port 801)
-//	ADS_LONGSOAK_CYCLE       notification cycle (default 10ms)
-//	ADS_LONGSOAK_MODE        cycle, onchange, cycle2 or onchange2 (default cycle)
-//	ADS_LONGSOAK_PLC_CYCLE   PLC task cycle that increments the counters (default 1ms)
-//	ADS_LONGSOAK_MAXGAP      longest tolerated silence or standstill per tag (default 2s)
-//	ADS_LONGSOAK_DROP_EVERY  forced connection drop interval in the reconnect test (default 2m)
-//	ADS_LONGSOAK_NOHEARTBEAT "1" runs the session without its notification heartbeat
-//	ADS_LONGSOAK_TASKMONITOR "1" enables WithTaskMonitor(10s)
-//	ADS_LONGSOAK_RECOVERY    "observe" reports dead subscriptions but never re-subscribes
-//	ADS_LONGSOAK_REPORT      progress line interval (default 1m)
-//	ADS_LONGSOAK_PROBE       comma-separated symbols read on every progress line (default first counter)
+// Long soak over counters and structs the PLC updates every task cycle, so each sample can be
+// checked: values only rise, steps match the cycle, no tag stalls. Needs ADS_LONGSOAK_MINUTES.
+
+// All ADS_LONGSOAK_* knobs and defaults are read in soakSetup, soakMode and soakSession.
 
 type soakConfig struct {
 	dur, cycle, plcCycle, maxGap, dropEvery, report time.Duration
@@ -65,6 +50,8 @@ func soakSetup(t *testing.T) soakConfig {
 			t.Fatalf("ADS_LONGSOAK_N=%q", v)
 		}
 	}
+	// maxGap is the longest tolerated silence or standstill per tag; dropEvery is the forced
+	// connection drop interval in the reconnect test.
 	cfg := soakConfig{
 		dur:       time.Duration(m) * time.Minute,
 		cycle:     soakDuration(t, "ADS_LONGSOAK_CYCLE", 10*time.Millisecond),
@@ -88,6 +75,7 @@ func soakSetup(t *testing.T) soakConfig {
 		cfg.names = append(cfg.names, name)
 		cfg.structs[symbolKey(name)] = true
 	}
+	// WHOLE=1 also subscribes or reads the whole aSoakStruct array.
 	if os.Getenv("ADS_LONGSOAK_WHOLE") == "1" {
 		cfg.whole = boundPrefix() + "aSoakStruct"
 		cfg.names = append(cfg.names, cfg.whole)
@@ -155,7 +143,7 @@ type soakStats struct {
 	whole     string
 }
 
-func newSoakStats(cfg soakConfig, cycle, plcCycle time.Duration) *soakStats {
+func newSoakStats(cfg soakConfig, cycle time.Duration, plcCycle time.Duration) *soakStats {
 	names := cfg.names
 	s := &soakStats{tags: make(map[string]*tagStat, len(names)), structs: cfg.structs, whole: symbolKey(cfg.whole)}
 	for _, n := range names {
@@ -168,9 +156,10 @@ func newSoakStats(cfg soakConfig, cycle, plcCycle time.Duration) *soakStats {
 
 // record files one sample: a counter, a struct element or the whole struct
 // array, each reduced to the counter it carries. plcTime is zero for polls.
-func (s *soakStats) record(name, value string, at, plcTime time.Time) {
+func (s *soakStats) record(name string, value string, at time.Time, plcTime time.Time) {
 	key := symbolKey(name)
-	v, ok, torn := int64(0), false, false
+	var v int64
+	var ok, torn bool
 	switch {
 	case key == s.whole && s.whole != "":
 		v, ok, torn = wholeCounter(value)
@@ -232,7 +221,7 @@ func (s *soakStats) record(name, value string, at, plcTime time.Time) {
 
 // structCounter decodes one ST_SoakItem and checks every member against its
 // nCounter; member names are matched case-insensitively (TC2 upper-cases them).
-func structCounter(js string) (n int64, ok, torn bool) {
+func structCounter(js string) (n int64, ok bool, torn bool) {
 	var raw map[string]any
 	if json.Unmarshal([]byte(js), &raw) != nil {
 		return 0, false, false
@@ -240,7 +229,7 @@ func structCounter(js string) (n int64, ok, torn bool) {
 	return soakItem(raw)
 }
 
-func soakItem(raw map[string]any) (n int64, ok, torn bool) {
+func soakItem(raw map[string]any) (n int64, ok bool, torn bool) {
 	m := lowerKeys(raw)
 	c, isNum := m["ncounter"].(float64)
 	if !isNum {
@@ -263,7 +252,7 @@ func soakItem(raw map[string]any) (n int64, ok, torn bool) {
 
 // wholeCounter decodes the whole aSoakStruct array: every element must be
 // consistent and carry the same nCounter, or the sample was taken mid-write.
-func wholeCounter(js string) (n int64, ok, torn bool) {
+func wholeCounter(js string) (n int64, ok bool, torn bool) {
 	var raw map[string]any
 	if json.Unmarshal([]byte(js), &raw) != nil || len(raw) == 0 {
 		return 0, false, false
@@ -409,6 +398,7 @@ func soakSession(t *testing.T) (*Session, *soakWatch) {
 	if os.Getenv("ADS_LONGSOAK_TASKMONITOR") == "1" {
 		opts = append(opts, WithTaskMonitor(10*time.Second))
 	}
+	// observe: report dead subscriptions but never re-subscribe.
 	if os.Getenv("ADS_LONGSOAK_RECOVERY") == "observe" {
 		opts = append(opts, WithHeartbeatRecovery(HeartbeatRecoveryObserve))
 	}
@@ -592,9 +582,7 @@ func TestLongSoak_Reconnect(t *testing.T) {
 		s.mu.Unlock()
 
 		t0 := time.Now()
-		sess.tx.connMu.Lock()
-		sess.tx.connection.Close()
-		sess.tx.connMu.Unlock()
+		sess.client.Load().closeConn()
 		waitForReconnect(t, sess, 60*time.Second)
 		lagging := soakAwaitResume(s, before, 30*time.Second)
 		resumes = append(resumes, time.Since(t0))

@@ -16,7 +16,7 @@ import (
 
 // dtEntry builds one datatype entry as 0xF00E and 0xF011 return it: header,
 // NUL-terminated name, type and comment, then array bounds or member entries.
-func dtEntry(name, typ string, size, offs uint32, adst ADSDataType, arr []datatypeArrayInfo, subs ...[]byte) []byte {
+func dtEntry(name string, typ string, size uint32, offs uint32, adst ADSDataType, arr []datatypeArrayInfo, subs ...[]byte) []byte {
 	var tail bytes.Buffer
 	tail.WriteString(name)
 	tail.WriteByte(0)
@@ -162,7 +162,7 @@ func (f *fakeTypePLC) infoAnswer(name string) (ReturnCode, []byte) {
 	return ReturnCodeNoErrors, buildSymbolInfoPayload(name, s.typ, "", 0x4040, s.offset, s.size, s.adst, 0)
 }
 
-func (f *fakeTypePLC) addSym(name, typ string, size, offset uint32, adst ADSDataType) {
+func (f *fakeTypePLC) addSym(name string, typ string, size uint32, offset uint32, adst ADSDataType) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.syms[strings.ToLower(name)] = &fakeTypeSym{typ: typ, size: size, offset: offset, adst: adst, handle: 0x3000 + uint32(len(f.syms))}
@@ -193,7 +193,7 @@ func (f *fakeTypePLC) motorTypes() {
 }
 
 // putMotor writes one ST_Motor image at off.
-func (f *fakeTypePLC) putMotor(off uint32, on bool, state int16, count, nVal int32, fVal float32) {
+func (f *fakeTypePLC) putMotor(off uint32, on bool, state int16, count int32, nVal int32, fVal float32) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	m := f.memory[off:]
@@ -215,7 +215,7 @@ func decodeJSON(t *testing.T, s string) map[string]any {
 	return m
 }
 
-func checkMotor(t *testing.T, name string, m map[string]any, on bool, state, count, nVal float64, fVal float64) {
+func checkMotor(t *testing.T, name string, m map[string]any, on bool, state float64, count float64, nVal float64, fVal float64) {
 	t.Helper()
 	inner, _ := m["stInner"].(map[string]any)
 	if m["bOn"] != on || m["eState"] != state || m["nCount"] != count || inner == nil || inner["nVal"] != nVal || inner["fVal"] != fVal {
@@ -382,8 +382,8 @@ func TestOnDemandTypes_NotUsedWhenTableLoaded(t *testing.T) {
 func TestOnDemandTypes_ClearedOnReloadInListMode(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-	srv.onRead(GroupSymbolUploadInfo2, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, make([]byte, 24) })
-	srv.onRead(GroupSymbolUpload, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
+	srv.onRead(GroupSymbolUploadInfo2, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, make([]byte, 24) })
+	srv.onRead(GroupSymbolUpload, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
 	sess, _ := newWiredTestSession(t, srv)
 	sess.cache.lock.Lock()
 	sess.cache.symbolListLoaded = true
@@ -391,7 +391,7 @@ func TestOnDemandTypes_ClearedOnReloadInListMode(t *testing.T) {
 	sess.cache.missingTypes = map[string]bool{"ST_Gone": true}
 	sess.cache.lock.Unlock()
 
-	if err := sess.reloadSymbols(); err != nil {
+	if err := sess.reloadSymbols(context.Background()); err != nil {
 		t.Fatalf("reloadSymbols: %v", err)
 	}
 	sess.cache.lock.Lock()

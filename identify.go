@@ -4,46 +4,33 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"time"
 )
 
-// Target discovery over the AMS router's identify service: UDP 48899, the same
-// framing as route registration with service id 1 instead of 6.
-//
-// A wrong NetID is the most common ADS misconfiguration and looks nothing like
-// one -- the router accepts the socket and silently drops every request. This
-// asks the router for its own. Read-only, needs no route or credentials, and
-// answers before any route exists, so it can bootstrap a connection.
+// Target discovery via the router's identify service: UDP 48899, route-registration framing
+// with service id 1. Read-only, needs no route or credentials; a wrong NetID is silently dropped.
 const (
 	routeServiceIdentify = 1
 
-	// Response tags. Tag 5 is the computer name in both directions (see
-	// tagComputerName, used when registering a route). Tag 3 carries the
-	// TwinCAT version. Tag 4 holds a system-info blob whose layout differs per
-	// platform — surfaced raw in RemoteIdentity.Tags rather than guessed at.
+	// Response tags: 5 is the computer name (see tagComputerName), 3 the TwinCAT version;
+	// tag 4 is a per-platform system-info blob, surfaced raw in RemoteIdentity.Tags.
 	tagSystemVersion uint16 = 3
 
 	// identifyTimeout is the total budget for a probe, retransmits included.
 	identifyTimeout = 3 * time.Second
-	// identifyAttempts is how many times the request is sent inside that budget.
-	// UDP has no delivery guarantee and this runs on plant networks: a single
-	// dropped datagram was observed failing NewSession outright, which is a poor
-	// trade for one lost packet.
+	// identifyAttempts is the number of sends inside that budget; UDP can drop a datagram.
 	identifyAttempts = 3
-	// identifyReadBuf is a full UDP datagram. Sized so a legitimate response can
-	// never be silently truncated and then reported as a malformed one.
+	// identifyReadBuf is a full UDP datagram: a response is never truncated into a malformed one.
 	identifyReadBuf = 64 * 1024
 )
 
-// RemoteIdentity is what an AMS router reports about ITSELF, from IdentifyRemote.
-//
-// Read AMS carefully: it identifies the router answering at that IP, not the PLC
-// behind it. On a CX the two are the same device; on an engineering PC or gateway
-// the PLC you want is an entry in its route table. Nothing in the response
-// distinguishes the cases, and NetIDs are not derived from the IP.
+// RemoteIdentity is what an AMS router reports about ITSELF. AMS names the router at that IP,
+// not the PLC behind it (same device on a CX, a route-table entry on a PC or gateway); nothing
+// in the response tells which, and NetIDs are not derived from the IP.
 type RemoteIdentity struct {
 	// AMS is the router's own address. The port is the router's (10000), NOT a
 	// PLC runtime port — see RuntimePort.
@@ -56,10 +43,8 @@ type RemoteIdentity struct {
 	Major uint8
 	Minor uint8
 	Build uint16
-	// Tags is every tag exactly as received, keyed by Beckhoff tag id,
-	// including the ones this package does not interpret. Present so callers
-	// can inspect platform details (tag 4 embeds "TC/RTOS" on that platform)
-	// without this package pretending to decode a layout it has not verified.
+	// Tags is every tag as received, keyed by Beckhoff tag id, including uninterpreted ones
+	// (tag 4 embeds "TC/RTOS" on that platform).
 	Tags map[uint16][]byte
 }
 
@@ -68,14 +53,9 @@ func (id RemoteIdentity) Version() string {
 	return fmt.Sprintf("%d.%d.%d", id.Major, id.Minor, id.Build)
 }
 
-// RuntimePort returns the conventional AMS port of the FIRST PLC runtime for
-// the reported TwinCAT major version: PortR0PlcRts1 (801) on TwinCAT 2,
-// PortR0PlcTc3 (851) otherwise.
-//
-// This is a convention, not a discovered value — the identify service reports
-// the router's own port and never a runtime port. A TwinCAT 2 project with
-// several runtimes uses 811, 821, 831; a TwinCAT 3 one uses 852, 853, … and a
-// caller targeting any of those must say so explicitly.
+// RuntimePort returns the conventional port of the FIRST PLC runtime: PortR0PlcRts1 (801)
+// on TwinCAT 2, PortR0PlcTc3 (851) otherwise. A convention, not discovered: further runtimes
+// are 811, 821, 831 (TC2) or 852, 853, ... (TC3) and must be named explicitly.
 func (id RemoteIdentity) RuntimePort() uint16 {
 	if id.Major == 2 {
 		return uint16(PortR0PlcRts1)
@@ -85,7 +65,7 @@ func (id RemoteIdentity) RuntimePort() uint16 {
 
 // IdentifyRemote asks the device at host for its own NetID and system details.
 // host may carry a port for NAT forwarding; bare hosts use the protocol's UDP
-// port. Read-only, honouring ctx's deadline if sooner than the default 3s. The
+// port. Read-only, honoring ctx's deadline if sooner than the default 3s. The
 // answer describes the ROUTER, which is the PLC only when they are one device.
 func IdentifyRemote(ctx context.Context, host string) (RemoteIdentity, error) {
 	return IdentifyRemoteWithLogger(ctx, getDefaultLogger(), host)
@@ -100,14 +80,8 @@ func IdentifyRemoteWithLogger(ctx context.Context, logger *slog.Logger, host str
 	return identifyRemoteFrom(ctx, logger, nil, h, port)
 }
 
-// identifyRemoteFrom is IdentifyRemoteWithLogger with an explicit local source
-// IP, so a session that pins its outbound interface probes over the same one.
-// Otherwise discovery and verification can traverse a different NIC than the
-// ADS traffic they are meant to describe. localIP nil keeps OS-default routing.
-// port is the router's UDP port to probe: routePort unless the session was given
-// AMSEndpoint.RouterPort (a NAT-forwarded PLC) or the caller embedded one in the
-// host string. Being a parameter also lets tests run a stub responder on an
-// ephemeral port instead of needing the protocol's fixed port to be free.
+// identifyRemoteFrom is IdentifyRemoteWithLogger with an explicit local source IP (nil = OS)
+// and router UDP port (routePort unless NAT-forwarded; a parameter so tests can use a stub).
 func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP, host string, port int) (id RemoteIdentity, err error) {
 	defer func() {
 		if err != nil {
@@ -118,15 +92,14 @@ func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP
 		logger = getDefaultLogger()
 	}
 	if host == "" {
-		return RemoteIdentity{}, fmt.Errorf("identify: host must be set")
+		return RemoteIdentity{}, errors.New("identify: host must be set")
 	}
-	if err := ctx.Err(); err != nil {
-		return RemoteIdentity{}, fmt.Errorf("identify %s: %w", host, err)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return RemoteIdentity{}, fmt.Errorf("identify %s: %w", host, ctxErr)
 	}
 
-	// Resolve through a ctx-aware resolver: net.ResolveUDPAddr ignores the
-	// context, so a hostname could block on the system resolver well past the
-	// caller's deadline — inside NewSession, which advertises a few milliseconds.
+	// ctx-aware resolver: net.ResolveUDPAddr ignores ctx and could block past the
+	// caller's deadline.
 	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return RemoteIdentity{}, fmt.Errorf("identify %s: resolve: %w", host, err)
@@ -166,11 +139,8 @@ func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP
 	packet := buildIdentifyPacket(invokeID)
 	respBuf := make([]byte, identifyReadBuf)
 
-	// Retransmit the same request — same invokeID, so a late reply to an earlier
-	// attempt still matches — and within each attempt keep reading until the
-	// window closes, discarding datagrams that are not ours. Port 48899 also
-	// carries route registration, so a stray or late reply from the same host
-	// must not consume our only read.
+	// Retransmit with the same invokeID (a late reply still matches); within each attempt keep
+	// reading, skipping foreign datagrams: port 48899 also carries route registration.
 	var lastErr error
 	for attempt := 1; attempt <= identifyAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
@@ -226,10 +196,8 @@ func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP
 	return RemoteIdentity{}, fmt.Errorf("identify %s: no answer after %d attempts: %w", host, identifyAttempts, lastErr)
 }
 
-// identifyResponseIsOurs reports whether a datagram is the answer to our
-// request, checking only the header fields that identify it. Anything else on
-// this port belongs to someone else and must be skipped rather than treated as
-// a malformed reply.
+// identifyResponseIsOurs checks only the identifying header fields; anything else on this
+// port is someone else's and is skipped, not treated as malformed.
 func identifyResponseIsOurs(data []byte, invokeID uint32) bool {
 	if len(data) < 24 {
 		return false
@@ -239,10 +207,8 @@ func identifyResponseIsOurs(data []byte, invokeID uint32) bool {
 		binary.LittleEndian.Uint32(data[8:]) == (0x80000000|routeServiceIdentify)
 }
 
-// buildIdentifyPacket builds the 24-byte, tag-less identify request. The source
-// AmsAddr is left zero: every TwinCAT version tested answers regardless, so
-// discovery does not need to know the local NetID — which matters, because the
-// local NetID is often derived from a connection that does not exist yet.
+// buildIdentifyPacket builds the 24-byte, tag-less identify request. The source AmsAddr is
+// zero: TwinCAT answers anyway, and the local NetID may not be known yet.
 func buildIdentifyPacket(invokeID uint32) []byte {
 	packet := make([]byte, 24)
 	binary.LittleEndian.PutUint32(packet[0:], routeCookie)
@@ -253,11 +219,8 @@ func buildIdentifyPacket(invokeID uint32) []byte {
 	return packet
 }
 
-// parseIdentifyResponse decodes an identify response.
-// Layout: cookie(4) + invokeID(4) + serviceId(4) + AmsAddr(8) + tagCount(4) + tags,
-// where each tag is id(2) + length(2) + data. Unlike a route response, the
-// AmsAddr here is the REMOTE's own address rather than an echo of ours — that
-// is the whole point of the service.
+// parseIdentifyResponse decodes: cookie(4) invokeID(4) serviceId(4) AmsAddr(8) tagCount(4)
+// tags, each id(2) length(2) data. The AmsAddr is the REMOTE's own, not an echo of ours.
 func parseIdentifyResponse(data []byte, expectedInvokeID uint32) (RemoteIdentity, error) {
 	if len(data) < 24 {
 		return RemoteIdentity{}, fmt.Errorf("identify response too short: %d bytes", len(data))
@@ -276,7 +239,7 @@ func parseIdentifyResponse(data []byte, expectedInvokeID uint32) (RemoteIdentity
 	copy(id.AMS.NetID[:], data[12:18])
 	id.AMS.Port = binary.LittleEndian.Uint16(data[18:20])
 	if id.AMS.NetID == [6]byte{} {
-		return RemoteIdentity{}, fmt.Errorf("identify response reported a zero NetID")
+		return RemoteIdentity{}, errors.New("identify response reported a zero NetID")
 	}
 
 	tagCount := binary.LittleEndian.Uint32(data[20:24])
@@ -308,9 +271,7 @@ func parseIdentifyResponse(data []byte, expectedInvokeID uint32) (RemoteIdentity
 	return id, nil
 }
 
-// trimCString cuts a NUL-terminated string at its first NUL. Beckhoff pads
-// name tags with trailing NULs, and keeping them would put them in log output
-// and comparisons.
+// trimCString cuts a string at its first NUL; Beckhoff pads name tags with NULs.
 func trimCString(b []byte) string {
 	for i, c := range b {
 		if c == 0 {

@@ -15,17 +15,15 @@ import (
 )
 
 // Hardware tests for batched handle acquisition (0xF082).
-//
-//	ADS_BATCH_BASE      "@loaded" takes every loaded leaf symbol the PLC resolves
-//	                    by name. Otherwise comma-separated name patterns; "%d" is
-//	                    the element index, a pattern without one gets "[%d]" appended.
-//	ADS_BATCH_ARRAY_LEN elements per pattern (default 100)
-//	ADS_BATCH_N         names for the large batch and cold read (default 1000)
-//	ADS_BATCH_NOTIF_N   names to subscribe (default 50; keep low on TC2, see router budget)
-//	ADS_BATCH_SIZE_MAX  largest single request the size probe sends (default 65536 bytes)
-//
-// Connection settings are the usual ADS_PLC_IP / ADS_TARGET_AMS / ADS_TARGET_PORT;
-// the write test uses the ADS_WRITE_* variables.
+
+// ADS_BATCH_BASE: "@loaded" = every loaded leaf symbol the PLC resolves by name; else
+// comma-separated patterns, "%d" = element index ("[%d]" appended if absent).
+
+// ADS_BATCH_ARRAY_LEN, _N, _NOTIF_N, _SIZE_MAX size the runs (defaults 100, 1000, 50, 65536
+// bytes); keep NOTIF_N low on TC2 (router budget).
+
+// Connection: ADS_PLC_IP / ADS_TARGET_AMS / ADS_TARGET_PORT; the write test uses the ADS_WRITE_*
+// variables.
 
 // hardwareNames returns up to n distinct names. Fewer than asked is logged, not
 // fatal: a small PLC still exercises the path, only the timing bounds need volume.
@@ -284,7 +282,7 @@ func TestHardwareHandleBatch_RequestSizeLimit(t *testing.T) {
 		for i := range batch {
 			batch[i] = names[0]
 		}
-		writeData, readLen := encodeHandleBatch(batch)
+		writeData, readLen := encodeSumRW(handleRequests(batch))
 		resp, err := c.WriteRead(ctx, uint32(GroupSumupReadWrite), uint32(k), readLen, writeData)
 		if err != nil {
 			t.Logf("SIZE request=%d B (%d names) REFUSED: %v", len(writeData), k, err)
@@ -542,9 +540,7 @@ func TestHardwareResubscribeAfterReconnect_Batched(t *testing.T) {
 	for len(ch) > 0 {
 		<-ch
 	}
-	sess.tx.connMu.Lock()
-	sess.tx.connection.Close()
-	sess.tx.connMu.Unlock()
+	sess.client.Load().closeConn()
 	t0 := time.Now()
 	waitForReconnect(t, sess, 30*time.Second)
 	awaitSamples(t, ch, names, "post-reconnect")
@@ -689,9 +685,7 @@ func TestHardwareResolveUnknown_Reconnect(t *testing.T) {
 	if _, err := sess.ReadMultipleSymbols(ctx, names); err != nil {
 		t.Fatalf("first read: %v", err)
 	}
-	sess.tx.connMu.Lock()
-	sess.tx.connection.Close()
-	sess.tx.connMu.Unlock()
+	sess.client.Load().closeConn()
 	t0 := time.Now()
 	waitForReconnect(t, sess, 30*time.Second)
 	vals, err := sess.ReadMultipleSymbols(ctx, names)

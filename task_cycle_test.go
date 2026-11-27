@@ -37,7 +37,7 @@ func fakeTaskTable(srv *scriptableServer) *atomic.Int32 {
 		f := fields[field]
 		return buildSymbolInfoPayload(name, "UDINT", "", group, f.offset, f.size, ADSTUint32, 0)
 	})
-	srv.onRead(group, func(_, offset, length uint32) (ReturnCode, []byte) {
+	srv.onRead(group, func(_ uint32, offset uint32, length uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, memory[offset : offset+length]
 	})
 	return &lookups

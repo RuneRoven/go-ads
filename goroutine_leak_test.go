@@ -97,7 +97,7 @@ func newLeakTestPLC(srv *scriptableServer) *leakTestPLC {
 	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
 		return buildSumDeleteNotifPayload(make([]ReturnCode, len(req)/4))
 	})
-	srv.onRead(GroupSymbolVersion, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{9}
 	})
 	return p
@@ -129,7 +129,7 @@ func TestGoroutines_SessionLifecycleUnderLoadLeavesNone(t *testing.T) {
 			sess := newDialableTestSession(t, srv.host, srv.port, 5)
 			sess.heartbeatInterval = 100 * time.Millisecond
 			sess.taskMonitorInterval = 100 * time.Millisecond
-			sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+			sess.lifecycle.state.set(SessionStateDisconnected)
 			if err := sess.Reconnect(context.Background()); err != nil {
 				t.Fatalf("initial reconnect: %v", err)
 			}
@@ -182,7 +182,7 @@ func TestGoroutines_SessionLifecycleUnderLoadLeavesNone(t *testing.T) {
 
 			for i := 0; i < 5; i++ {
 				time.Sleep(150 * time.Millisecond)
-				sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+				sess.lifecycle.state.set(SessionStateDisconnected)
 				if err := sess.Reconnect(context.Background()); err != nil {
 					t.Fatalf("reconnect %d: %v", i+1, err)
 				}
@@ -250,7 +250,7 @@ func TestHeartbeat_WatcherSurvivesTransportEscalation(t *testing.T) {
 	sess.logger = slog.New(logs) // before the reconnect starts the shell, which logs
 	sess.heartbeatInterval = 100 * time.Millisecond
 	sess.lifecycle.autoReconnect = true // as NewSession sets it
-	sess.lifecycle.state.transitionTo(SessionStateDisconnected)
+	sess.lifecycle.state.set(SessionStateDisconnected)
 	if err := sess.Reconnect(context.Background()); err != nil {
 		t.Fatalf("initial reconnect: %v", err)
 	}

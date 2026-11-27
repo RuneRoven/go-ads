@@ -10,9 +10,8 @@ import (
 	"time"
 )
 
-// livePLC is a fake PLC that keeps delivering: every live notification handle,
-// the heartbeat's included, gets a sample every sampleEvery until it is deleted
-// or the PLC drops it. Run it inside a synctest bubble: the ticker is fake time.
+// livePLC is a fake PLC that keeps delivering: every live handle, the heartbeat's included, gets
+// a sample every sampleEvery until deleted or dropped. Run in a synctest bubble.
 type livePLC struct {
 	srv  *scriptableServer
 	sym  *fakeHandlePLC
@@ -201,7 +200,7 @@ func contractSession(t *testing.T, names []string, opts ...SessionOption) contra
 	handles := make([]uint32, len(res))
 	for i, r := range res {
 		if r.Skipped != nil || r.Error != ReturnCodeNoErrors {
-			t.Fatalf("subscribe %s: skipped=%v code=%v", names[i], r.Skipped, r.Error)
+			t.Fatalf("subscribe %s: skipped=%v code=%v", cfgs[i].SymbolName, r.Skipped, r.Error)
 		}
 		handles[i] = r.Handle
 	}

@@ -13,10 +13,12 @@ import (
 )
 
 // Needs on the PLC (GVL on TC3, global list on TC2), static values:
-//
 //	aNegBound : ARRAY[-2..2] OF DINT       := -200, -100, 0, 100, 200
+
 //	aMultiDim : ARRAY[0..1, 0..2] OF INT   := 11, 12, 13, 21, 22, 23
 //	aNegMulti : ARRAY[-1..0, 1..2] OF INT  := -11, -12, 1, 2
+
+// boundPrefix returns the symbol prefix: "." on port 801 (TC2), else "GVL.".
 func boundPrefix() string {
 	if os.Getenv("ADS_TARGET_PORT") == "801" {
 		return "."

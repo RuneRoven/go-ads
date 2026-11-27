@@ -11,22 +11,15 @@ import (
 	"time"
 )
 
-// notification_scale_integration_test.go — batch-notification scale test on
-// real hardware.
-//
-// The existing hardware notification tests subscribe 3 symbols one at a time,
-// which is why the v2.2.0 subscribe-race regression shipped unnoticed: it only
-// bites on the BATCH path (AddSymbolNotifications), on a PLC that answers
-// 0x0701 to the sum command so the batch degrades to one Add per symbol, and
-// only once the batch runs longer than the race window. Measured on TC2 before
-// the fix: 3→3, 10→10, 11→11, 12→10, 40→10 tags delivered.
-//
-// Run against TwinCAT 2 (the sum-unsupported case) with:
-//
-//	set -a && . ./.env.integration.70 && set +a && \
-//	  go test -v -tags integration -timeout 10m -run TestIntegrationNotificationBatchScale .
-//
-// ADS_NOTIF_SCALE overrides the symbol count (default 40).
+// notification_scale_integration_test.go — batch-notification scale test on real hardware.
+
+// Tests with 3 symbols miss the BATCH path (AddSymbolNotifications): a PLC answering 0x0701 to
+// the sum command degrades it to one Add per symbol; only a long batch outruns the race window.
+
+// Run against TwinCAT 2 (the sum-unsupported case); ADS_NOTIF_SCALE overrides the symbol count
+// (default 40):
+
+//	go test -v -tags integration -timeout 10m -run TestIntegrationNotificationBatchScale .
 
 // TestIntegrationNotificationBatchScale batch-subscribes N symbols and
 // requires every one of them to deliver at least one sample. A handle reaped
@@ -95,9 +88,8 @@ func TestIntegrationNotificationBatchScale(t *testing.T) {
 	}
 	t.Logf("subscribed %d/%d symbols", len(subscribed), len(configs))
 
-	// TransModeServerOnChange delivers a first sample at subscribe even for a
-	// constant, so every subscribed symbol must report inside this window
-	// regardless of whether its value moves.
+	// TransModeServerOnChange delivers a first sample at subscribe even for a constant, so every
+	// symbol must report inside this window whether or not its value moves.
 	const collectFor = 15 * time.Second
 	seen := make(map[string]string, len(subscribed))
 	deadline := time.After(collectFor)

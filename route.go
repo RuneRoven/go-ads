@@ -27,20 +27,14 @@ const (
 	tagResponseError uint16 = 1
 )
 
-// splitHostRouterPort accepts a bare host or host:port and returns the host plus
-// the router UDP port. A PLC behind NAT answers on a forwarded port derivable from
-// nothing else, and these standalone helpers take no port argument.
-//
-// A present-but-unusable port is an error, not a fallback: folding it back into
-// the hostname turned a typo into a resolution failure for an address nobody
-// typed, and defaulting to 48899 can reach a different device entirely.
+// splitHostRouterPort splits host[:port] into host and router UDP port (NAT-forwarded).
+// A present-but-unusable port is an error: defaulting to 48899 can reach another device.
 func splitHostRouterPort(host string) (string, int, error) {
 	h, portStr, err := net.SplitHostPort(host)
 	if err != nil {
-		// No port in there at all (a bare host, or a bare IPv6 literal): use the
-		// protocol's own port. A genuinely malformed host is diagnosed by the
-		// resolver, which can say more about it than this can.
-		return host, routePort, nil
+		// No port (bare host or IPv6 literal): use the protocol port.
+		// A malformed host is diagnosed by the resolver.
+		return host, routePort, nil //nolint:nilerr // no port is not an error here
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil {
@@ -52,13 +46,10 @@ func splitHostRouterPort(host string) (string, int, error) {
 	return h, port, nil
 }
 
-// AddRemoteRoute registers a route on the PLC over UDP 48899, telling it how to
-// reach this client's NetID. remoteHost may carry the router's UDP port
-// ("10.0.0.5:6499") when the PLC is behind NAT; computerName is the address the
-// PLC should dial back.
+// AddRemoteRoute registers this client's NetID as a route on the PLC over UDP 48899.
+// remoteHost may carry the router port ("host:6499") behind NAT; computerName is the dial-back.
 //
-// Security: Beckhoff's protocol sends credentials in cleartext and offers no
-// encrypted alternative. Trusted networks only.
+// Security: credentials travel in cleartext, no encrypted alternative. Trusted networks only.
 func AddRemoteRoute(remoteHost string, localNetID [6]byte, routeName string, computerName string, username string, password string) error {
 	return AddRemoteRouteWithLogger(getDefaultLogger(), remoteHost, localNetID, routeName, computerName, username, password)
 }
@@ -72,11 +63,8 @@ func AddRemoteRouteWithLogger(logger *slog.Logger, remoteHost string, localNetID
 	return addRemoteRouteFrom(logger, nil, host, port, localNetID, routeName, computerName, username, password)
 }
 
-// addRemoteRouteFrom is AddRemoteRouteWithLogger with an explicit UDP source IP.
-// Matters on a multi-homed host: TC3 records the route against the UDP SOURCE IP,
-// not the computerName tag, so letting the OS choose registers whichever NIC wins
-// the metric and a session on the other one is reset despite a successful
-// registration. nil keeps OS-default routing.
+// addRemoteRouteFrom is AddRemoteRouteWithLogger with an explicit UDP source IP (nil = OS).
+// TC3 records the route against the UDP source IP, not computerName: pick the right NIC.
 func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, port int, localNetID [6]byte, routeName string, computerName string, username string, password string) (err error) {
 	defer func() {
 		if err != nil {
@@ -110,28 +98,19 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 	}
 	defer func() { _ = conn.Close() }()
 
-	// generate random invokeID via crypto/rand for response-echo
-	// validation in parseRouteResponse. Defends against UDP spoofing on the
-	// local network — an attacker would need to predict the random per-call
-	// value to inject a fake "success" response.
+	// Random invokeID, echo-checked in parseRouteResponse: a spoofer must guess it
+	// to fake a success.
 	var invokeIDBuf [4]byte
-	if _, err := cryptorand.Read(invokeIDBuf[:]); err != nil {
-		return fmt.Errorf("generate invokeID: %w", err)
+	if _, randErr := cryptorand.Read(invokeIDBuf[:]); randErr != nil {
+		return fmt.Errorf("generate invokeID: %w", randErr)
 	}
 	invokeID := binary.LittleEndian.Uint32(invokeIDBuf[:])
 
 	// Build the route request packet
 	packet := buildRoutePacket(localNetID, routeName, computerName, username, password, invokeID)
 
-	// Retransmit, like identify does, and for the measured reason: a single dropped
-	// datagram was seen failing NewSession outright, and this runs on the same plant
-	// networks over the same shared port 48899. Registration is the costlier failure
-	// of the two, because Connect aborts on it.
-	//
-	// Same invokeID across attempts, so a late answer to an earlier one still counts;
-	// and unrelated datagrams on the shared port are skipped rather than parsed,
-	// which previously turned somebody else's identify reply into a registration
-	// failure.
+	// Retransmit like identify: one dropped UDP datagram must not abort Connect.
+	// Same invokeID each attempt, so a late answer counts; foreign datagrams on 48899 are skipped.
 	respBuf := make([]byte, 2048)
 	deadline := time.Now().Add(routeRegisterTotalBudget)
 	var lastErr error
@@ -155,10 +134,8 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 			if rerr != nil {
 				lastErr = rerr
 				if !errors.Is(rerr, os.ErrDeadlineExceeded) {
-					// Not the window closing. On a connected UDP socket an ICMP
-					// port-unreachable arrives as an immediate error, so retransmitting
-					// would fire all three attempts in milliseconds and report a
-					// timeout for what is really "nothing is listening there".
+					// Not a timeout: ICMP port-unreachable surfaces as an immediate error;
+					// retransmitting would burn all attempts and misreport it as a timeout.
 					return fmt.Errorf("route registration: %w", rerr)
 				}
 				break // window expired: retransmit
@@ -167,9 +144,7 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 				return fmt.Errorf("route response of %d bytes filled the read buffer", n)
 			}
 			if !routeResponseIsOurs(respBuf[:n], invokeID) {
-				// Not an answer to this request: keep reading inside the window.
-				// Rare on a connected socket, which only receives from the address we
-				// dialled, but a late duplicate of an earlier attempt lands here.
+				// Not our answer (e.g. a late duplicate): keep reading inside the window.
 				logger.Debug("route registration: ignoring a datagram that is not our answer",
 					"bytes", n)
 				continue
@@ -181,14 +156,13 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 				}
 				return nil
 			}
-			// Ours, and it says no. Retransmitting cannot change that answer, and
-			// doing so put the route password on the wire twice more and made the
-			// caller wait out the whole budget for a verdict already in hand.
+			// Ours and refused: no retransmit, it cannot change the verdict and
+			// would resend the password.
 			return perr
 		}
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("no answer")
+		lastErr = errors.New("no answer")
 	}
 	return fmt.Errorf("route registration got no usable answer in %v over %d attempts: %w",
 		routeRegisterTotalBudget, routeRegisterAttempts, lastErr)
@@ -196,20 +170,13 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 
 const (
 	// routeRegisterAttempts / routeRegisterTotalBudget mirror identify's retransmit
-	// policy. UDP on a plant network drops datagrams, and a single loss here used to
-	// fail the whole connect.
+	// policy; UDP on plant networks drops datagrams.
 	routeRegisterAttempts    = 3
 	routeRegisterTotalBudget = 6 * time.Second
 )
 
-// routeResponseIsOurs reports whether a datagram is the answer to OUR registration
-// request, independent of whether that answer is success or refusal.
-//
-// identify.go keeps this split deliberately: ownership is a header question
-// (cookie, invokeID, service id), and only once a datagram is ours does its
-// content decide the outcome. Conflating the two meant a refusal — a wrong
-// password, say — was treated as somebody else's traffic and retransmitted until
-// the budget ran out.
+// routeResponseIsOurs reports whether a datagram answers OUR request, success or refusal.
+// Ownership is a header check (cookie, invokeID, service id); only then does content decide.
 func routeResponseIsOurs(data []byte, invokeID uint32) bool {
 	if len(data) < 12 {
 		return false
@@ -225,10 +192,8 @@ func routeResponseIsOurs(data []byte, invokeID uint32) bool {
 	return service == (0x80000000 | routeServiceAdd)
 }
 
-// buildRoutePacket constructs a UDP route registration packet.
-// invokeID is set by the caller (per ADS InvokeID semantics) to identify the
-// command and validate the response echo. Use a random uint32 from crypto/rand
-// to defend against UDP spoofing on the local network.
+// buildRoutePacket constructs a UDP route registration packet. invokeID should be
+// random (crypto/rand): the response must echo it.
 func buildRoutePacket(localNetID [6]byte, routeName string, computerName string, username string, password string, invokeID uint32) []byte {
 	// Build tags
 	tags := [][]byte{
@@ -245,7 +210,7 @@ func buildRoutePacket(localNetID [6]byte, routeName string, computerName string,
 	}
 
 	// Header: cookie(4) + invokeID(4) + serviceId(4) + AmsAddr(8) + tagCount(4)
-	header := make([]byte, 24)
+	header := make([]byte, 24+len(tagsData))
 	binary.LittleEndian.PutUint32(header[0:], routeCookie)
 	binary.LittleEndian.PutUint32(header[4:], invokeID) // caller-provided random invokeID for echo validation
 	binary.LittleEndian.PutUint32(header[8:], routeServiceAdd)
@@ -253,8 +218,8 @@ func buildRoutePacket(localNetID [6]byte, routeName string, computerName string,
 	copy(header[12:18], localNetID[:])
 	binary.LittleEndian.PutUint16(header[18:], 0)
 	binary.LittleEndian.PutUint32(header[20:], uint32(len(tags)))
-
-	return append(header, tagsData...)
+	copy(header[24:], tagsData)
+	return header
 }
 
 // buildTag creates a single tag: tagID(2) + length(2) + data.
@@ -271,12 +236,8 @@ func appendNull(data []byte) []byte {
 	return append(data, 0)
 }
 
-// parseRouteResponse validates the route registration response.
-// Response format: cookie(4) + invokeID(4) + serviceId(4) + AmsAddr(8) + tagCount(4) + tags...
-//
-// expectedInvokeID is the value the caller provided in the request; the PLC
-// echoes it per ADS InvokeID semantics and we reject mismatches as possible
-// UDP-spoofing attempts.
+// parseRouteResponse validates the response: cookie(4) invokeID(4) serviceId(4) AmsAddr(8)
+// tagCount(4) tags...; an invokeID other than expectedInvokeID is rejected as a spoof.
 func parseRouteResponse(logger *slog.Logger, data []byte, expectedInvokeID uint32) error {
 	logger.Debug("route response raw bytes", hexAttr("response", data), "length", len(data))
 
@@ -289,9 +250,7 @@ func parseRouteResponse(logger *slog.Logger, data []byte, expectedInvokeID uint3
 		return fmt.Errorf("unexpected route response cookie: 0x%08X", cookie)
 	}
 
-	// validate invokeID echo. Defends against UDP spoofing on the local
-	// network — an attacker would need to predict the random per-call invokeID
-	// to inject a fake "success" response.
+	// The echoed invokeID defeats UDP spoofing: a forger must guess the per-call value.
 	gotInvokeID := binary.LittleEndian.Uint32(data[4:])
 	if gotInvokeID != expectedInvokeID {
 		return fmt.Errorf("route response invokeID mismatch: got 0x%08X, expected 0x%08X (possible spoof or PLC misbehavior)", gotInvokeID, expectedInvokeID)
@@ -329,40 +288,26 @@ func parseRouteResponse(logger *slog.Logger, data []byte, expectedInvokeID uint3
 		offset += int(tlen)
 	}
 
-	// No tagResponseError observed. Beckhoff's documented happy-path always
-	// includes the tag (errCode=0 on success). Treating its absence as
-	// success masked real failures where the PLC sent a malformed or truncated
-	// response — caller would observe Connect() succeed and then every
-	// subsequent ADS command fail with ReturnCodeGlobalTargetNotFound.
-	return fmt.Errorf("route registration response had no error tag (response truncated or malformed)")
+	// The success path always carries the tag (errCode=0); absence means a malformed or
+	// truncated reply, and treating it as success hides ReturnCodeGlobalTargetNotFound later.
+	return errors.New("route registration response had no error tag (response truncated or malformed)")
 }
 
-// routeManager holds the credentials and policy state used for AMS route
-// registration. The caller's WithRoute(name, user, password) option populates
-// these fields; Connect/Reconnect read them when probing the PLC's route
-// table and registering if needed.
-//
-// name/username/password/forceRouteRegistration are write-once at construction
-// (via WithRoute). routeProbeFailures is read+written from both Connect (caller
-// goroutine) and Reconnect (lifecycle goroutine) - atomic.Int32 makes that
-// race-free without imposing a lock on the hot reconnect path.
+// routeManager holds AMS route registration credentials and policy (set by WithRoute).
+// Fields are write-once, except routeProbeFailures: atomic, shared by Connect and Reconnect.
 type routeManager struct {
 	name                   string
 	username               string
 	password               secret
 	forceRouteRegistration bool
-	// activationTimeout caps the post-registration wait for the PLC's router
-	// to start serving the new route. 0 means use defaultRouteActivationTimeout;
-	// set via WithRouteActivationTimeout.
+	// activationTimeout caps the wait for the router to serve the new route;
+	// 0 means defaultRouteActivationTimeout.
 	activationTimeout  time.Duration
 	skipRegistration   bool // set via WithSkipRouteRegistration — caller manages routes externally
 	routeProbeFailures atomic.Int32
 
-	// registered stops a reconnect storm re-registering the route over and over.
-	// Not absolute: re-registering the CORRECT route is the documented recovery for
-	// a muted router, since TC3 keys its table by address and the right NetID
-	// rebinds it. Cleared whenever the session concludes the PLC stopped answering,
-	// permitting one healing registration per cooldown cycle.
+	// registered stops reconnects re-registering endlessly. Cleared when the PLC stops
+	// answering: re-registering the right NetID rebinds TC3's address-keyed table (once per cooldown).
 	registered atomic.Bool
 }
 
@@ -383,9 +328,8 @@ func (r *routeManager) allowHealingRegistration() {
 	r.registered.Store(false)
 }
 
-// shouldSkip reports whether route registration must be bypassed entirely.
-// True when no route name was configured (default) or when the caller
-// explicitly opted out via WithSkipRouteRegistration.
+// shouldSkip reports whether registration is bypassed: no route name, or
+// WithSkipRouteRegistration.
 func (r *routeManager) shouldSkip() bool {
 	return r.skipRegistration || r.name == ""
 }

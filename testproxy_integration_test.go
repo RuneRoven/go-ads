@@ -3,45 +3,37 @@
 package ads
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// testproxy_integration_test.go — a loopback TCP proxy in front of a real PLC, so
-// link faults become method calls instead of someone walking to the rack.
-//
-// Why bother when a stub server can also close a socket: the stub is not a PLC.
-// It has no notification table that survives the outage, no route entry, no
-// symbol version, and no opinion about a client that reconnects with the same
-// source NetID inside the route-idle timeout. Those are exactly the things the
-// recovery paths interact with, and they are where the last three real bugs lived.
-// With the proxy the PLC stays completely untouched — only the wire between us
-// dies — which is the one scenario a power cycle cannot produce.
-//
-// The session must reach the PLC over TCP only: no WithRoute (route registration
-// is UDP straight to sess.ip, which would be the proxy) and TargetCheckOff (the
-// identify probe likewise). Both are safe here because the route for this host's
-// NetID already exists on the lab PLCs, and the outbound connection still leaves
-// from this machine, so the PLC sees the source IP its route entry names.
+// testproxy_integration_test.go — a loopback TCP proxy in front of a real PLC, so link faults
+// become method calls.
+
+// Unlike a stub, the PLC keeps its notification table, route entry and symbol version across the
+// outage; only the wire dies, which a power cycle cannot produce.
+
+// TCP only: no WithRoute (route registration is UDP to sess.ip, the proxy) and TargetCheckOff
+// (identify likewise); safe as the host's route already exists.
 
 type linkState int32
 
 const (
 	// linkUp forwards normally.
 	linkUp linkState = iota
-	// linkBlackhole holds sockets open and stops moving bytes in either
-	// direction, and accepts new connections without dialing the PLC. This is
-	// what an unplugged cable looks like from the client: requests time out
-	// rather than being refused, and a redial hangs instead of failing fast.
+	// linkBlackhole holds sockets open, moves no bytes and accepts new connections without dialing
+	// the PLC: an unplugged cable, so requests time out and a redial hangs.
 	linkBlackhole
-	// linkCut closes live connections and immediately closes anything new. The
-	// client sees EOF now rather than a timeout later — a switch dropping the
-	// port, or the PLC's stack resetting.
+	// linkCut closes live connections and any new one at once: the client sees EOF now, like a
+	// switch dropping the port or the PLC stack resetting.
 	linkCut
 )
 
@@ -57,12 +49,14 @@ type tcpProxy struct {
 	accepted atomic.Int64
 	toPLC    atomic.Int64
 	toClient atomic.Int64
+	active   atomic.Int32 // connections being served
 }
 
 // startTCPProxy listens on loopback and forwards to target ("host:port").
 func startTCPProxy(t *testing.T, target string) *tcpProxy {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("proxy listen: %v", err)
 	}
@@ -108,9 +102,8 @@ func (p *tcpProxy) cut() {
 	p.t.Logf("[proxy] link cut (%d connection(s) closed)", n)
 }
 
-// restore puts the link back. Existing connections are not resurrected — a real
-// link coming back does not revive a dead TCP session either, which is the point:
-// the library has to redial.
+// restore puts the link back. Existing connections stay dead, as with a real cable, so the
+// library has to redial.
 func (p *tcpProxy) restore() {
 	p.state.Store(int32(linkUp))
 	p.connMu.Lock()
@@ -122,7 +115,7 @@ func (p *tcpProxy) restore() {
 	p.t.Logf("[proxy] link restored")
 }
 
-func (p *tcpProxy) stats() (accepted, toPLC, toClient int64) {
+func (p *tcpProxy) stats() (accepted int64, toPLC int64, toClient int64) {
 	return p.accepted.Load(), p.toPLC.Load(), p.toClient.Load()
 }
 
@@ -158,6 +151,8 @@ func (p *tcpProxy) acceptLoop() {
 
 func (p *tcpProxy) serve(client net.Conn) {
 	defer p.wg.Done()
+	p.active.Add(1)
+	defer p.active.Add(-1)
 	defer func() { _ = client.Close() }()
 
 	switch linkState(p.state.Load()) {
@@ -171,9 +166,11 @@ func (p *tcpProxy) serve(client net.Conn) {
 		defer p.untrack(client)
 		p.holdUntilUp(client)
 		return
+	default:
 	}
 
-	upstream, err := net.DialTimeout("tcp4", p.target, 5*time.Second)
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	upstream, err := dialer.DialContext(context.Background(), "tcp4", p.target)
 	if err != nil {
 		p.t.Logf("[proxy] upstream dial %s failed: %v", p.target, err)
 		return
@@ -186,15 +183,21 @@ func (p *tcpProxy) serve(client net.Conn) {
 
 	var wg sync.WaitGroup
 	wg.Add(2)
-	go func() { defer wg.Done(); p.pump(client, upstream, &p.toPLC) }()
-	go func() { defer wg.Done(); p.pump(upstream, client, &p.toClient) }()
+	// One direction ending ends the other: its read fails on the closed socket.
+	both := func(src net.Conn, dst net.Conn, counter *atomic.Int64) {
+		defer wg.Done()
+		p.pump(src, dst, counter)
+		_ = client.Close()
+		_ = upstream.Close()
+	}
+	go both(client, upstream, &p.toPLC)
+	go both(upstream, client, &p.toClient)
 	wg.Wait()
 }
 
-// pump copies src -> dst while the link is up. While blackholed it keeps reading
-// and discards, so the sender sees a healthy TCP window and no answer — the
-// asymmetry that makes a pulled cable look different from a closed port.
-func (p *tcpProxy) pump(src, dst net.Conn, counter *atomic.Int64) {
+// pump copies src -> dst while the link is up. Blackholed, it keeps reading and discards, so the
+// sender sees a healthy TCP window and no answer, unlike a closed port.
+func (p *tcpProxy) pump(src net.Conn, dst net.Conn, counter *atomic.Int64) {
 	buf := make([]byte, 32*1024)
 	for {
 		select {
@@ -214,11 +217,9 @@ func (p *tcpProxy) pump(src, dst net.Conn, counter *atomic.Int64) {
 			// else: swallowed on purpose
 		}
 		if err != nil {
-			if ne, ok := err.(net.Error); ok && ne.Timeout() {
-				continue
-			}
-			if err == io.EOF {
-				return
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue // the read deadline that lets the loop see closed
 			}
 			return
 		}
@@ -260,4 +261,40 @@ func (p *tcpProxy) untrack(c net.Conn) {
 
 func (p *tcpProxy) String() string {
 	return fmt.Sprintf("proxy %s:%d -> %s", p.host(), p.port(), p.target)
+}
+
+// A closed connection ends its pumps at once; only a read timeout is retried.
+func TestTCPProxy_ClosedConnectionEndsItsPumps(t *testing.T) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, c); _ = c.Close() }()
+		}
+	}()
+	p := startTCPProxy(t, ln.Addr().String())
+	var d net.Dialer
+	c, err := d.DialContext(context.Background(), "tcp4", net.JoinHostPort(p.host(), strconv.Itoa(p.port())))
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	for deadline := time.Now().Add(2 * time.Second); p.active.Load() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the proxy never served the connection")
+		}
+	}
+	_ = c.Close()
+	for deadline := time.Now().Add(2 * time.Second); p.active.Load() != 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the proxy still serves a closed connection: its pumps spin on the read error")
+		}
+	}
 }

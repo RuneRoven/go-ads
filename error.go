@@ -16,7 +16,7 @@ type Error struct {
 }
 
 func (e *Error) Error() string {
-	msg := fmt.Sprintf("%s (%s)", catalogue[e.Code].doc, e.Code)
+	msg := fmt.Sprintf("%s (%s)", catalog[e.Code].doc, e.Code)
 	if e.Op != "" {
 		msg = e.Op + ": " + msg
 	}
@@ -29,7 +29,7 @@ func (e *Error) Error() string {
 func (e *Error) Unwrap() error { return e.Err }
 
 // Is matches the error's own code, an *Error with the same code, and the older
-// sentinel errors the catalogue maps to that code.
+// sentinel errors the catalog maps to that code.
 func (e *Error) Is(target error) bool {
 	switch t := target.(type) {
 	case Code:
@@ -38,7 +38,7 @@ func (e *Error) Is(target error) bool {
 		return t.Code == e.Code
 	default:
 	}
-	for _, s := range catalogue[e.Code].sentinels {
+	for _, s := range catalog[e.Code].sentinels {
 		if target == s {
 			return true
 		}
@@ -46,7 +46,7 @@ func (e *Error) Is(target error) bool {
 	return false
 }
 
-// newError builds an *Error for code, with the category the catalogue gives it.
+// newError builds an *Error for code, with the category the catalog gives it.
 func newError(code Code, op string, err error) *Error {
 	return &Error{Code: code, Category: categoryOf(code, err), Op: op, Err: err}
 }
@@ -54,7 +54,7 @@ func newError(code Code, op string, err error) *Error {
 // categoryOf is the code's category, or for a code that carries a PLC answer
 // the category of that answer's return code.
 func categoryOf(code Code, err error) Category {
-	def := catalogue[code]
+	def := catalog[code]
 	var rc ReturnCode
 	if def.byReturnCode && errors.As(err, &rc) {
 		return returnCodeCategory(rc)

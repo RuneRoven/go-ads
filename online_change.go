@@ -14,19 +14,15 @@ import (
 	"time"
 )
 
-// onlineChangeCounters count online changes: TwinCAT 3 has the first, and a
-// TwinCAT 2 project with TcSystem.lib the second. The symbol version does not
-// move on an online change, not even when a variable changes type, so these
-// are the only signal.
+// onlineChangeCounters count online changes: TwinCAT 3 has the first, a TwinCAT 2 project with
+// TcSystem.lib the second. The symbol version does not move on a change: these are the only signal.
 var onlineChangeCounters = []string{
 	"TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt",
 	".SYSTEMINFO.ONLINECHANGECOUNT",
 }
 
-// onlineChangeCounterOrder puts the counter of the target's TwinCAT version
-// first. Every name the PLC does not have is logged as an error in its event
-// log, so asking a TwinCAT 2 runtime (ports 800-849) for the TwinCAT 3 name
-// first left one on every connection.
+// onlineChangeCounterOrder puts the target's TwinCAT version's counter first: each name the PLC
+// lacks is logged as an error in its event log (a TC2 runtime, ports 800-849, must not see TC3's).
 func onlineChangeCounterOrder(port uint16) []string {
 	if port >= 800 && port < 850 {
 		return []string{onlineChangeCounters[1], onlineChangeCounters[0]}
@@ -43,9 +39,8 @@ const onlineChangeCycle = 100 * time.Millisecond
 
 // onlineChangeEvent is one online change the PLC reported.
 type onlineChangeEvent struct {
-	// At is the PLC's time of the sample that carried the new count, or the
-	// local time when a ReadMultipleSymbols saw the count first. Samples
-	// stamped at or after it may have been decoded with the old types.
+	// At is the PLC's time of the sample that carried the new count, or local time when a
+	// ReadMultipleSymbols saw it first. Samples stamped at or after it may be decoded with old types.
 	At       time.Time
 	Previous uint32
 	Current  uint32
@@ -65,8 +60,7 @@ type onlineChangeWatch struct {
 	haveKnown bool
 	last      onlineChangeEvent
 	haveLast  bool
-	done      chan struct{}   // non-nil while a check runs, closed when it ends
-	again     bool            // another change arrived during the running check
+	done      chan struct{}   // non-nil while reads wait for a check, closed when it ends
 	changed   map[string]bool // keys found changed by this run of checks
 	removed   map[string]bool // keys found removed by this run of checks
 }
@@ -87,9 +81,8 @@ func (sess *Session) forgetOnlineChangeWatch() {
 	sess.onlineChange.absent.Store(false)
 }
 
-// watchOnlineChanges subscribes to the PLC's online-change counter unless that
-// is already done, turned off, or the PLC has none. A count that differs from
-// the last one seen means a change happened while nobody was watching.
+// watchOnlineChanges subscribes to the PLC's online-change counter unless done, turned off, or the
+// PLC has none. A count that differs from the last seen means a change happened unwatched.
 func (sess *Session) watchOnlineChanges(ctx context.Context) {
 	w := &sess.onlineChange
 	if sess.isClosed() || w.notif.Load() != 0 || w.absent.Load() {
@@ -118,14 +111,13 @@ func (sess *Session) watchOnlineChanges(ctx context.Context) {
 	logCode(ctx, sess.logger, sess.gate.once(0, "onlineChangeCounterMissing", slog.LevelWarn), CodeCapabilityNoOnlineChangeCounter, nil, "this PLC has no online-change counter: an online change that changes a variable's type can deliver wrong values until the symbols in use are checked again", "checkedEvery", sess.onlineChangeRecheck, "detail", "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download")
 	w.recheck.Do(func() {
 		if sess.onlineChangeRecheck > 0 {
-			sess.trackGoroutineOn(&sess.onlineChangeWG, sess.recheckSymbolsPeriodically)
+			sess.trackGoroutineOn(&sess.wg, sess.recheckSymbolsPeriodically)
 		}
 	})
 }
 
-// rewatchOnlineChanges registers the counter again after this session's
-// registrations were found dead without a disconnect. The count seen before is
-// kept, so a change in the meantime is still reported.
+// rewatchOnlineChanges re-registers the counter after registrations were found dead without a
+// disconnect. The last count is kept, so a change in the meantime is still reported.
 func (sess *Session) rewatchOnlineChanges(ctx context.Context) {
 	if old := sess.onlineChange.notif.Swap(0); old != 0 {
 		if c := sess.client.Load(); c != nil {
@@ -172,9 +164,8 @@ func counterValue(b []byte, size uint32) uint32 {
 	return binary.LittleEndian.Uint32(b)
 }
 
-// recheckSymbolsPeriodically is the fallback for a PLC without a counter: it
-// checks the symbols in use every onlineChangeRecheck. Reads are not held,
-// since no change is known to have happened.
+// recheckSymbolsPeriodically is the fallback for a PLC without a counter: it checks the symbols in
+// use every onlineChangeRecheck. Reads are not held, as no change is known.
 func (sess *Session) recheckSymbolsPeriodically() {
 	t := time.NewTicker(sess.onlineChangeRecheck)
 	defer t.Stop()
@@ -184,16 +175,8 @@ func (sess *Session) recheckSymbolsPeriodically() {
 			return
 		case <-t.C:
 		}
-		if sess.lifecycle.state.load() != SessionStateConnected || sess.onlineChangeChecking() {
-			continue
-		}
-		changed, err := sess.checkSymbols(sess.currentLifecycleCtx(), false)
-		switch {
-		case err != nil:
-			sess.logger.Debug("periodic symbol check failed", "error", err)
-		case len(changed) > 0:
-			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolStaleDetected, nil, "symbols changed on the PLC without an online-change signal; re-subscribed them, and values read before this may have been wrong", "changed", changed)
-		default:
+		if sh := sess.sh.Load(); sh != nil {
+			sh.postAsync(shellMsg{conn: &connEvent{Kind: connKindCounter, Periodic: true}})
 		}
 	}
 }
@@ -223,72 +206,82 @@ func (sess *Session) countSeen(count uint32, at time.Time) bool {
 	ev := onlineChangeEvent{At: at, Previous: w.known, Current: count}
 	w.known = count
 	w.last, w.haveLast = ev, true
-	starting := w.done == nil
-	if starting {
+	if w.done == nil {
 		w.done = make(chan struct{})
-	} else {
-		w.again = true
 	}
 	w.mu.Unlock()
 
 	sess.logger.Info("PLC online change detected; samples are flagged and reads wait until the symbols in use are checked",
 		"previous", ev.Previous, "current", ev.Current, "plcTime", ev.At)
-	if sess.versionCallback != nil {
-		go sess.versionCallback(ReasonOnlineChange)
-	}
-	if starting && !sess.trackGoroutineOn(&sess.onlineChangeWG, sess.runOnlineChangeChecks) {
+	sess.tellVersion(ReasonOnlineChange)
+	// Off the dispatch path: a full shell queue must not stall the reader.
+	posted := sess.trackGoroutineOn(&sess.wg, func() {
+		if sh := sess.sh.Load(); sh == nil || !sh.send(shellMsg{conn: &connEvent{Kind: connKindCounter}}) {
+			sess.endOnlineChangeCheck()
+		}
+	})
+	if !posted {
 		sess.endOnlineChangeCheck()
 	}
 	return true
 }
 
-// runOnlineChangeChecks checks until no further change arrived meanwhile.
-func (sess *Session) runOnlineChangeChecks() {
-	for {
-		// TwinCAT 2 moves its counter before it rewrites the symbol table, so the
-		// first look can still show the old types: look again after a moment.
-		sess.checkAfterOnlineChange("first")
-		select {
-		case <-sess.lifecycle.closedCh:
-		case <-time.After(onlineChangeSettle):
-			sess.checkAfterOnlineChange("second")
-		}
-		w := &sess.onlineChange
-		w.mu.Lock()
-		if w.again && !sess.isClosed() {
-			w.again = false
-			w.mu.Unlock()
-			continue
-		}
-		ev := Event{Kind: EventOnlineChangeApplied, Changed: len(w.changed), Removed: len(w.removed)}
-		w.changed, w.removed = nil, nil
-		w.mu.Unlock()
-		sess.endOnlineChangeCheck()
-		sess.emit(ev)
-		return
-	}
-}
-
 // onlineChangeSettle is how long after a change the symbols are checked again.
 const onlineChangeSettle = time.Second
 
-// checkAfterOnlineChange runs one check; a failed one falls back to reloading
-// everything.
-func (sess *Session) checkAfterOnlineChange(pass string) {
-	if sess.isClosed() {
-		return
+// checkOnlineChange is one check the conn table asked for. TwinCAT 2 moves its
+// counter before it rewrites the symbol table, so a signaled check looks twice.
+func (sess *Session) checkOnlineChange(ctx context.Context, mode checkMode) error {
+	switch mode {
+	case checkFull:
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, nil, "checking the symbols after an online change kept failing; reloading all symbols and re-subscribing")
+		return sess.reloadSymbolsAndResubscribe(ctx)
+	case checkPeriodic:
+		return sess.checkPass(ctx, "periodic", false)
+	case checkStale:
+		return sess.autoReloadPass(ctx)
+	default:
 	}
+	if err := sess.checkPass(ctx, "first", true); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(onlineChangeSettle):
+	}
+	return sess.checkPass(ctx, "second", true)
+}
+
+func (sess *Session) checkPass(ctx context.Context, pass string, useTable bool) error {
 	start := time.Now()
-	changed, err := sess.checkSymbols(sess.currentLifecycleCtx(), true)
+	changed, err := sess.checkSymbols(ctx, useTable)
 	if err != nil {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "checking the symbols after an online change failed; reloading all symbols and re-subscribing", "pass", pass)
-		if rerr := sess.reloadSymbolsAndResubscribe(); rerr != nil {
-			logCode(context.Background(), sess.logger, slog.LevelError, CodeSymbolReloadFailed, rerr, "reload after an online change failed")
+		sess.logger.Debug("checking the symbols failed; the check is retried", "pass", pass, "error", err)
+		return err
+	}
+	if pass == "periodic" {
+		if len(changed) > 0 {
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolStaleDetected, nil, "symbols changed on the PLC without an online-change signal; re-subscribed them, and values read before this may have been wrong", "changed", changed)
 		}
-		return
+		return nil
 	}
 	sess.logger.Info("symbols checked after the online change",
 		"pass", pass, "changed", changed, "took", time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// onlineChangeApplied reports a check that ran to its end; only one the
+// counter started is an online change.
+func (sess *Session) onlineChangeApplied(counted bool) {
+	w := &sess.onlineChange
+	w.mu.Lock()
+	ev := Event{Kind: EventOnlineChangeApplied, Changed: len(w.changed), Removed: len(w.removed)}
+	w.changed, w.removed = nil, nil
+	w.mu.Unlock()
+	if counted {
+		sess.emit(ev)
+	}
 }
 
 func (sess *Session) endOnlineChangeCheck() {
@@ -299,7 +292,7 @@ func (sess *Session) endOnlineChangeCheck() {
 		close(w.done)
 		w.done = nil
 	}
-	w.again = false
+	w.changed, w.removed = nil, nil
 }
 
 // onlineChangeChecking reports whether a check is running, during which every
@@ -349,11 +342,8 @@ type symbolInUse struct {
 	old        *symbol
 }
 
-// checkSymbols compares every symbol in use with what the PLC has now, drops
-// the ones that differ from the cache, and re-subscribes those that are
-// subscribed. Returns the names that differed. After a known change a session holding
-// the whole table reloads it in one transfer (useTable); otherwise the entries
-// in use are read one batch at a time.
+// checkSymbols compares every symbol in use with the PLC, drops those differing from the cache and
+// re-subscribes subscribed ones; returns the differing names. useTable reloads the table in one go.
 func (sess *Session) checkSymbols(ctx context.Context, useTable bool) ([]string, error) {
 	inUse, oldTypes, fullTable := sess.symbolsInUse()
 	return sess.checkSymbolsInUse(ctx, inUse, oldTypes, fullTable && useTable)
@@ -446,18 +436,18 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 		retired = sess.dropFromCache(changed, changedTypes)
 	}
 	sess.bumpEpoch()
-	names = names[:0]
+	differed := make([]string, 0, len(changed))
 	for _, u := range changed {
-		names = append(names, u.name)
+		differed = append(differed, u.name)
 	}
-	err := sess.resubscribeChanged(ctx, changed, removed)
+	sess.resubscribeChanged(ctx, changed, removed)
 	// After the re-subscribe, so the ended subscriptions no longer hold them.
 	sess.releaseRetiredHandles(sess.client.Load(), retired)
-	return names, err
+	return differed, nil
 }
 
 // noteChecked records one key's outcome for the run's event.
-func (sess *Session) noteChecked(key string, gone, present bool) {
+func (sess *Session) noteChecked(key string, gone bool, present bool) {
 	w := &sess.onlineChange
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -490,7 +480,7 @@ func (sess *Session) symbolsInUse() (inUse []symbolInUse, types map[string]Symbo
 	defer sess.cache.lock.Unlock()
 	types = map[string]SymbolUploadDataType{}
 	seen := map[string]bool{}
-	add := func(key, name string, sub bool) {
+	add := func(key string, name string, sub bool) {
 		s := sess.cache.symbols[key]
 		if (s == nil && !sub) || seen[key] {
 			return
@@ -547,7 +537,7 @@ func usesChangedType(name string, types map[string]SymbolUploadDataType, changed
 
 // symbolDiffers compares what decides how a value is read and decoded: type,
 // size and address. An address change means the variable moved.
-func symbolDiffers(old, fresh *symbol) bool {
+func symbolDiffers(old *symbol, fresh *symbol) bool {
 	if fresh == nil {
 		return true
 	}
@@ -594,7 +584,7 @@ func (sess *Session) dropFromCache(changed []symbolInUse, changedTypes map[strin
 
 // resubscribeChanged has the subscriptions of changed symbols released and
 // added again; a removed symbol stays requested and is retried.
-func (sess *Session) resubscribeChanged(ctx context.Context, changed []symbolInUse, removed map[string]bool) error {
+func (sess *Session) resubscribeChanged(ctx context.Context, changed []symbolInUse, removed map[string]bool) {
 	var keys []subKey
 	for _, u := range changed {
 		if !u.subscribed {
@@ -609,7 +599,6 @@ func (sess *Session) resubscribeChanged(ctx context.Context, changed []symbolInU
 	if len(keys) > 0 {
 		sess.subscriptionsChanged(keys, false)
 	}
-	return nil
 }
 
 // filetimeToTime converts a PLC timestamp (100 ns since 1601) to time.Time;

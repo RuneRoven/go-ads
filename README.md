@@ -758,8 +758,8 @@ size, _ := client.ReadProcessInputSize(ctx)
 ### Prerequisites
 
 - Go 1.26+
-- [golangci-lint](https://golangci-lint.run/docs/welcome/install/) v2.11+
-- [gofumpt](https://github.com/mvdan/gofumpt) (`go install mvdan.cc/gofumpt@latest`)
+- [golangci-lint](https://golangci-lint.run/docs/welcome/install/) v2.15.0, the version CI pins
+- [gremlins](https://github.com/go-gremlins/gremlins), for `make mutation` only
 
 ### Before pushing
 
@@ -772,14 +772,54 @@ make all        # format, lint, vet, test
 Or run individual targets:
 
 ```bash
-make fmt        # format code (gofumpt + goimports)
-make lint       # run golangci-lint
-make vet        # run go vet
+make fmt        # format code (gofumpt + gci, from .golangci.yml)
+make lint       # run golangci-lint, including the integration-tagged files
+make vet        # run go vet with no tags, integration and symbol_version_hardware
 make test       # run tests
 make test-race  # run tests with race detector
 make test-cover # run tests with coverage report
 make build      # build all packages
+make mutation   # mutation-test the lines changed since main (BASE=<commit> to change)
 ```
+
+### Lint policy
+
+`.golangci.yml` is strict: govet with all analyzers, all staticcheck checks, gosec,
+noctx, nilerr, revive rules and more. A pull request needs `0 issues`. A `//nolint`
+must name the linter and say why (nolintlint checks this).
+
+Some linters are listed but switched off, each with a comment in the config on
+what fixing its findings would break: errname (renames exported error values),
+contextcheck and containedctx (wait for the per-connection transport),
+nonamedreturns, gocognit and nestif (wait for the restructure).
+
+### Rules the tests check
+
+Some rules are tests, so `make test` fails when code breaks them:
+
+| Test | Rule |
+|------|------|
+| `TestCommentBlocksAtMostTwoLines` | Comments are at most 2 lines; doc comments on exported API at most 4. Older files keep a per-file count in `testdata/comment_blocks.txt` that may only go down. Make the code say it before writing a longer comment. |
+| `TestNoWallClockArithmetic` | Durations use the monotonic clock. |
+| `TestRequirementsTrace` | Every requirement names tests that exist (skipped where the requirements list is not checked out). |
+| `Test*GridMatchesTable` | The state-table grids in the doc comments match the tables. |
+| `TestErrorCatalogueMatchesDoc` | `ERRORS.md` matches the error-code catalog. |
+
+Generated files are rewritten with a flag, and the diff shows what changed:
+
+```bash
+go test -run Grid -update-grids .                                       # state-table grids
+go test -run ErrorCatalogue -update-errors .                            # ERRORS.md
+go test -run TestCommentBlocks -update-comment-baseline .               # lower the comment baseline
+```
+
+### Mutation tests
+
+`make mutation` runs [gremlins](https://github.com/go-gremlins/gremlins) on the lines
+changed since a base commit. Each mutant runs the whole test suite (about 100 s), so
+a run over the whole package takes hours; the changed lines of a pull request take
+minutes. The script works in a fresh clone, because gremlins copies the directory
+once per worker. Results go to `mutation-<commit>.json`.
 
 ### Network requirements
 
@@ -858,7 +898,7 @@ The `.var` files list all symbols with name, datatype, size, index group, offset
 
 ### CI
 
-CI runs automatically on pull requests to `main` with 4 parallel jobs: lint, test, test-race, and build. All must pass before merging.
+CI runs on pull requests to `main` with 4 parallel jobs: lint, test (with coverage), test-race, and build (which also runs `go vet` with every build tag). All must pass before merging. Mutation tests and hardware tests do not run in CI.
 
 ## TODO
 

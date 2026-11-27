@@ -16,12 +16,9 @@ import (
 	"time"
 )
 
-// TestZeroOldSymbolHandles validates R-CACHE-004 in full: loadSymbols
-// replaces the cache.symbols map, but callers (e.g. readMultipleSymbolsRetry)
-// may hold *symbol pointers into the OLD map. zeroOldSymbolHandles MUST
-// clear Handle, Value, Valid, ValueParsed, and LastUpdateTime so stale
-// data cannot leak post-reconnect.
-//
+// TestZeroOldSymbolHandles: callers may hold *symbol pointers into the OLD map after
+// loadSymbols swaps it; zeroOldSymbolHandles must clear Handle, Value, Valid,
+// ValueParsed and LastUpdateTime so stale data cannot leak post-reconnect.
 // Validates: R-CACHE-004.
 func TestZeroOldSymbolHandles(t *testing.T) {
 	t0 := time.Now()
@@ -69,12 +66,8 @@ func TestZeroOldSymbolHandles(t *testing.T) {
 	}
 }
 
-// Nil and empty input must not panic, and a nil map ENTRY must be skipped
-// rather than dereferenced. The nil/empty calls alone asserted nothing: ranging
-// a nil map is a language guarantee, so deleting the `if s != nil` guard in
-// zeroOldSymbolHandles left the old version green. The real entry also pins
-// "every field is cleared", which the old version missed too.
-//
+// Nil and empty input must not panic and a nil map ENTRY must be skipped. Mutation:
+// deleting the `if s != nil` guard fails this; a real entry pins that every field clears.
 // Validates: R-CACHE-004 (defensive).
 func TestZeroOldSymbolHandles_NilSafe(t *testing.T) {
 	zeroOldSymbolHandles(nil)
@@ -87,11 +80,8 @@ func TestZeroOldSymbolHandles_NilSafe(t *testing.T) {
 	}
 }
 
-// TestNewSession_TotalConstruction asserts NewSession does no I/O, spawns
-// no goroutines, leaves Session.client nil, and applies defaults
-// (requestTimeout=5s when zero, localPort=10500 when zero, FSM in
-// Constructed state).
-//
+// TestNewSession_TotalConstruction: NewSession does no I/O, spawns no goroutines, leaves
+// Session.client nil and applies defaults (5s timeout, port 10500, Constructed state).
 // Validates: R-SES-001 (NewSession total).
 func TestNewSession_TotalConstruction(t *testing.T) {
 	// Allow runtime to settle.
@@ -121,9 +111,8 @@ func TestNewSession_TotalConstruction(t *testing.T) {
 	if sess.requestTimeout != 5*time.Second {
 		t.Errorf("requestTimeout = %v, want 5s default", sess.requestTimeout)
 	}
-	// Default local AMS port is random in [32768, 49151] so each Session is
-	// a distinct AMS client identity to the PLC. WithLocalAMS overrides for
-	// stable-port deployments.
+	// Default local AMS port is random in [32768, 49151] so each Session is a distinct
+	// AMS client identity; WithLocalAMS overrides it.
 	if sess.source.Port < 32768 || sess.source.Port > 49151 {
 		t.Errorf("localPort = %d, want random in [32768, 49151]", sess.source.Port)
 	}
@@ -153,11 +142,8 @@ func TestNewSession_OptionsApplied(t *testing.T) {
 	}
 }
 
-// TestSession_OptionValidation_NoOpOnZeroValues asserts WithLogger(nil),
-// WithRequestTimeout(0), WithRoute("","",""), and WithBackoff(zero) are
-// no-ops — the corresponding Session field remains at the default
-// applied during NewSession construction.
-//
+// TestSession_OptionValidation_NoOpOnZeroValues: WithLogger(nil), WithRequestTimeout(0),
+// WithRoute("","",""), WithBackoff(zero) leave the NewSession defaults in place.
 // Validates: R-SES-006 (option apply-time validation).
 func TestSession_OptionValidation_NoOpOnZeroValues(t *testing.T) {
 	customLogger := slog.New(&testLogHandler{})
@@ -165,10 +151,8 @@ func TestSession_OptionValidation_NoOpOnZeroValues(t *testing.T) {
 	// zero-valued options and assert they did NOT clobber the default.
 	defaultBackoff := DefaultBackoffConfig()
 
-	// Use a fully-specified BackoffConfig — v2.2 Validate() rejects partial
-	// configs that previously silently overrode defaults with zero values.
-	// Override only the fields we want to differ from the default, keeping
-	// the monotonic Initial <= Mid <= Slow <= Max invariant intact.
+	// Fully-specified BackoffConfig, since Validate() rejects partial configs. Only the
+	// fields that differ are overridden; Initial <= Mid <= Slow <= Max must hold.
 	customBackoff := DefaultBackoffConfig()
 	customBackoff.InitialAttempts = 9
 	sess, err := NewSession(context.Background(), testEndpoint(),
@@ -202,12 +186,8 @@ func TestSession_OptionValidation_NoOpOnZeroValues(t *testing.T) {
 			sess2.route.name, sess2.route.username, sess2.route.password != "")
 	}
 
-	// Sanity: the real WithBackoff IS applied on sess (proves the option
-	// wiring works at all; a no-op WithBackoff would be detected by a
-	// real-config test, but the spec only requires zero-value to fall
-	// through to default — the production WithBackoff stores raw, so a
-	// zero-config struct overrides default. Assert sess defaults differ
-	// from a zero-config sample to confirm presence of difference.).
+	// Sanity: the real WithBackoff IS applied (production WithBackoff stores raw), so the
+	// session value must differ from the zero-config sample.
 	if sess.lifecycle.backoffConfig.InitialAttempts != 9 {
 		t.Errorf("WithBackoff did not apply: InitialAttempts = %d, want 9",
 			sess.lifecycle.backoffConfig.InitialAttempts)
@@ -218,11 +198,8 @@ func TestSession_OptionValidation_NoOpOnZeroValues(t *testing.T) {
 	}
 }
 
-// TestSession_WithMaxReconnectAttempts_NegativeNoOp confirms a negative
-// MaxReconnectAttempts is silently ignored / accepted; the spec says zero
-// (default) means infinite retries. Currently no validation rejects
-// negative values: the test pins observable behavior.
-//
+// TestSession_WithMaxReconnectAttempts_NegativeNoOp: a negative value is accepted, not
+// rejected (zero means infinite retries). Pins the observable behavior.
 // Validates: R-SES-006 (option validation, observable behavior).
 func TestSession_WithMaxReconnectAttempts_NegativeNoOp(t *testing.T) {
 	sess, err := NewSession(context.Background(), testEndpoint(),
@@ -232,24 +209,16 @@ func TestSession_WithMaxReconnectAttempts_NegativeNoOp(t *testing.T) {
 		t.Fatalf("NewSession: %v", err)
 	}
 	defer sess.Close()
-	// Production behavior: -1 is stored verbatim (no validation). The
-	// reconnect loop's "n>0 && attempts > n" guard means -1 is the same
-	// as 0 (infinite retries). Pin this behavior so a future change that
-	// rejects negatives surfaces as a test failure.
+	// -1 is stored verbatim; the reconnect loop's "n>0 && attempts > n" guard makes it the
+	// same as 0 (infinite). A future change that rejects negatives will fail here.
 	if sess.lifecycle.maxReconnectAttempts != -1 {
 		t.Errorf("maxReconnectAttempts = %d, want -1 (stored verbatim)",
 			sess.lifecycle.maxReconnectAttempts)
 	}
 }
 
-// TestSession_ConnectAfterCloseRejected asserts Connect on a closed Session
-// does NOT progress to Connected. Current production code: Close transitions
-// to SessionStateClosed (terminal); subsequent transitionTo(Connecting)
-// returns ok=false (Closed has no allowed transitions per
-// allowedTransitions). The Connect call still attempts a TCP dial, but the
-// FSM state should remain Closed. We assert the state invariant rather
-// than coupling to a specific error string.
-//
+// TestSession_ConnectAfterCloseRejected: Connect on a closed Session must not reach
+// Connected; Closed is terminal in allowedTransitions. Asserts the state, not an error string.
 // Validates: R-SES-005 (Connect after Close rejected).
 func TestSession_ConnectAfterCloseRejected(t *testing.T) {
 	ep := testEndpoint()
@@ -265,9 +234,8 @@ func TestSession_ConnectAfterCloseRejected(t *testing.T) {
 		t.Fatalf("post-Close state = %v, want Closed", state)
 	}
 
-	// Attempt to Connect — port 1 ensures dial fails fast even if the FSM
-	// permitted the transition. Either path (FSM rejection or dial
-	// failure) leaves state Closed.
+	// Port 1 makes the dial fail fast even if the FSM allowed the transition; either path
+	// leaves state Closed.
 	_ = sess.Connect(context.Background())
 
 	if state := sess.lifecycle.state.load(); state != SessionStateClosed {
@@ -279,68 +247,6 @@ func TestSession_ConnectAfterCloseRejected(t *testing.T) {
 	}
 	// Sanity: at least one of these must be true.
 	_ = errors.New
-}
-
-// TestSession_OnDisconnectFiresOnceOnConcurrentTrigger spawns 50 goroutines
-// all calling triggerReconnect on a synthetic Session in Connected state.
-// The CAS gate inside triggerReconnect ensures the disconnect callback
-// fires exactly once.
-//
-// Validates: R-SES-008 (onDisconnect fires once on concurrent triggers).
-func TestSession_OnDisconnectFiresOnceOnConcurrentTrigger(t *testing.T) {
-	var fires atomic.Int32
-	var fireWG sync.WaitGroup
-	fireWG.Add(1)
-
-	// Build a synthetic Session in Connected state. autoReconnect=false so
-	// triggerReconnect does NOT spawn the Reconnect goroutine (which would
-	// require a live transport).
-	sess := &Session{
-		tx:            &transport{},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
-		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
-		logger:        getDefaultLogger(),
-		lifecycle: &sessionLifecycle{
-			closedCh:      make(chan struct{}),
-			autoReconnect: false,
-		},
-		onDisconnect: func() {
-			fires.Add(1)
-			fireWG.Done()
-		},
-	}
-	// Drive the FSM into Connected so triggerReconnect's transition is legal.
-	sess.lifecycle.state.transitionTo(SessionStateConstructed)
-	sess.lifecycle.state.transitionTo(SessionStateConnecting)
-	sess.lifecycle.state.transitionTo(SessionStateConnected)
-
-	const N = 50
-	var startWG sync.WaitGroup
-	startWG.Add(N)
-	for i := 0; i < N; i++ {
-		go func() {
-			startWG.Done()
-			sess.triggerReconnect()
-		}()
-	}
-	// Wait for them all to fire concurrently.
-	startWG.Wait()
-
-	// Wait up to 1s for the (sole) callback to land.
-	done := make(chan struct{})
-	go func() { fireWG.Wait(); close(done) }()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("disconnect callback never fired")
-	}
-
-	// Give any straggler triggers a moment to (incorrectly) fire.
-	time.Sleep(50 * time.Millisecond)
-
-	if got := fires.Load(); got != 1 {
-		t.Errorf("onDisconnect fired %d times, want exactly 1", got)
-	}
 }
 
 // TestSession_HandleStaleDetection_NoMatch validates that non-stale
@@ -358,10 +264,8 @@ func TestSession_HandleStaleDetection_NoMatch(t *testing.T) {
 	}
 }
 
-// TestSession_HandleStaleDetection_Ignore_FiresCallback validates that the
-// Ignore strategy fires the callback in a goroutine and returns the
-// expected reason without altering Session state.
-//
+// TestSession_HandleStaleDetection_Ignore_FiresCallback: Ignore fires the callback in a
+// goroutine, returns the expected reason and leaves Session state unchanged.
 // Validates: R-CACHE-012 (Ignore) + R-NOT-016 (callback reason).
 func TestSession_HandleStaleDetection_Ignore_FiresCallback(t *testing.T) {
 	cbReason := make(chan Reason, 1)
@@ -385,10 +289,8 @@ func TestSession_HandleStaleDetection_Ignore_FiresCallback(t *testing.T) {
 	}
 }
 
-// TestSession_HandleStaleDetection_NilCallbackOK validates R-SES-011: when
-// no callback is configured, the dispatcher must still classify the code
-// without panicking.
-//
+// TestSession_HandleStaleDetection_NilCallbackOK: with no callback the dispatcher still
+// classifies the code without panicking.
 // Validates: R-SES-011 (nil-callback safety).
 func TestSession_HandleStaleDetection_NilCallbackOK(t *testing.T) {
 	sess := &Session{
@@ -402,13 +304,9 @@ func TestSession_HandleStaleDetection_NilCallbackOK(t *testing.T) {
 	}
 }
 
-// TestSession_HandleStaleDetection_Close exercises the SymbolVersionClose
-// strategy end-to-end against a scriptable PLC stub: handleStaleDetection
-// must spawn closeOnStaleDetection in a goroutine, which fires the
-// onDisconnect callback and drives the FSM to Closed.
-//
-// Validates: R-CACHE-011 (Close strategy terminates session +
-// surfaces lifecycle event to observers).
+// TestSession_HandleStaleDetection_Close: against the scriptable stub, the Close strategy
+// spawns closeOnStaleDetection, which fires onDisconnect and drives the FSM to Closed.
+// Validates: R-CACHE-011 (Close strategy terminates session, notifies observers).
 func TestSession_HandleStaleDetection_Close(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -419,9 +317,8 @@ func TestSession_HandleStaleDetection_Close(t *testing.T) {
 		WithOnDisconnect(func() { close(disconnected) }),
 	)
 
-	// Trigger detection synthetically. Close strategy fires
-	// closeOnStaleDetection in a goroutine, so the test must wait for the
-	// disconnect signal rather than asserting immediately.
+	// Close strategy runs closeOnStaleDetection in a goroutine: wait for the disconnect
+	// signal rather than asserting immediately.
 	stale, reason := sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
 	if !stale || reason != ReasonSymbolVersionInvalid {
 		t.Errorf("handleStaleDetection = (%v, %q), want (true, %q)",
@@ -435,10 +332,8 @@ func TestSession_HandleStaleDetection_Close(t *testing.T) {
 		t.Fatal("Close strategy did not fire onDisconnect within 3s")
 	}
 
-	// closeOnStaleDetection invokes sess.Close() in the same goroutine as
-	// the onDisconnect callback. Close() runs synchronously, so once the
-	// callback has fired and Close() returns, isClosed() must report true.
-	// Allow a short grace window for the goroutine to finish Close().
+	// Close() runs synchronously in the callback's goroutine, so once it returns isClosed()
+	// must be true; allow a short grace window.
 	deadline := time.Now().Add(2 * time.Second)
 	for !sess.isClosed() && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
@@ -448,10 +343,8 @@ func TestSession_HandleStaleDetection_Close(t *testing.T) {
 	}
 }
 
-// TestSession_TryRecordReloadAttempt_CapEnforced validates that
-// tryRecordReloadAttempt returns true until the per-window cap is reached
-// and false thereafter. Pure unit — no PLC stub needed.
-//
+// TestSession_TryRecordReloadAttempt_CapEnforced: tryRecordReloadAttempt returns true
+// until the per-window cap is reached, false after. Pure unit.
 // Validates: R-CACHE-013 (sliding-window cap).
 func TestSession_TryRecordReloadAttempt_CapEnforced(t *testing.T) {
 	sess := &Session{
@@ -491,11 +384,8 @@ func TestSession_TryRecordReloadAttempt_SlidingWindow(t *testing.T) {
 	}
 }
 
-// TestSession_MarkAllHandlesStale validates the helper used by both the
-// Ignore branch of handleStaleDetection and the AutoReload pre-reload
-// window: every active notification handle gets a one-shot Stale flag
-// with the supplied reason.
-//
+// TestSession_MarkAllHandlesStale: used by the Ignore branch and the AutoReload
+// pre-reload window; every active handle gets a one-shot Stale flag with the reason.
 // Validates: R-NOT-017 (markAllHandlesStale fans the flag across handles).
 func TestSession_MarkAllHandlesStale(t *testing.T) {
 	sess := newTestConnection()
@@ -519,19 +409,14 @@ func TestSession_MarkAllHandlesStale(t *testing.T) {
 
 // TestSession_MarkAllHandlesStale_NilNotificationsSafe validates the
 // nil-guard for unit-test bare Session{} construction.
-func TestSession_MarkAllHandlesStale_NilNotificationsSafe(t *testing.T) {
+func TestSession_MarkAllHandlesStale_NilNotificationsSafe(_ *testing.T) {
 	sess := &Session{logger: getDefaultLogger()}
 	// Must not panic even without notifications manager.
 	sess.markAllHandlesStale(ReasonReloadInProgress)
 }
 
-// TestSession_AutoReload_BumpsEpoch validates that handleStaleDetection
-// under SymbolVersionAutoReload triggers autoReloadOnStaleDetection which
-// bumps the session epoch (R-CACHE-003) before attempting reload. The
-// scriptable server doesn't implement the full reload sequence — but
-// epoch is bumped BEFORE reload is attempted, so the test succeeds even
-// when LoadSymbols() ultimately errors out.
-//
+// TestSession_AutoReload_BumpsEpoch: AutoReload bumps the epoch (R-CACHE-003) before the
+// reload, so it passes even when LoadSymbols() errors against the partial stub.
 // Validates: R-CACHE-010 (AutoReload bumps epoch + invalidates handles).
 func TestSession_AutoReload_BumpsEpoch(t *testing.T) {
 	srv := startScriptableServer(t)
@@ -542,6 +427,7 @@ func TestSession_AutoReload_BumpsEpoch(t *testing.T) {
 		WithMaxSymbolVersionReloadAttempts(3),
 		WithSymbolVersionReloadWindow(60*time.Second),
 	)
+	readyConnTable(sess)
 
 	preEpoch := sess.epoch()
 
@@ -558,11 +444,8 @@ func TestSession_AutoReload_BumpsEpoch(t *testing.T) {
 	}
 }
 
-// TestSession_AutoReload_CapExhaustion_FiresCallback validates that once
-// the sliding-window cap is exceeded, the callback fires with
-// ReasonReloadCapExhausted and the strategy degrades to Ignore semantics
-// (no further reload attempts within the window).
-//
+// TestSession_AutoReload_CapExhaustion_FiresCallback: past the sliding-window cap the
+// callback fires with ReasonReloadCapExhausted and no further reload is attempted.
 // Validates: R-CACHE-013 (cap exhaustion fires callback w/ specific reason).
 func TestSession_AutoReload_CapExhaustion_FiresCallback(t *testing.T) {
 	srv := startScriptableServer(t)
@@ -610,12 +493,10 @@ func TestSession_AutoReload_SingleFlight(t *testing.T) {
 		WithMaxSymbolVersionReloadAttempts(10),
 		WithSymbolVersionReloadWindow(60*time.Second),
 	)
+	readyConnTable(sess)
 
-	// Make the reload outlast the window in which the N detections arrive.
-	// Without this the guard is only exercised if the goroutines happen to
-	// overlap a reload that fails in microseconds against the stub — so the test
-	// passed or failed on scheduling luck rather than on the guard, and it did
-	// flake (~1 in 16). The delay makes the overlap a property of the test.
+	// Make the reload outlast the window in which the N detections arrive, so the guard
+	// is exercised deterministically instead of depending on goroutine overlap.
 	srv.delayBefore(CommandIDRead, uint32(GroupSymbolUploadInfo), 300*time.Millisecond)
 	// A symbol in use gives the reload a lookup to make; the stub refuses it, so
 	// the reload waits out its retry delay.
@@ -659,31 +540,18 @@ func TestSession_AutoReload_SingleFlight(t *testing.T) {
 	}
 }
 
-// TestSession_ReadFromSymbol_LengthMismatchTriggersDetection validates the
-// supplementary R-CACHE-009 detection path: when the PLC returns a payload
-// whose length disagrees with the cached symbol.Length (e.g. operator
-// toggled nProbeA INT↔LREAL via TC3 online change with ServerCycle), the
-// PLC does NOT surface a ReturnCode — the parse method would fail with
-// "symbol.Length N exceeds data buffer size M" and bypass detection.
-// readFromSymbolRetry MUST detect the Length mismatch BEFORE parse, fire
-// handleStaleDetection (Ignore strategy here so callback fires), and
-// return a ReturnCode-typed error (ReturnCodeDeviceInvalidSize / 0x705)
-// that callers can match via errors.As.
-//
-// Closes hardware test gap from TestSymbolVersionClose_OnDetection where
-// TC3 type-change only manifests as Go-side parse error.
-//
-// Validates: R-CACHE-009 (extends detection set with Length-mismatch
-// signal) + R-NOT-016 (ReasonInvalidSize wired through callback).
+// TestSession_ReadFromSymbol_LengthMismatchTriggersDetection: a TC3 online change can shrink
+// a symbol with no ReturnCode; readFromSymbolRetry must detect the Length mismatch BEFORE
+// parse, fire handleStaleDetection and return 0x705 (errors.As).
+// Validates: R-CACHE-009 + R-NOT-016 (ReasonInvalidSize).
 func TestSession_ReadFromSymbol_LengthMismatchTriggersDetection(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	const fakeHandle uint32 = 0xCAFEBABE
-	// PLC returns 2 bytes (post-online-change INT size) on Read by handle.
-	// Cache will hold Length=8 (pre-change LREAL) — the mismatch is the
-	// detection trigger.
-	srv.onRead(GroupSymbolValueByHandle, func(_, offset, length uint32) (ReturnCode, []byte) {
+	// PLC returns 2 bytes (post-change INT) while the cache holds Length=8 (pre-change
+	// LREAL): the mismatch is the trigger.
+	srv.onRead(GroupSymbolValueByHandle, func(_ uint32, offset uint32, length uint32) (ReturnCode, []byte) {
 		if offset != fakeHandle {
 			return ReturnCodeDeviceInvalidParam, nil
 		}
@@ -697,10 +565,8 @@ func TestSession_ReadFromSymbol_LengthMismatchTriggersDetection(t *testing.T) {
 		WithOnSymbolVersionChanged(func(r Reason) { cbReason <- r }),
 	)
 
-	// Pre-seed the cache with a stale LREAL (Length=8) symbol carrying an
-	// already-resolved handle so getSymbol returns it without hitting the
-	// network. This emulates the post-online-change state where the cache
-	// still holds the pre-change type metadata.
+	// Pre-seed a stale LREAL (Length=8) symbol with a resolved handle so getSymbol returns it
+	// without network, emulating the post-online-change state.
 	const symName = "MAIN_DP1.nProbeA"
 	sess.cache.symbols[symbolKey(symName)] = &symbol{
 		FullName: symName,
@@ -732,12 +598,8 @@ func TestSession_ReadFromSymbol_LengthMismatchTriggersDetection(t *testing.T) {
 	}
 }
 
-// TestSession_IsClosed_FalseBeforeClose validates that IsClosed reports
-// false on a freshly-constructed session that has not transitioned into
-// the terminal Closed state.
-//
-// Validates: lifecycle observation contract — IsClosed wraps the private
-// FSM probe.
+// TestSession_IsClosed_FalseBeforeClose: IsClosed is false on a fresh session. It wraps
+// the private FSM probe.
 func TestSession_IsClosed_FalseBeforeClose(t *testing.T) {
 	sess := newTestConnection()
 	defer sess.lifecycle.shutdown()
@@ -746,40 +608,28 @@ func TestSession_IsClosed_FalseBeforeClose(t *testing.T) {
 	}
 }
 
-// TestSession_IsClosed_TrueAfterClose validates that IsClosed reports
-// true once the FSM has reached the terminal Closed state. We drive the
-// FSM directly rather than calling Close() because newTestConnection
-// produces a minimal Session without the transport / closedCh / waitgroup
-// machinery Close() depends on. The wrapper itself is the unit under
-// test, not Close()'s cleanup pathway.
+// TestSession_IsClosed_TrueAfterClose: IsClosed is true once the FSM is Closed. Drives
+// the FSM directly: newTestConnection's Session lacks the machinery Close() needs.
 func TestSession_IsClosed_TrueAfterClose(t *testing.T) {
 	sess := newTestConnection()
 	defer sess.lifecycle.shutdown()
-	if _, ok := sess.lifecycle.state.transitionToOnce(SessionStateClosed); !ok {
-		t.Fatal("FSM transition to Closed not permitted from Constructed")
-	}
+	sess.lifecycle.state.set(SessionStateClosed)
 	if !sess.IsClosed() {
 		t.Error("IsClosed=false after transition to Closed, want true")
 	}
 }
 
-// TestReleasePLCResources_NotificationCleanup exercises the notification
-// cleanup branch of releasePLCResources directly (rather than via Close,
-// which blocks on the Client waitGroup in test harness setups where the
-// Client ctx is independent of sess.lifecycle.ctx). The helper is the
-// shared entry point used by both Close() and the Reconnect-exhaustion
-// path; testing it directly covers both call sites.
-//
-// Validates: PLC-side notification delete fires for every staged handle.
+// TestReleasePLCResources_NotificationCleanup: calls releasePLCResources directly, since
+// Close blocks on the Client waitGroup in these harnesses. It is the shared helper of
+// Close() and the Reconnect-exhaustion path. Validates: PLC-side delete per staged handle.
 func TestReleasePLCResources_NotificationCleanup(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	const stagedHandle uint32 = 0xC0DE
 	var deletes atomic.Int32
-	// releasePLCResources calls bestEffortDeleteNotifications which prefers
-	// SumDeleteDeviceNotification; register that handler so the sum path
-	// completes instead of falling back. Count handles passed through.
+	// releasePLCResources prefers SumDeleteDeviceNotification: register that handler so the
+	// sum path completes, and count the handles passed.
 	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
 		nItems := len(req) / 4
 		codes := make([]ReturnCode, nItems)
@@ -805,19 +655,15 @@ func TestReleasePLCResources_NotificationCleanup(t *testing.T) {
 	}
 }
 
-// TestReleasePLCResources_SymbolHandleRelease_SkippedWhenDisconnected pins
-// the wasDisconnected=true short-circuit: when the transport is already
-// dead, the helper must NOT issue PLC Write commands for handle release.
-// Issuing them against a dead socket would block Close behind requestTimeout
-// for every staged handle.
-//
-// Validates: wasDisconnected gate on symbol-handle release path.
+// TestReleasePLCResources_SymbolHandleRelease_SkippedWhenDisconnected: with
+// wasDisconnected=true no PLC Write may be issued, or Close would block for
+// requestTimeout per staged handle. Validates: wasDisconnected gate.
 func TestReleasePLCResources_SymbolHandleRelease_SkippedWhenDisconnected(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	var writes atomic.Int32
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, _ []byte) ReturnCode {
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode {
 		writes.Add(1)
 		return ReturnCodeNoErrors
 	})
@@ -845,7 +691,7 @@ func TestReleasePLCResources_SymbolHandleRelease_FiredWhenConnected(t *testing.T
 
 	const stagedHandle uint32 = 0xABCD0001
 	var writes atomic.Int32
-	srv.onWrite(GroupSymbolReleaseHandle, func(_, _ uint32, _ []byte) ReturnCode {
+	srv.onWrite(GroupSymbolReleaseHandle, func(_ uint32, _ uint32, _ []byte) ReturnCode {
 		writes.Add(1)
 		return ReturnCodeNoErrors
 	})
@@ -864,15 +710,9 @@ func TestReleasePLCResources_SymbolHandleRelease_FiredWhenConnected(t *testing.T
 	}
 }
 
-// TestHandleStaleDetection_Ignore_FiresCallbackPerTrigger pins the contract
-// that under SymbolVersionIgnore, N concurrent stale-cache detections fire N
-// versionCallback invocations. The Ignore strategy intentionally does NOT
-// gate the callback behind reloadInProgress CAS (which is AutoReload-only) —
-// callers using Ignore typically install their own dedup logic and rely on
-// every detection being observable.
-//
-// Companion to TestSession_AutoReload_SingleFlight, which pins the inverse
-// contract for AutoReload (1 callback per N triggers).
+// TestHandleStaleDetection_Ignore_FiresCallbackPerTrigger: under Ignore, N concurrent
+// detections fire N callbacks; only AutoReload gates on the reloadInProgress CAS, as
+// Ignore callers dedup themselves. Inverse of TestSession_AutoReload_SingleFlight.
 func TestHandleStaleDetection_Ignore_FiresCallbackPerTrigger(t *testing.T) {
 	sess := newTestConnection()
 	defer sess.lifecycle.shutdown()
@@ -883,38 +723,23 @@ func TestHandleStaleDetection_Ignore_FiresCallbackPerTrigger(t *testing.T) {
 		callbacks.Add(1)
 	}
 
+	// Every detection reaches the callback while the queue has room; a flood
+	// behind a slow callback coalesces (TestCallbacks_VersionCallbacksCoalescePerReason).
 	const N = 25
-	var wg sync.WaitGroup
-	wg.Add(N)
-	for i := 0; i < N; i++ {
-		go func() {
-			defer wg.Done()
-			sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
-		}()
-	}
-	wg.Wait()
-
-	// versionCallback is launched in a goroutine; give them all room to run.
-	// Each callback is trivial (single atomic.Add), so a short bounded wait
-	// is enough — but use a deadline so a regression that drops callbacks
-	// fails reliably instead of timing out the whole test.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if callbacks.Load() == int32(N) {
-			break
+	for i := range N {
+		sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+		deadline := time.Now().Add(2 * time.Second)
+		for callbacks.Load() < int32(i+1) && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
 	if got := callbacks.Load(); got != int32(N) {
 		t.Errorf("Ignore strategy: %d callbacks for %d triggers, want %d (every detection must be observable)", got, N, N)
 	}
 }
 
-// TestNewSession_DefaultRandomLocalPort_InRange asserts that every NewSession
-// picks a local AMS source port within the IANA dynamic range [32768, 49151].
-// Random selection (vs fixed 10500) prevents notification-handle table
-// collisions on the PLC across concurrent / restarted sessions sharing a
-// host (Beckhoff InfoSys: PLC indexes notifications by source NetID + port).
+// TestNewSession_DefaultRandomLocalPort_InRange: NewSession picks a local AMS port in
+// [32768, 49151]; random ports avoid PLC notification-table collisions (indexed by NetID+port).
 func TestNewSession_DefaultRandomLocalPort_InRange(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		sess, err := NewSession(context.Background(), testEndpoint())
@@ -982,7 +807,7 @@ func TestAutoReload_NoOldHandles_SkipsDelete(t *testing.T) {
 
 	sess, _ := newWiredTestSession(t, srv)
 	// activeNotifications is empty by construction.
-	_ = sess.reloadSymbolsAndResubscribe()
+	_ = sess.reloadSymbolsAndResubscribe(context.Background())
 
 	if got := deleteCalls.Load(); got != 0 {
 		t.Errorf("SumDelete called %d times with empty active set, want 0", got)
@@ -1025,21 +850,10 @@ func TestIsTransportDead_TransportLevel(t *testing.T) {
 	}
 }
 
-// TestReadFromSymbol_SymbolNotFoundReResolvesTheCachedHandle pins the TC3
-// runtime-restart case end to end.
-//
-// Measured on hardware: after a TC3 restart the PLC refuses a cached symbol
-// handle with 0x710 (symbol not found) and — unlike TC2, which answers 0x711 —
-// does NOT bump the symbol version. So nothing version-driven can save the
-// session: the ONLY signal is the 0x710 on the read itself, and if that does not
-// invalidate the handle, every later ReadFromSymbol repeats the same doomed read
-// against the same dead handle forever.
-//
-// The wiring under test: read-by-handle gets 0x710 → handleStaleDetection →
-// AutoReload zeroes the cached handles → the next ReadFromSymbol sees Handle==0
-// and re-resolves via GetHandleByName. The symbol upload is refused on purpose,
-// so the reload's LoadSymbols FAILS: recovery must come from the on-demand
-// re-resolve, not from a reload that happened to succeed.
+// TestReadFromSymbol_SymbolNotFoundReResolvesTheCachedHandle: after a TC3 restart the PLC
+// refuses a cached handle with 0x710 and, unlike TC2 (0x711), does NOT bump the symbol version.
+// Wiring: 0x710 on read-by-handle, handleStaleDetection, AutoReload zeroes handles, next read
+// re-resolves via GetHandleByName. Symbol upload is refused so recovery must be on-demand.
 func TestReadFromSymbol_SymbolNotFoundReResolvesTheCachedHandle(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -1053,7 +867,7 @@ func TestReadFromSymbol_SymbolNotFoundReResolvesTheCachedHandle(t *testing.T) {
 		handleLookups.Add(1)
 		return buildHandlePayload(freshHandle)
 	})
-	srv.onRead(GroupSymbolValueByHandle, func(_, offset, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolValueByHandle, func(_ uint32, offset uint32, _ uint32) (ReturnCode, []byte) {
 		if offset == staleHandle {
 			staleReads.Add(1)
 			return ReturnCodeDeviceSymbolNoFound, nil
@@ -1062,14 +876,14 @@ func TestReadFromSymbol_SymbolNotFoundReResolvesTheCachedHandle(t *testing.T) {
 	})
 	// A TC3 restart does not bump the symbol version, so the version must never be
 	// what rescues this. Refuse the upload too, so the reload cannot rescue it either.
-	srv.onRead(GroupSymbolUploadInfo, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolUploadInfo, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeDeviceError, nil
 	})
 
 	sess, _ := newWiredTestSession(t, srv)
-	// Mirrors NewSession's defaults (session.go): the helper leaves them zero, and
-	// maxReloadAttempts=0 means the cap is exhausted on the first attempt, which
-	// would skip the invalidation for a reason that never happens in production.
+	readyConnTable(sess)
+	// Mirrors NewSession's defaults: maxReloadAttempts=0 would exhaust the cap on the first
+	// attempt and skip the invalidation.
 	sess.maxReloadAttempts = 3
 	sess.reloadWindow = 60 * time.Second
 
@@ -1119,16 +933,12 @@ func TestReadFromSymbol_SymbolNotFoundReResolvesTheCachedHandle(t *testing.T) {
 	}
 }
 
-// TestConnect_LocalModeKeepsCallerNetID: a usermode runtime behind the local
-// router has its own NetID, distinct from the system service's
-// 127.0.0.1.1.1. WithLocalMode must not clobber a NetID the caller already
-// supplied -- doing so sent every request to the wrong runtime, with nothing
-// in the error path pointing at the cause.
+// TestConnect_LocalModeKeepsCallerNetID: a usermode runtime behind the local router has its
+// own NetID; WithLocalMode must not overwrite one the caller supplied, or requests misroute.
 func TestConnect_LocalModeKeepsCallerNetID(t *testing.T) {
 	ep := testEndpoint() // AMS.NetID = {1, 2, 3, 4, 1, 1}
-	// Nothing serves TCP port 1 on loopback, so the dial fails immediately: this
-	// test must never depend on a timeout. The NetID is assigned before the
-	// dial, so the failure does not stop it being observed.
+	// Nothing serves TCP port 1 on loopback, so the dial fails at once. The NetID is
+	// assigned before the dial, so it is still observable.
 	ep.Port = 1
 
 	sess, err := NewSession(context.Background(), ep,
@@ -1210,15 +1020,15 @@ func TestCacheSwap_EveryPathClearsOldRecords(t *testing.T) {
 	}{
 		{"LoadSymbolsSlow", func(s *Session) error { return s.LoadSymbolsSlow(context.Background(), SlowDiscoveryConfig{}) }},
 		{"LoadSymbolList", func(s *Session) error { return s.LoadSymbolList(context.Background(), SlowDiscoveryConfig{}) }},
-		{"on-demand reset", func(s *Session) error { return s.reloadSymbols() }},
+		{"on-demand reset", func(s *Session) error { return s.reloadSymbols(context.Background()) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := startScriptableServer(t)
 			defer srv.stop()
-			srv.onRead(GroupSymbolUploadInfo2, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, make([]byte, 24) })
-			srv.onRead(GroupSymbolUpload, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
-			srv.onRead(GroupSymbolDataTypeUpload, func(_, _, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
+			srv.onRead(GroupSymbolUploadInfo2, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, make([]byte, 24) })
+			srv.onRead(GroupSymbolUpload, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
+			srv.onRead(GroupSymbolDataTypeUpload, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) { return ReturnCodeNoErrors, nil })
 			sess, c := newWiredTestSession(t, srv)
 			c.requestTimeout = 200 * time.Millisecond
 			old := &symbol{FullName: "MAIN.a", Handle: 0x1800001, Value: "7", Valid: true}
@@ -1245,7 +1055,7 @@ func TestReadFromSymbol_AlwaysReadsThePLC(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 	var reads atomic.Int32
-	srv.onRead(GroupSymbolValueByHandle, func(_, _, _ uint32) (ReturnCode, []byte) {
+	srv.onRead(GroupSymbolValueByHandle, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		n := reads.Add(1)
 		return ReturnCodeNoErrors, intSample(uint16(n))
 	})

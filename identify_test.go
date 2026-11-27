@@ -9,9 +9,8 @@ import (
 	"time"
 )
 
-// buildIdentifyResponse assembles a response of the shape a TwinCAT router
-// sends, so the parser is tested against the documented layout rather than
-// against itself.
+// buildIdentifyResponse assembles a response shaped like a TwinCAT router's, so the parser is
+// tested against the documented layout, not against itself.
 func buildIdentifyResponse(invokeID uint32, netID [6]byte, port uint16, tags [][2]any) []byte {
 	var tagBytes []byte
 	for _, t := range tags {
@@ -172,10 +171,8 @@ func TestBuildIdentifyPacket(t *testing.T) {
 	}
 }
 
-// startFlakyIdentifyResponder stands in for an AMS router on a lossy network.
-// It ignores the first `dropFirst` requests, then answers — optionally sending
-// an unrelated datagram first, which port 48899 really does carry (route
-// registration replies share it).
+// startFlakyIdentifyResponder stands in for an AMS router on a lossy network: ignores the first
+// dropFirst requests, then answers, optionally after an unrelated datagram.
 func startFlakyIdentifyResponder(t *testing.T, dropFirst int, sendStray bool) (host string, port int, stop func()) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})

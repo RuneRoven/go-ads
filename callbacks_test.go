@@ -154,3 +154,85 @@ func TestCallbacks_BlockingCallbackDoesNotStallTheShell(t *testing.T) {
 		synctest.Wait()
 	})
 }
+
+// Validates: R-SES-026. onDisconnect and onReconnect run on the callbacks
+// goroutine in the order they happened, however long each takes.
+func TestCallbacks_DisconnectBeforeReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var order []string
+		note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
+		sess := &Session{logger: slog.New(slog.DiscardHandler)}
+		sess.onDisconnect = func() { time.Sleep(10 * time.Millisecond); note("down") }
+		sess.onReconnect = func() { note("up") }
+		for range 3 {
+			sess.tellDisconnect()
+			sess.tellReconnect()
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if want := []string{"down", "up", "down", "up", "down", "up"}; !slices.Equal(order, want) {
+			t.Errorf("callbacks ran %v, want %v", order, want)
+		}
+		sess.cbs.Load().stop()
+	})
+}
+
+// A version callback queued behind a slow one folds into the one already
+// waiting for the same reason.
+func TestCallbacks_VersionCallbacksCoalescePerReason(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		var mu sync.Mutex
+		calls := map[Reason]int{}
+		sess := &Session{logger: slog.New(slog.DiscardHandler)}
+		sess.versionCallback = func(r Reason) {
+			if r == ReasonReloadCapExhausted {
+				<-release
+			}
+			mu.Lock()
+			calls[r]++
+			mu.Unlock()
+		}
+		sess.tellVersion(ReasonReloadCapExhausted)
+		synctest.Wait()
+		for range 3 * callbackQueue {
+			sess.tellVersion(ReasonOnlineChange)
+		}
+		close(release)
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		if n := calls[ReasonOnlineChange]; n == 0 || n > callbackQueue {
+			t.Errorf("%d online-change callbacks for %d reports with the queue full, want 1..%d", n, 3*callbackQueue, callbackQueue)
+		}
+		sess.cbs.Load().stop()
+	})
+}
+
+// What was queued before stop is still delivered; nothing after it is.
+func TestCallbacks_QueuedBeforeStopIsDelivered(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var got eventLog
+		release := make(chan struct{})
+		cb := newCallbacks(func(ev Event) {
+			if ev.Kind == EventReconnecting {
+				<-release
+			}
+			got.add(ev)
+		}, slog.New(slog.DiscardHandler))
+		go cb.run()
+		cb.enqueue(Event{Kind: EventReconnecting})
+		synctest.Wait()
+		cb.enqueue(Event{Kind: EventReconnected})
+		cb.stop()
+		cb.enqueue(Event{Kind: EventReconnectGaveUp})
+		close(release)
+		synctest.Wait()
+		if k := got.kinds(); !slices.Equal(k, []EventKind{EventReconnecting, EventReconnected}) {
+			t.Errorf("delivered %v, want Reconnecting then Reconnected", k)
+		}
+	})
+}

@@ -245,7 +245,7 @@ func checkGrid[M any, S ~int, E any](t *testing.T, file string, d *fsmDef[M, S, 
 		return
 	}
 	out := string(src[:i+len(begin)]) + want.String() + string(src[j:])
-	if err := os.WriteFile(file, []byte(out), 0o644); err != nil {
+	if err := os.WriteFile(file, []byte(out), 0o600); err != nil { //nolint:gosec // file is one of our own sources, from a fixed list
 		t.Fatal(err)
 	}
 }

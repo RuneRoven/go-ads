@@ -16,7 +16,7 @@ const (
 	CategoryBug       Category = "bug"       // a defect in this library
 )
 
-// The catalogue: every code the library returns or logs. ERRORS.md is generated
+// The catalog: every code the library returns or logs. ERRORS.md is generated
 // from it (go test -run TestErrorCatalogueMatchesDoc -update).
 const (
 	// ams layer
@@ -56,7 +56,6 @@ const (
 	CodeSessionClosed                 Code = "ads.session.closed"
 	CodeSessionCloseTimeout           Code = "ads.session.close_timeout"
 	CodeSessionCloseFailed            Code = "ads.session.close_failed"
-	CodeSessionFSMInvalid             Code = "ads.session.fsm_invalid"
 	CodeSessionReconnectTakeover      Code = "ads.session.reconnect_takeover"
 	CodeSessionHandshakeUnbalanced    Code = "ads.session.handshake_unbalanced"
 	CodeConfigOptionRejected          Code = "ads.config.option_rejected"
@@ -149,7 +148,7 @@ type codeDef struct {
 	doc          string
 }
 
-var catalogue = map[Code]codeDef{
+var catalog = map[Code]codeDef{
 	CodeTCPDialFailed:                   {category: CategoryTransient, doc: "TCP connect to the PLC failed"},
 	CodeTCPDroppedEstablished:           {category: CategoryTransient, sentinels: []error{ErrEstablishedDropped}, doc: "connection that had carried frames was closed"},
 	CodeTCPReadFailed:                   {category: CategoryTransient, doc: "socket read failed for another reason"},
@@ -184,7 +183,6 @@ var catalogue = map[Code]codeDef{
 	CodeSessionClosed:                   {category: CategoryTransient, sentinels: []error{ErrDisconnected, ErrTransportClosed}, doc: "session closed while an operation ran"},
 	CodeSessionCloseTimeout:             {category: CategoryTransient, doc: "Close didn't wait for in-flight reconnect"},
 	CodeSessionCloseFailed:              {category: CategoryBug, doc: "Close returned an error in stale-detection path"},
-	CodeSessionFSMInvalid:               {category: CategoryBug, doc: "invalid session state transition"},
 	CodeSessionReconnectTakeover:        {category: CategoryBug, doc: "leftover Reconnecting state adopted"},
 	CodeSessionHandshakeUnbalanced:      {category: CategoryBug, doc: "handshake counter imbalance"},
 	CodeConfigOptionRejected:            {category: CategoryConfig, doc: "invalid option ignored; default kept"},

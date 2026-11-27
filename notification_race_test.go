@@ -13,25 +13,11 @@ import (
 	"time"
 )
 
-// notification_race_test.go — subscribe-race regression tests.
-//
-// Regression guarded here (shipped in v2.2.0, bisected on TC2 hardware
-// 2026-08-20): the PLC-side notification handle exists the moment
-// AddDeviceNotification returns, so the PLC can emit the first sample before
-// activeNotifications carries the handle. Two failures followed from that:
-//
-//  1. The sample was dropped. Harmless for a cyclic tag (later samples land
-//     on the normal path) but total loss for a static symbol, which emits
-//     exactly once at subscribe.
-//  2. The orphan reaper treated the handle as leaked and deleted the
-//     subscription off the PLC, so the tag never streamed again. On TC2 —
-//     which answers 0x0701 to the sum command, forcing one Add per symbol —
-//     a 40-symbol batch takes far longer than the 100 ms race window, and
-//     30 of 40 tags were reaped.
+// Subscribe-race regressions: the PLC handle exists when AddDeviceNotification returns, so a first
+// sample can precede activeNotifications binding it: dropped (fatal for static symbols) or reaped.
 
-// preSeedTypedSymbol primes the cache with a symbol whose handle is non-zero
-// so getSymbol resolves without a GetHandleByName roundtrip. INT/2 parses
-// against a nil datatypes map.
+// preSeedTypedSymbol caches a symbol with a non-zero handle so getSymbol skips GetHandleByName;
+// INT/2 parses against a nil datatypes map.
 func preSeedTypedSymbol(sess *Session, name string, handle uint32) *symbol {
 	sym := &symbol{
 		FullName: name,
@@ -88,9 +74,8 @@ func TestSubscribeRace_EarlySampleReplayedAfterCommit(t *testing.T) {
 	const plcHandle = 0x1234
 	var addSeen atomic.Int32
 	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
-		// Only the caller's subscription gets plcHandle and the early sample; the
-		// session's own heartbeat (registered first) gets another handle, as a
-		// real PLC would give it.
+		// Only the caller's subscription gets plcHandle and the early sample; the heartbeat (registered
+		// first) gets another handle, as a real PLC would.
 		if addSeen.Add(1); Group(req.Group) == GroupSymbolVersion {
 			return addNotifResponse{Handle: plcHandle + 0x100}
 		}
@@ -131,11 +116,9 @@ func TestSubscribeRace_EarlySampleReplayedAfterCommit(t *testing.T) {
 	}
 }
 
-// TestSubscribeRace_BatchOnSumUnsupportedPLC reproduces the TC2 shape: the sum
-// command is unsupported, so AddSymbolNotifications degrades to one Add per
-// symbol with enough latency that the batch outlasts subscribeRaceWindow. The
-// first symbol streams while the last is still registering. Every early sample
-// must survive and no handle may be reaped.
+// TestSubscribeRace_BatchOnSumUnsupportedPLC reproduces TC2: no sum command, so one Add per
+// symbol and the batch outlasts subscribeRaceWindow. Every early sample must survive and no
+// handle may be reaped.
 func TestSubscribeRace_BatchOnSumUnsupportedPLC(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -155,10 +138,9 @@ func TestSubscribeRace_BatchOnSumUnsupportedPLC(t *testing.T) {
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	// Mark the sum command unsupported, as TC2 does by answering 0x0701 to
-	// group 0xF085. SumAddDeviceNotification then degrades to one Add per
-	// symbol — the condition under which the batch outlasts the race window.
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	// Mark sum unsupported as TC2 does (0x0701 on group 0xF085): SumAddDeviceNotification degrades to
+	// one Add per symbol, so the batch outlasts the race window.
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 
@@ -223,18 +205,16 @@ func TestSubscribeRace_BatchOnSumUnsupportedPLC(t *testing.T) {
 	}
 }
 
-// TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd pins the per-item bind:
-// on a PLC that rejects the sum command, each handle must be in
-// activeNotifications before fallbackWindow more Adds are issued. Binding
-// the whole batch at the end instead leaves the early handles unrecognisable
-// for the rest of the batch, which is what the PLC is streaming into.
+// TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd pins the per-item bind: on a PLC rejecting
+// the sum command each handle must be in activeNotifications before fallbackWindow more Adds go
+// out; binding at batch end leaves early handles unrecognizable while the PLC streams into them.
 func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 
@@ -247,9 +227,8 @@ func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
 		configs[i] = NotificationConfig{SymbolName: names[i], TransmissionMode: TransModeServerOnChange}
 	}
 
-	// Adds run fallbackWindow at a time, so the PLC hands out handles in the
-	// order requests arrive, not the batch order. The guarantee is per item:
-	// item i is bound before the Add for item i+fallbackWindow goes out.
+	// Adds run fallbackWindow at a time, so handles follow request arrival order; the guarantee is
+	// per item: item i is bound before the Add for item i+fallbackWindow is sent.
 	var mu sync.Mutex
 	handleOf := make(map[int]uint32) // batch index -> handle the PLC gave it
 	var unboundAtNextAdd []uint32
@@ -303,20 +282,17 @@ func TestSubscribeRace_BatchBindsEachHandleBeforeNextAdd(t *testing.T) {
 	}
 }
 
-// TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch: an epoch bump is not by
-// itself evidence that anything was stranded. A caller running LoadSymbols /
-// RefreshSymbols in parallel advances the epoch but never touches
-// activeNotifications, so entries this batch bound are alive on both sides. The
-// amendment used to key on the epoch and tore them down anyway: reported
-// Skipped, then deleted PLC-side — a working subscription destroyed by an
-// unrelated cache refresh. It must key on an actual notification sweep.
+// TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch: an epoch bump alone is not evidence of a
+// stranded batch; a parallel LoadSymbols/RefreshSymbols advances it without touching
+// activeNotifications. Teardown must key on an actual notification sweep, not the epoch, or a
+// working subscription is destroyed by an unrelated cache refresh.
 func TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 
@@ -356,9 +332,8 @@ func TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch(t *testing.T) {
 		t.Fatalf("AddSymbolNotifications: %v", err)
 	}
 
-	// Item 0 was committed before the bump and nothing swept it: it stays a
-	// success. (Items after the bump are legitimately refused — their symbol
-	// handles came from the pre-reload cache.)
+	// Item 0 was committed before the bump and not swept: it stays a success. Later items are refused
+	// because their symbol handles came from the pre-reload cache.
 	if results[0].Skipped != nil {
 		t.Errorf("results[0] (%s) Skipped = %v; a plain symbol reload strands nothing", names[0], results[0].Skipped)
 	}
@@ -380,21 +355,17 @@ func TestSubscribeRace_PlainSymbolReloadDoesNotStrandBatch(t *testing.T) {
 	}
 }
 
-// TestOrphanReaperArmedAfterAbortedBatch: an Add whose reply is lost to a
-// transport failure may have created a registration on the PLC whose handle
-// number this side never learned. Nothing can delete a number nobody has, so the
-// only cleanup is the orphan reaper firing when that handle next streams — which
-// makes "the reaper is armed once an aborted batch returns" a load-bearing claim
-// rather than a detail. It would not hold if the batch left its subscribe window
-// open: while the window is open an unknown handle is presumed to be ours and the
-// sample is buffered instead.
+// TestOrphanReaperArmedAfterAbortedBatch: an Add whose reply is lost may leave a PLC registration
+// with a handle we never learned; only the orphan reaper can clean it once it streams. The reaper
+// must be armed once an aborted batch returns: while the subscribe window is open an unknown
+// handle is presumed ours and buffered instead.
 func TestOrphanReaperArmedAfterAbortedBatch(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 
@@ -420,9 +391,8 @@ func TestOrphanReaperArmedAfterAbortedBatch(t *testing.T) {
 	nextHandle.Store(0xC00)
 	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
 		if adds.Add(1) == 2 {
-			// Answer late enough that the caller's deadline expires first: the PLC
-			// created a registration whose reply this side never used, which is the
-			// shape that leaves an unknown handle behind.
+			// Answer after the caller's deadline: the PLC created a registration whose reply was never used,
+			// leaving an unknown handle behind.
 			time.Sleep(600 * time.Millisecond)
 		}
 		return addNotifResponse{Handle: nextHandle.Add(1)}
@@ -467,22 +437,16 @@ func TestOrphanReaperArmedAfterAbortedBatch(t *testing.T) {
 	}
 }
 
-// TestSubscribeRace_ConnectionDropsMidBatch is the realistic trigger: not an
-// engineer doing an online change, but the link failing while a sum-unsupported
-// PLC is being subscribed one Add at a time. The stub answers two Adds and then
-// drops the TCP connection outright.
-//
-// What must hold afterwards: every config has a verdict, nothing claims success
-// without a handle, and the reported successes match what is actually bound —
-// a result set that lies about the transport being alive is the failure mode
-// this whole branch exists to eliminate.
+// TestSubscribeRace_ConnectionDropsMidBatch: the link drops after two Adds on a sum-unsupported
+// PLC. Every config must get a verdict, none may claim success without a handle, and reported
+// successes must match what is bound; results must not lie about the transport being alive.
 func TestSubscribeRace_ConnectionDropsMidBatch(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 	// Don't let the drop spawn a reconnect that races the assertions.
@@ -542,19 +506,17 @@ func TestSubscribeRace_ConnectionDropsMidBatch(t *testing.T) {
 	}
 }
 
-// TestSubscribeRace_ConnectionDropsMidBatchAtScale is the same failure at field
-// size. It pins the cost, because the cost IS the bug: a dead transport is not
-// marked dead (only Client.Close sets tx.disconnected — listen's drop path just
-// fires ondrop), so every remaining Add waits out its own request timeout on a
-// corpse. 40 symbols dropping early means the batch holds the subscribe window open for
-// minutes, and the orphan reaper is disabled for every second of it.
+// TestSubscribeRace_ConnectionDropsMidBatchAtScale pins the cost at field size: a dead transport
+// is not marked dead (only Client.Close sets tx.disconnected; listen's drop path fires ondrop), so
+// each remaining Add waits out its own timeout, holding the subscribe window open and the reaper
+// off for a long time.
 func TestSubscribeRace_ConnectionDropsMidBatchAtScale(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
 
 	sess, c := newWiredTestSession(t, srv, WithRequestTimeout(300*time.Millisecond))
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 	c.SetOnDrop(nil)
@@ -602,9 +564,8 @@ func TestSubscribeRace_ConnectionDropsMidBatchAtScale(t *testing.T) {
 	}
 	t.Logf("verdicts: %d success, %d transport-failure, %d other", successes, transportFailures, other)
 
-	// The batch must give up once the transport is confirmed dead rather than
-	// waiting out a timeout per remaining symbol. With a 300ms timeout, honest
-	// abort finishes in well under a second; the pre-fix behaviour is ~37 x 300ms.
+	// The batch must give up once the transport is confirmed dead, not wait out a timeout per
+	// remaining symbol: with a 300ms timeout an honest abort takes well under a second.
 	if elapsed > 5*time.Second {
 		t.Errorf("batch took %v after the link died — it is timing out per symbol instead of aborting", elapsed)
 	}
@@ -617,18 +578,10 @@ func TestSubscribeRace_ConnectionDropsMidBatchAtScale(t *testing.T) {
 	}
 }
 
-// TestSubscribeFallback_AMSRouterErrorAbortsBatch is the deliberate sibling of
-// the test above, one failure mode over: instead of the socket dying, the AMS
-// router keeps answering and refuses every request. That is what a TwinCAT
-// system dropping into CONFIG does — port 851 stops existing, the connection
-// stays up, and each reply carries AMS ErrorCode 0x06.
-//
-// The router's refusal must not be recorded as a per-item PLC verdict. Skipped
-// == nil means "Error carries the PLC-side return code" (cmd_sum.go's
-// SumNotificationResult contract), so mislabelling here tells the consumer the
-// runtime individually rejected 37 named symbols it never saw — destroying the
-// ErrNotificationTransportFailure retry signal that is the documented way to
-// know the batch is worth retrying.
+// TestSubscribeFallback_AMSRouterErrorAbortsBatch: the router stays up but refuses every request
+// (TwinCAT in CONFIG: port 851 gone, AMS ErrorCode 0x06). That must not be recorded as a per-item
+// PLC verdict (Skipped == nil means Error carries the PLC return code, cmd_sum.go); it must surface
+// as ErrNotificationTransportFailure, the retry signal.
 func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -636,7 +589,7 @@ func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	// No heartbeat: its Add would take one of the router's allowed slots.
 	sess, c := newWiredTestSession(t, srv, WithRequestTimeout(300*time.Millisecond), WithoutNotificationHeartbeat())
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 	c.SetOnDrop(nil)
@@ -652,7 +605,7 @@ func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	var nextHandle atomic.Uint32
 	nextHandle.Store(0x500)
 	var adds atomic.Int32
-	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+	srv.onAddDeviceNotification(func(_ addNotifRequest) addNotifResponse {
 		adds.Add(1)
 		return addNotifResponse{Handle: nextHandle.Add(1)}
 	})
@@ -710,12 +663,9 @@ func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	}
 }
 
-// TestOrphanDeleteAbortReason covers the reaper's last-moment guards directly.
-// The previous pair of tests for this did not: one held the subscribe window open and
-// asserted no Delete RPC, but with the counter set dispatch takes the buffer
-// branch and never reaches the reaper at all, so the assertion held for the
-// wrong reason; the other raced an unsynchronised goroutine against a Store and
-// would flake on a loaded machine.
+// TestOrphanDeleteAbortReason covers the reaper's last-moment guards directly. Holding the
+// subscribe window open and asserting no Delete would pass for the wrong reason: dispatch takes
+// the buffer branch and never reaches the reaper.
 func TestOrphanDeleteAbortReason(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -773,7 +723,7 @@ func TestOrphanDeleteAbortReason(t *testing.T) {
 	}
 }
 
-// TestOrphanDelete_BuffersRatherThanReapsWhileSubscribing keeps the behavioural
+// TestOrphanDelete_BuffersRatherThanReapsWhileSubscribing keeps the behavioral
 // half of what the old test was really checking: with a subscribe in flight an
 // unknown sample is parked, so the reaper is never even consulted.
 func TestOrphanDelete_BuffersRatherThanReapsWhileSubscribing(t *testing.T) {
@@ -839,11 +789,9 @@ func TestSubscribeRace_UncommittedSamplesDiscarded(t *testing.T) {
 	}
 }
 
-// TestReplayEarlySamples_LeavesUnboundHandleParked: a handle still absent from
-// activeNotifications must stay in the buffer. Its commit may yet arrive, and
-// dispatching it would take the unknown-handle path and schedule an orphan
-// delete against a handle we may be about to own. endSubscribe's discard is
-// what clears it, not replay.
+// TestReplayEarlySamples_LeavesUnboundHandleParked: a handle absent from activeNotifications
+// stays buffered: its commit may still arrive, and dispatching it would schedule an orphan delete
+// on a handle we may be about to own. endSubscribe's discard clears it, not replay.
 func TestReplayEarlySamples_LeavesUnboundHandleParked(t *testing.T) {
 	sess := newNotifTestSession()
 	sess.lifecycle.ctx, sess.lifecycle.shutdown = context.WithCancel(context.Background())
@@ -863,13 +811,10 @@ func TestReplayEarlySamples_LeavesUnboundHandleParked(t *testing.T) {
 	}
 }
 
-// TestBufferEarlySample_SelfHealsWhenCommitLandedFirst is the regression for the
-// lost static-symbol sample. dispatchSample releases notifications.lock before
-// it buffers, so the commit and its replay can both complete in that gap —
-// leaving the sample parked after the only replay that would have collected it.
-// Buffering therefore re-checks, and delivers the sample itself if the handle is
-// bound by then. Constructed deterministically: the handle is already bound when
-// bufferEarlySample runs, which is exactly the state that interleaving produces.
+// TestBufferEarlySample_SelfHealsWhenCommitLandedFirst guards the lost static-symbol sample:
+// dispatchSample releases notifications.lock before buffering, so commit and replay can both
+// finish in that gap and strand the sample. Buffering re-checks and delivers it itself; the test
+// binds the handle first to build that state.
 func TestBufferEarlySample_SelfHealsWhenCommitLandedFirst(t *testing.T) {
 	sess := newNotifTestSession()
 	sess.lifecycle.ctx, sess.lifecycle.shutdown = context.WithCancel(context.Background())
@@ -929,21 +874,10 @@ func TestEndSubscribe_DiscardIsAtomicWithDecrement(t *testing.T) {
 	}
 }
 
-// TestEndSubscribe_DiscardIsAtomicWithDecrement_Concurrent is the atomicity half
-// the test above cannot reach: single-threaded, it only shows the count is
-// honoured. An outgoing endSubscribe runs on one goroutine while a newcomer opens
-// its own window and parks a sample on another; closing the subscribe and
-// deciding what may be discarded have to be one critical section, or the outgoing
-// call sees nothing in flight after the newcomer has already buffered and wipes
-// its sample.
-//
-// The ordering is forced rather than raced. An earlier version released both
-// goroutines together and asserted the same thing — but the outgoing side only
-// had to reach a mutex while the newcomer had to open a window AND allocate,
-// copy and insert a sample, so the outgoing side won essentially always, and when
-// it wins the buffer is still empty and every assertion holds for free. It passed
-// with the critical section split three different ways (measured, 15k rounds).
-// Sequencing it means one round is enough to kill a split.
+// TestEndSubscribe_DiscardIsAtomicWithDecrement_Concurrent: closing a subscribe and deciding
+// what to discard must be one critical section, or an outgoing endSubscribe wipes a newcomer's
+// buffered sample. Ordering is forced, not raced: a raced version passed with the section split
+// three ways, since the outgoing side nearly always won with an empty buffer.
 func TestEndSubscribe_DiscardIsAtomicWithDecrement_Concurrent(t *testing.T) {
 	ctx := context.Background()
 
@@ -1025,11 +959,9 @@ func TestBufferEarlySample_CopiesContent(t *testing.T) {
 	}
 }
 
-// TestSubscribeRaceActive covers the two independent triggers and the negative
-// case. Cases go through beginSubscribe rather than poking the counter, so a case
-// that claims a subscribe is open has one that really is: an out-of-band counter
-// raise used to reach a fail-open branch that returned true unconditionally, and
-// the table pinned that as if it were the spec.
+// TestSubscribeRaceActive covers the two independent triggers and the negative case. Cases go
+// through beginSubscribe, not the raw counter, so a case claiming an open subscribe really has one
+// (an out-of-band counter raise once hit a fail-open branch returning true).
 func TestSubscribeRaceActive(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -1060,19 +992,10 @@ func TestSubscribeRaceActive(t *testing.T) {
 
 func durPtr(d time.Duration) *time.Duration { return &d }
 
-// TestSubscribeRaceActive_WedgedSubscribeExpires pins both directions of the cap,
-// which is why per-subscribe start times are tracked instead of one timestamp.
-//
-// A wedged subscribe alone must NOT hold the window open: measured from
-// lastSubscribeNs — refreshed by both begin and end — the deadline was pushed
-// forward forever by ordinary traffic and the reaper stayed off for the life of
-// the session, which is what fills the PLC handle table.
-//
-// A young subscribe running alongside a wedged one must hold it OPEN: judged on
-// the oldest open subscribe instead, the window closed while a freshly started
-// subscribe was still registering, and its first sample took the unknown-handle
-// path — not buffered, logged as a leak, an orphan delete scheduled. For a static
-// symbol that is the only sample the tag will ever emit.
+// TestSubscribeRaceActive_WedgedSubscribeExpires pins both directions of the cap (hence
+// per-subscribe start times). A wedged subscribe alone must NOT hold the window open, else ordinary
+// traffic pushes the deadline out forever and the reaper stays off. A young subscribe beside a
+// wedged one must hold it OPEN, else its first static-symbol sample is orphan-deleted as a leak.
 func TestSubscribeRaceActive_WedgedSubscribeExpires(t *testing.T) {
 	sess := newNotifTestSession()
 
@@ -1343,7 +1266,7 @@ func TestSubscribeFallback_FirstSampleBeforeBindIsDelivered(t *testing.T) {
 	defer srv.stop()
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	if !c.capabilities.SumAddNotifStateCAS(0, 2) {
+	if !c.capabilities.sumAddNotifState.CompareAndSwap(0, 2) {
 		t.Fatal("could not force SumAddNotif into the unsupported state")
 	}
 	const symbolCount = 3 * fallbackWindow
