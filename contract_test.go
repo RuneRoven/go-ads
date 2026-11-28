@@ -18,6 +18,7 @@ type livePLC struct {
 	mu   sync.Mutex
 	live map[uint32]addNotifRequest
 	adds []addNotifRequest // every successful add, heartbeat included
+	at   []time.Time       // when each add in adds was answered
 	dels []uint32
 	next uint32
 	// delCode answers deletes of handles the PLC no longer holds.
@@ -27,8 +28,17 @@ type livePLC struct {
 	// capacity, when above 0, is how many user registrations the PLC carries;
 	// adds past it are refused with 0x716 (no more handles).
 	capacity atomic.Int32
-	quit     chan struct{}
-	done     chan struct{}
+	// deaf makes new user registrations succeed but never deliver.
+	deaf atomic.Bool
+	// refuseBeat refuses heartbeat registrations.
+	refuseBeat atomic.Bool
+	// firstOnly delivers one sample per registration, as an unchanging
+	// on-change symbol does.
+	firstOnly atomic.Bool
+	quiet     map[uint32]bool // registered, never delivering
+	pushed    map[uint32]bool
+	quit      chan struct{}
+	done      chan struct{}
 }
 
 const sampleEvery = 100 * time.Millisecond
@@ -38,6 +48,7 @@ func startLivePLC(t *testing.T, srv *scriptableServer, names ...string) *livePLC
 	p := &livePLC{
 		srv: srv, sym: newFakeHandlePLC(t, srv, names...), live: map[uint32]addNotifRequest{},
 		next: 0x9000, quit: make(chan struct{}), done: make(chan struct{}),
+		quiet: map[uint32]bool{}, pushed: map[uint32]bool{},
 	}
 	p.delCode.Store(uint32(ReturnCodeDeviceNotifyHandleInvalid))
 	srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
@@ -46,12 +57,20 @@ func startLivePLC(t *testing.T, srv *scriptableServer, names ...string) *livePLC
 		}
 		p.mu.Lock()
 		defer p.mu.Unlock()
-		if c := int(p.capacity.Load()); c > 0 && Group(req.Group) != GroupSymbolVersion && p.liveUserLocked() >= c {
+		beat := Group(req.Group) == GroupSymbolVersion
+		if beat && p.refuseBeat.Load() {
+			return addNotifResponse{Error: ReturnCodeDeviceError}
+		}
+		if c := int(p.capacity.Load()); c > 0 && !beat && p.liveUserLocked() >= c {
 			return addNotifResponse{Error: ReturnCodeDeviceNoMoreHandles}
 		}
 		p.next++
 		p.live[p.next] = req
 		p.adds = append(p.adds, req)
+		p.at = append(p.at, time.Now())
+		if !beat && p.deaf.Load() {
+			p.quiet[p.next] = true
+		}
 		return addNotifResponse{Handle: p.next}
 	})
 	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
@@ -91,6 +110,10 @@ func (p *livePLC) run() {
 		p.mu.Lock()
 		handles := make([]uint32, 0, len(p.live))
 		for h := range p.live {
+			if p.quiet[h] || (p.firstOnly.Load() && p.pushed[h]) {
+				continue
+			}
+			p.pushed[h] = true
 			handles = append(handles, h)
 		}
 		p.mu.Unlock()
@@ -114,6 +137,64 @@ func (p *livePLC) stop() {
 // stall: deletes then answer 0x715. dropHandles answers 0x714 instead.
 func (p *livePLC) dropClient()  { p.forget(ReturnCodeDeviceClientUnknown) }
 func (p *livePLC) dropHandles() { p.forget(ReturnCodeDeviceNotifyHandleInvalid) }
+
+// dropAllButNewest forgets every registration but the latest, as an overloaded
+// CX8190 drops its oldest: the heartbeat registered last outlived the rest.
+func (p *livePLC) dropAllButNewest() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	newest := uint32(0)
+	for h := range p.live {
+		newest = max(newest, h)
+	}
+	for h := range p.live {
+		if h != newest {
+			delete(p.live, h)
+		}
+	}
+}
+
+// userAddsSince counts successful user adds after the first n adds.
+func (p *livePLC) userAddsSince(n int) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	c := 0
+	for _, r := range p.adds[min(n, len(p.adds)):] {
+		if Group(r.Group) != GroupSymbolVersion {
+			c++
+		}
+	}
+	return c
+}
+
+// passGaps lists the time between the starts of user-add passes after add n;
+// adds less than a second apart belong to one pass.
+func (p *livePLC) passGaps(n int) []time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var starts []time.Time
+	var last time.Time
+	for i := n; i < len(p.adds); i++ {
+		if Group(p.adds[i].Group) == GroupSymbolVersion {
+			continue
+		}
+		if last.IsZero() || p.at[i].Sub(last) > time.Second {
+			starts = append(starts, p.at[i])
+		}
+		last = p.at[i]
+	}
+	var gaps []time.Duration
+	for i := 1; i < len(starts); i++ {
+		gaps = append(gaps, starts[i].Sub(starts[i-1]))
+	}
+	return gaps
+}
+
+func (p *livePLC) addCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.adds)
+}
 
 func (p *livePLC) forget(code ReturnCode) {
 	p.mu.Lock()
@@ -179,6 +260,13 @@ type contractRig struct {
 
 func contractSession(t *testing.T, names []string, opts ...SessionOption) contractRig {
 	t.Helper()
+	return contractSessionMode(t, names, TransModeServerCycle, opts...)
+}
+
+// contractSessionMode subscribes names in mode; on change has no stall check,
+// so only the heartbeats can see such subscriptions die.
+func contractSessionMode(t *testing.T, names []string, mode TransMode, opts ...SessionOption) contractRig {
+	t.Helper()
 	srv := startPipeServer(t)
 	plc := startLivePLC(t, srv, names...)
 	sess := pipeSession(t, srv, opts...)
@@ -191,7 +279,7 @@ func contractSession(t *testing.T, names []string, opts ...SessionOption) contra
 	t.Cleanup(func() { close(counts.done) })
 	cfgs := make([]NotificationConfig, len(names))
 	for i, n := range names {
-		cfgs[i] = NotificationConfig{SymbolName: n, TransmissionMode: TransModeServerCycle, CycleTime: sampleEvery, MaxDelay: sampleEvery}
+		cfgs[i] = NotificationConfig{SymbolName: n, TransmissionMode: mode, CycleTime: sampleEvery, MaxDelay: sampleEvery}
 	}
 	res, err := sess.AddSymbolNotifications(context.Background(), cfgs, ch)
 	if err != nil {

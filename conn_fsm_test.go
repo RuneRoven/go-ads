@@ -2,6 +2,7 @@ package ads
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 )
@@ -9,9 +10,9 @@ import (
 // connRig drives the conn table with a hand-held clock.
 type connRig struct {
 	t    *testing.T
-	d    *fsmDef[connMachine, connState, connEvent]
 	m    *connMachine
 	s    connState
+	l    lnState // the link's state, while the session connects
 	now  time.Time
 	acts []action // everything the last step returned
 }
@@ -25,11 +26,17 @@ func testConnOpts() connOpts {
 }
 
 func newConnRig(t *testing.T, opts connOpts) *connRig {
-	return &connRig{t: t, d: connDef(), m: newConnMachine(opts), s: connDisconnected, now: time.Unix(1000, 0)}
+	return &connRig{t: t, m: newConnMachine(opts), s: connDisconnected, now: time.Unix(1000, 0)}
 }
 
 func (r *connRig) step(ev connEvent) []action {
-	r.acts = fsmStep(r.d, r.m, &r.s, r.now, ev)
+	r.acts = r.m.handle(r.now, ev)
+	r.s, r.l = r.m.state(), r.m.link.State
+	for _, a := range r.acts {
+		if u, ok := a.(actLogUnexpected); ok {
+			r.t.Errorf("in %v: %s", r.s, u.Reason)
+		}
+	}
 	return r.acts
 }
 
@@ -82,18 +89,41 @@ func firstAction[A action](acts []action) (A, bool) {
 	return zero, false
 }
 
-func TestConnTableComplete(t *testing.T) {
-	if p := fsmProblems(connDef()); len(p) != 0 {
-		t.Errorf("conn table problems: %v", p)
+func TestConnTableHasNoHoles(t *testing.T) {
+	if holes := connTable.check(connReceives); len(holes) > 0 {
+		t.Errorf("conn table holes: %v", holes)
 	}
 }
 
+// A timer a state arms on Entry is stopped by its Exit.
 func TestConnTimerArmedAndStoppedTogether(t *testing.T) {
-	checkTimersPaired(t, connDef(), func() *connMachine { return newConnMachine(testConnOpts()) })
+	for st, def := range connTable {
+		m := newConnMachine(testConnOpts())
+		m.now = time.Unix(1000, 0)
+		m.run(def.Entry)
+		m.run(def.Exit)
+		if len(m.timers) > 0 && st != connClosed {
+			t.Errorf("%v: Entry then Exit leaves timers %v armed", st, m.timers)
+		}
+	}
 }
 
-func TestConnGridMatchesTable(t *testing.T) {
-	checkGrid(t, "conn_fsm.go", connDef())
+// Every state settles under every event, outcome and fact combination.
+func TestConnTableHasNoLoops(t *testing.T) {
+	facts := []ctlValue{
+		cvFirst, cvAuto, cvExhausted, cvAgain, cvTriesLeft, cvRtNotServing,
+		cvRtRun, cvEvNotRunning, cvEvRedialOk, cvEvPeriodic, cvEvLastWaiter, cvEvSettled, cvEvPaused,
+	}
+	groups := make([][]ctlValue, 0, 2+len(facts))
+	groups = append(groups,
+		slices.Concat([]ctlValue{""}, connEventValues),
+		slices.Concat([]ctlValue{""}, connOutcomeValues))
+	for _, f := range facts {
+		groups = append(groups, []ctlValue{"", f})
+	}
+	if n := ctlNoLoops(t, "conn", connTable, groups); n == 0 {
+		t.Fatal("explored nothing")
+	}
 }
 
 // A result or a drop from an earlier connection says nothing about this one.
@@ -111,7 +141,7 @@ func TestConn_StaleGenIgnored(t *testing.T) {
 	}
 	r.fire(connTimerBackoff, connKindBackoff)
 	r.step(connEvent{Kind: connKindStepOK, Gen: old})
-	if r.s != connDialing {
+	if r.l != lnDialing {
 		t.Errorf("the old connection's dial result moved Dialing to %v", r.s)
 	}
 }
@@ -202,7 +232,7 @@ func TestConn_RuntimeDeferralNotCounted(t *testing.T) {
 	r.ok()
 	r.ok()
 	r.step(connEvent{Kind: connKindStepFail, Gen: r.m.gen, NotRunning: true})
-	if r.s != connWaitingForRun {
+	if r.l != lnWaitingRun {
 		t.Fatalf("reload refused for a stopped runtime: state %v, want WaitingForRun", r.s)
 	}
 	r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen})
@@ -214,11 +244,11 @@ func TestConn_RuntimeDeferralNotCounted(t *testing.T) {
 	r.ok()
 	r.step(connEvent{Kind: connKindRuntime, Runtime: rtNotServing})
 	r.ok()
-	if r.s != connWaitingForRun {
+	if r.l != lnWaitingRun {
 		t.Fatalf("reload with the runtime in CONFIG: state %v, want WaitingForRun", r.s)
 	}
 	r.step(connEvent{Kind: connKindRuntime, Runtime: rtRun})
-	if r.s != connReloading {
+	if r.l != lnLoading {
 		t.Errorf("runtime back in RUN: state %v, want Reloading", r.s)
 	}
 }
@@ -354,7 +384,7 @@ func TestConn_FirstConnectDropLeftToTheStep(t *testing.T) {
 	r.step(connEvent{Kind: connKindConnect, ReqID: 1})
 	r.ok()
 	r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen, Err: errors.New("reset")})
-	if r.s != connRouting {
+	if r.l != lnRouting {
 		t.Fatalf("drop during Connect moved the table to %v, want Routing", r.s)
 	}
 	stepErr := errors.New("route not served")
@@ -399,7 +429,7 @@ func (r *connRig) toRouting() {
 	r.t.Helper()
 	r.step(connEvent{Kind: connKindConnect, ReqID: 1})
 	r.ok()
-	if r.s != connRouting {
+	if r.l != lnRouting {
 		r.t.Fatalf("after the dial: state %v, want Routing", r.s)
 	}
 }
@@ -416,7 +446,7 @@ func TestConn_RouteRedialGoesThroughTheTable(t *testing.T) {
 	r.toRouting()
 	since := r.now
 	acts := r.askRedial(routePhaseActivate, false)
-	if r.s != connRedialing {
+	if r.l != lnRedialing {
 		t.Fatalf("redial asked: state %v, want Redialing", r.s)
 	}
 	if c, ok := firstAction[actCloseClient](acts); !ok || c.First {
@@ -441,7 +471,7 @@ func TestConn_RouteActivationRedialsAreCapped(t *testing.T) {
 	r.toRouting()
 	for i := range maxRouteActivationRedials {
 		r.askRedial(routePhaseActivate, false)
-		if r.s != connRedialing {
+		if r.l != lnRedialing {
 			t.Fatalf("redial %d refused: state %v", i+1, r.s)
 		}
 		if due := r.m.timers[connTimerBackoff].Sub(r.now); due != redialBackoff(i) {
@@ -468,7 +498,7 @@ func TestConn_RouteProbeRedialsLastTheGrace(t *testing.T) {
 	start := r.now
 	for r.now.Before(start.Add(routeProbeGrace - time.Second)) {
 		r.askRedial(routePhaseProbe, false)
-		if r.s != connRedialing {
+		if r.l != lnRedialing {
 			t.Fatalf("probe redial at +%v refused", r.now.Sub(start))
 		}
 		r.fire(connTimerBackoff, connKindBackoff)
@@ -476,7 +506,7 @@ func TestConn_RouteProbeRedialsLastTheGrace(t *testing.T) {
 	}
 	r.now = start.Add(routeProbeGrace)
 	r.askRedial(routePhaseProbe, false)
-	if r.s == connRedialing {
+	if r.l == lnRedialing {
 		t.Error("a probe redial was granted after the grace")
 	}
 }
@@ -494,7 +524,7 @@ func TestConn_RedialAfterRegistrationIsNotCounted(t *testing.T) {
 	r.ok()
 	for i := range maxRouteActivationRedials {
 		r.askRedial(routePhaseActivate, false)
-		if r.s != connRedialing {
+		if r.l != lnRedialing {
 			t.Fatalf("activation redial %d refused after the free one", i+1)
 		}
 		r.fire(connTimerBackoff, connKindBackoff)
@@ -534,5 +564,92 @@ func TestConn_RouteRedialsSpentOnReconnectBacksOff(t *testing.T) {
 	r.askRedial(routePhaseActivate, false)
 	if r.s != connBackoff {
 		t.Errorf("spent window on a reconnect: state %v, want Backoff", r.s)
+	}
+}
+
+// toRestoringAgain drops a ready connection and walks the reconnect to Restoring.
+func (r *connRig) toRestoringAgain() {
+	r.t.Helper()
+	r.toReady()
+	r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen, Err: errors.New("drop")})
+	r.fire(connTimerBackoff, connKindBackoff)
+	r.ok() // dial
+	r.ok() // route
+	r.ok() // reload
+	if r.s != connRestoring {
+		r.t.Fatalf("reconnect: state %v, want Restoring", r.s)
+	}
+}
+
+// An online change during a check runs one more round before Ready.
+func TestConn_ChangeDuringACheckChecksAgain(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toReady()
+	r.step(connEvent{Kind: connKindCounter})
+	r.step(connEvent{Kind: connKindCounter})
+	if _, again := firstAction[actCheck](r.ok()); !again || r.s != connChecking {
+		t.Fatalf("first round done with a change pending: state %v, check started %v; want Checking, true", r.s, again)
+	}
+	r.ok()
+	if r.s != connReady {
+		t.Errorf("second round done: state %v, want Ready", r.s)
+	}
+}
+
+// An online change while subscriptions are restored is checked once Ready.
+func TestConn_ChangeDuringRestoreIsCheckedAfter(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toRestoringAgain()
+	r.step(connEvent{Kind: connKindCounter})
+	acts := r.step(connEvent{Kind: connKindSubs, Subs: subsConverged})
+	post, ok := firstAction[actPost](acts)
+	if r.s != connReady || !ok || post.Ev.Kind != connKindCounter {
+		t.Errorf("restore done: state %v, post %+v (%v); want Ready and the owed check", r.s, post, ok)
+	}
+}
+
+// A reconnect whose subscriptions pause out of RUN waits for RUN.
+func TestConn_RestorePausedWaitsForRun(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toRestoringAgain()
+	r.step(connEvent{Kind: connKindSubs, Subs: subsPaused})
+	if r.l != lnWaitingRun {
+		t.Errorf("subs paused during a reconnect: state %v, want WaitingForRun", r.s)
+	}
+}
+
+// A connection lost while subscriptions are restored suspends them, as any
+// drop does: else the handles bound on it stay live on a dead connection.
+func TestConn_DropDuringRestoreSuspendsSubs(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toRestoringAgain()
+	acts := r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen, Err: errors.New("drop")})
+	suspended := false
+	for _, a := range acts {
+		if c, ok := a.(actSubsCmd); ok && c.Ev.Kind == subsKindSuspend {
+			suspended = true
+		}
+	}
+	if r.s != connBackoff || !suspended {
+		t.Errorf("drop during Restoring: state %v, subs suspended %v; want Backoff, true", r.s, suspended)
+	}
+}
+
+func TestLinkTableHasNoHoles(t *testing.T) {
+	if holes := linkTable.check(linkReceives); len(holes) > 0 {
+		t.Errorf("link table holes: %v", holes)
+	}
+}
+
+// A timer a link state arms on Entry is stopped by its Exit.
+func TestLinkTimerArmedAndStoppedTogether(t *testing.T) {
+	for st, def := range linkTable {
+		m := newConnMachine(testConnOpts())
+		m.now = time.Unix(1000, 0)
+		m.run(def.Entry)
+		m.run(def.Exit)
+		if len(m.timers) > 0 {
+			t.Errorf("%v: Entry then Exit leaves timers %v armed", st, m.timers)
+		}
 	}
 }

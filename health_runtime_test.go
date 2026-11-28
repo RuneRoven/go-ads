@@ -6,54 +6,70 @@ import (
 	"time"
 )
 
-// rtRig drives the runtime table with a hand-held clock.
+// rtRig drives the runtime check with a hand-held clock.
 type rtRig struct {
 	t   *testing.T
-	d   *fsmDef[runtimeMachine, rtState, rtEvent]
-	m   *runtimeMachine
-	s   rtState
+	c   *runtimeCheck
 	now time.Time
 }
 
 func newRtRig(t *testing.T) *rtRig {
-	return &rtRig{t: t, d: runtimeDef(), m: newRuntimeMachine(5 * time.Second), s: rtUnknown, now: time.Unix(1000, 0)}
+	return &rtRig{t: t, c: newRuntimeCheck(5 * time.Second), now: time.Unix(1000, 0)}
 }
 
-func (r *rtRig) step(ev rtEvent) []action { return fsmStep(r.d, r.m, &r.s, r.now, ev) }
+func (r *rtRig) step(ev rtEvent) []action { return r.c.handle(r.now, ev) }
 
 // poll lets the poll timer fire and returns the read it starts.
 func (r *rtRig) poll() []action {
 	r.t.Helper()
-	at, ok := r.m.timers[rtTimerPoll]
+	at, ok := r.c.timers[rtTimerPoll]
 	if !ok {
-		r.t.Fatalf("in %v no poll is armed", r.s)
+		r.t.Fatalf("in %v no poll is armed", r.c.state)
 	}
 	r.now = at
 	return r.step(rtEvent{Kind: rtKindPoll})
 }
 
 func (r *rtRig) answer(s ADSState) []action {
-	return r.step(rtEvent{Kind: rtKindAnswered, Gen: r.m.gen, State: s})
+	return r.step(rtEvent{Kind: rtKindAnswered, Gen: r.c.gen, State: s})
 }
 
-func (r *rtRig) refuse() []action { return r.step(rtEvent{Kind: rtKindRefused, Gen: r.m.gen}) }
+func (r *rtRig) refuse() []action { return r.step(rtEvent{Kind: rtKindRefused, Gen: r.c.gen}) }
 
 func hasAction[A action](acts []action) bool {
 	return slices.ContainsFunc(acts, func(a action) bool { _, ok := a.(A); return ok })
 }
 
-func TestRuntimeTableComplete(t *testing.T) {
-	if p := fsmProblems(runtimeDef()); len(p) != 0 {
-		t.Errorf("runtime table problems: %v", p)
+// The check reports its reading as a control value the machines can test.
+func TestRuntime_ReadingIsAControlValue(t *testing.T) {
+	r := newRtRig(t)
+	if got := r.c.value(); got != rtValUnknown {
+		t.Errorf("before any read: %v, want %v", got, rtValUnknown)
 	}
-}
-
-func TestRuntimeTimerArmedAndStoppedTogether(t *testing.T) {
-	checkTimersPaired(t, runtimeDef(), func() *runtimeMachine { return newRuntimeMachine(time.Second) })
-}
-
-func TestRuntimeGridMatchesTable(t *testing.T) {
-	checkGrid(t, "runtime_fsm.go", runtimeDef())
+	r.step(rtEvent{Kind: rtKindStart, Gen: 1})
+	for _, st := range []struct {
+		state ADSState
+		want  ctlValue
+	}{
+		{ADSStateRun, rtValRun},
+		{ADSStateConfig, rtValNotServing},
+		{ADSStateStop, rtValOther},
+	} {
+		r.answer(st.state)
+		if got := r.c.value(); got != st.want {
+			t.Errorf("after %v: %v, want %v", st.state, got, st.want)
+		}
+		r.poll()
+	}
+	for range rtRefusalsToOff {
+		r.refuse()
+		if r.c.state != rtOff {
+			r.poll()
+		}
+	}
+	if got := r.c.value(); got != rtValOff {
+		t.Errorf("after %d refusals: %v, want %v", rtRefusalsToOff, got, rtValOff)
+	}
 }
 
 // Five refused reads in a row mean the device has no system service: polling
@@ -68,19 +84,19 @@ func TestRuntime_FiveRefusalsGoOff(t *testing.T) {
 	}
 	r.poll()
 	r.step(rtEvent{Kind: rtKindNoAnswer, Gen: 1})
-	if r.s != rtUnknown || r.m.refusals != 4 {
-		t.Fatalf("after 4 refusals and a timeout: state %v, refusals %d; want Unknown, 4", r.s, r.m.refusals)
+	if r.c.state != rtUnknown || r.c.refusals != 4 {
+		t.Fatalf("after 4 refusals and a timeout: state %v, refusals %d; want Unknown, 4", r.c.state, r.c.refusals)
 	}
 	r.poll()
-	if acts := r.refuse(); r.s != rtOff || !hasAction[actRuntimeOff](acts) {
-		t.Fatalf("fifth refusal: state %v, actions %#v; want Off with actRuntimeOff", r.s, acts)
+	if acts := r.refuse(); r.c.state != rtOff || !hasAction[actRuntimeOff](acts) {
+		t.Fatalf("fifth refusal: state %v, actions %#v; want Off with actRuntimeOff", r.c.state, acts)
 	}
-	if len(r.m.timers) != 0 {
-		t.Errorf("timers still armed in Off: %v", r.m.timers)
+	if len(r.c.timers) != 0 {
+		t.Errorf("timers still armed in Off: %v", r.c.timers)
 	}
 	for _, kind := range []int{rtKindStart, rtKindPollNow} {
-		if acts := r.step(rtEvent{Kind: kind, Gen: 2}); hasAction[actReadState](acts) || r.s != rtOff {
-			t.Errorf("event %d in Off read again or left Off: %#v, %v", kind, acts, r.s)
+		if acts := r.step(rtEvent{Kind: kind, Gen: 2}); hasAction[actReadState](acts) || r.c.state != rtOff {
+			t.Errorf("event %d in Off read again or left Off: %#v, %v", kind, acts, r.c.state)
 		}
 	}
 }
@@ -99,7 +115,7 @@ func TestRuntime_AnswerResetsRefusals(t *testing.T) {
 		r.poll()
 		r.refuse()
 	}
-	if r.s == rtOff {
+	if r.c.state == rtOff {
 		t.Error("refusals before an answer counted towards Off")
 	}
 }
@@ -110,8 +126,8 @@ func TestRuntime_TTLExpiresMonotonic(t *testing.T) {
 	r := newRtRig(t)
 	r.step(rtEvent{Kind: rtKindStart, Gen: 1})
 	r.answer(ADSStateRun)
-	if r.s != rtRun {
-		t.Fatalf("state after a RUN answer = %v, want Run", r.s)
+	if r.c.state != rtRun {
+		t.Fatalf("state after a RUN answer = %v, want Run", r.c.state)
 	}
 	start := r.now
 
@@ -121,13 +137,13 @@ func TestRuntime_TTLExpiresMonotonic(t *testing.T) {
 
 	r.now = start.Add(rtStateTTL)
 	r.step(rtEvent{Kind: rtKindTTL})
-	if r.s != rtRun {
-		t.Fatalf("TTL fired at +30s although a fresh answer came at +20s: state %v", r.s)
+	if r.c.state != rtRun {
+		t.Fatalf("TTL fired at +30s although a fresh answer came at +20s: state %v", r.c.state)
 	}
 	r.now = start.Add(20*time.Second + rtStateTTL)
 	r.step(rtEvent{Kind: rtKindTTL})
-	if r.s != rtUnknown {
-		t.Errorf("state after the TTL = %v, want Unknown", r.s)
+	if r.c.state != rtUnknown {
+		t.Errorf("state after the TTL = %v, want Unknown", r.c.state)
 	}
 }
 
@@ -153,9 +169,9 @@ func TestRuntime_CrossingRunZeroesHandles(t *testing.T) {
 			r.poll()
 		}
 		acts := r.answer(st.state)
-		if r.s != st.want || hasAction[actRuntimeChanged](acts) != st.changed || hasAction[actZeroSymbolHandles](acts) != st.zeroHandles {
+		if r.c.state != st.want || hasAction[actRuntimeChanged](acts) != st.changed || hasAction[actZeroSymbolHandles](acts) != st.zeroHandles {
 			t.Errorf("step %d (%v): state %v, actions %#v; want %v changed=%v zero=%v",
-				i, st.state, r.s, acts, st.want, st.changed, st.zeroHandles)
+				i, st.state, r.c.state, acts, st.want, st.changed, st.zeroHandles)
 		}
 	}
 }
@@ -168,13 +184,13 @@ func TestRuntime_LateResultIgnored(t *testing.T) {
 	r.step(rtEvent{Kind: rtKindStop})
 	r.step(rtEvent{Kind: rtKindStart, Gen: 2})
 	r.step(rtEvent{Kind: rtKindAnswered, Gen: 1, State: ADSStateConfig})
-	if r.s != rtUnknown {
-		t.Errorf("an answer from connection 1 moved the machine on connection 2 to %v", r.s)
+	if r.c.state != rtUnknown {
+		t.Errorf("an answer from connection 1 moved the machine on connection 2 to %v", r.c.state)
 	}
 	r.step(rtEvent{Kind: rtKindStop})
 	r.step(rtEvent{Kind: rtKindAnswered, Gen: 2, State: ADSStateConfig})
-	if r.s != rtUnknown {
-		t.Errorf("an answer taken after Stop moved the machine to %v", r.s)
+	if r.c.state != rtUnknown {
+		t.Errorf("an answer taken after Stop moved the machine to %v", r.c.state)
 	}
 }
 
@@ -191,18 +207,18 @@ func TestRuntime_OnlyNotServingRefusesCalls(t *testing.T) {
 func TestRuntime_ObservedStateCountsLikeAnAnswer(t *testing.T) {
 	r := newRtRig(t)
 	r.step(rtEvent{Kind: rtKindObserved, State: ADSStateRun})
-	if r.s != rtRun {
-		t.Fatalf("state after an observed RUN = %v, want Run", r.s)
+	if r.c.state != rtRun {
+		t.Fatalf("state after an observed RUN = %v, want Run", r.c.state)
 	}
 	acts := r.step(rtEvent{Kind: rtKindObserved, State: ADSStateConfig})
-	if r.s != rtNotServing || !hasAction[actZeroSymbolHandles](acts) || hasAction[actReadState](acts) {
-		t.Errorf("observed CONFIG: state %v, actions %#v; want NotServing, handles zeroed, no read", r.s, acts)
+	if r.c.state != rtNotServing || !hasAction[actZeroSymbolHandles](acts) || hasAction[actReadState](acts) {
+		t.Errorf("observed CONFIG: state %v, actions %#v; want NotServing, handles zeroed, no read", r.c.state, acts)
 	}
-	if _, armed := r.m.timers[rtTimerPoll]; armed {
+	if _, armed := r.c.timers[rtTimerPoll]; armed {
 		t.Error("an observed state armed the poll")
 	}
 	r.step(rtEvent{Kind: rtKindStart, Gen: 1})
-	if !r.m.inFlight {
+	if !r.c.inFlight {
 		t.Error("Start in a known state did not read")
 	}
 }

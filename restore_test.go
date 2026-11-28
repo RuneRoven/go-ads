@@ -159,7 +159,7 @@ func TestRelease_SumDeleteCountsClientUnknown(t *testing.T) {
 	})
 	sess, _ := newWiredTestSession(t, srv)
 
-	tally := sess.releaseNotificationHandles(context.Background(), []uint32{0x11, 0x12, 0x13}, "test")
+	tally := sess.bestEffortDeleteReporting(context.Background(), []uint32{0x11, 0x12, 0x13})
 	if tally != (deleteTally{clientGone: 3}) {
 		t.Errorf("tally %+v, want 3 client unknown", tally)
 	}

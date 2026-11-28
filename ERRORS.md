@@ -44,6 +44,7 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.notif.heartbeat_unavailable` | plc | heartbeat subscription could not be created |  |
 | `ads.notif.incontext_fallback` | config | in-context mode unavailable; fell back |  |
 | `ads.notif.load_risk` | config | this mix of subscriptions can overload the PLC |  |
+| `ads.notif.old_dropped` | plc | first beat silent, last beat alive: PLC dropped older registrations |  |
 | `ads.notif.orphan_delete_failed` | transient | deleting an orphan handle failed |  |
 | `ads.notif.orphan_handle` | transient | samples for a handle this session doesn't own |  |
 | `ads.notif.recovery_flapping` | plc | subscriptions drop again after each recovery |  |

@@ -644,7 +644,7 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 // bestEffortDeleteNotifications deletes for cleanup, logs errors, returns how many went (0x714 and
 // 0x715 count as gone). On *Session to go through the wrapper that keeps activeNotifications true.
 func (sess *Session) bestEffortDeleteNotifications(ctx context.Context, handles []uint32) int {
-	tally, _ := sess.bestEffortDeleteReporting(ctx, handles)
+	tally := sess.bestEffortDeleteReporting(ctx, handles)
 	return tally.gone()
 }
 
@@ -671,12 +671,11 @@ func (d *deleteTally) add(code ReturnCode) {
 	}
 }
 
-// bestEffortDeleteReporting is bestEffortDeleteNotifications that also returns the
-// handles no delete reached, because the transport or the context failed first.
-func (sess *Session) bestEffortDeleteReporting(ctx context.Context, handles []uint32) (deleteTally, []uint32) {
+// bestEffortDeleteReporting deletes handles and counts the PLC's answers.
+func (sess *Session) bestEffortDeleteReporting(ctx context.Context, handles []uint32) deleteTally {
 	var tally deleteTally
 	if len(handles) == 0 {
-		return tally, nil
+		return tally
 	}
 	codes, err := sess.sumDeleteDeviceNotification(ctx, handles)
 	// The fallback returns partial codes with an error on a transport failure;
@@ -686,15 +685,12 @@ func (sess *Session) bestEffortDeleteReporting(ctx context.Context, handles []ui
 	}
 	if err != nil {
 		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, err, "bestEffortDelete: SumDeleteDeviceNotification failed", "partial_gone", tally.gone(), "handles", len(handles))
-		if isDeviceAnswer(err) || len(codes) >= len(handles) {
-			return tally, nil // the PLC answered: asking again gets the same answer
-		}
-		return tally, slices.Clone(handles[len(codes):])
+		return tally
 	}
 	if tally.gone() < len(handles) {
 		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, nil, "bestEffortDelete: some handles not cleaned up", "gone", tally.gone(), "requested", len(handles))
 	}
-	return tally, nil
+	return tally
 }
 
 // sumDeleteNotificationFallback deletes one by one, fallbackWindow at a time. An ADS code is kept

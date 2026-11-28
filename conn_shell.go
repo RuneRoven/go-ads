@@ -21,8 +21,6 @@ type connSteps interface {
 // initConn puts the session's connection on the conn table.
 func (sh *shell) initConn(opts connOpts, steps connSteps) {
 	sh.conn = newConnMachine(opts)
-	sh.connState = connDisconnected
-	sh.connDef = connDef()
 	sh.connTimers = map[timerKind]*time.Timer{}
 	sh.connReplies = map[uint64]chan error{}
 	sh.steps = steps
@@ -43,17 +41,17 @@ func (sh *shell) handleConn(msg shellMsg) {
 }
 
 func (sh *shell) stepConn(ev connEvent) {
-	was := sh.connState
-	for _, a := range fsmStep(sh.connDef, sh.conn, &sh.connState, time.Now(), ev) {
+	was := sh.conn.state()
+	for _, a := range sh.conn.handle(time.Now(), ev) {
 		sh.runConn(a)
 	}
 	// Reads wait for a check until it ends or the table drops it: a reconnect
 	// reloads everything anyway.
-	left := was == connChecking && sh.connState != connChecking
-	if (left || ev.Kind == connKindCounter && sh.connState != connChecking) && !sh.conn.counterOwed {
+	left := was == connChecking && sh.conn.state() != connChecking
+	if (left || ev.Kind == connKindCounter && sh.conn.state() != connChecking) && !sh.conn.counterOwed {
 		sh.sess.endOnlineChangeCheck()
 	}
-	if (left || ev.Kind == connKindStale && sh.connState != connChecking) && !sh.conn.staleOwed {
+	if (left || ev.Kind == connKindStale && sh.conn.state() != connChecking) && !sh.conn.staleOwed {
 		sh.sess.forgetStaleSnapshot()
 		sh.sess.reloadInProgress.Store(false)
 	}
@@ -176,7 +174,7 @@ func (sh *shell) stepResult(err error, served bool) connEvent {
 // workers that may post to it. The next step waits for the teardown.
 func (sh *shell) closeConn(first bool) {
 	sess := sh.sess
-	if sh.connState == connClosed {
+	if sh.conn.state() == connClosed {
 		if gaveUp := sh.conn.gaveUp; gaveUp != nil {
 			_ = sess.giveUpReconnecting(gaveUp) // before the callers hear of it
 		}

@@ -108,7 +108,7 @@ func newCounterSession(t *testing.T, srv *scriptableServer, opts ...SessionOptio
 // it, so online-change checks run.
 func readyConnTable(sess *Session) {
 	if sh := sess.sh.Load(); sh != nil {
-		sh.postWait(shellMsg{do: func(sh *shell) { sh.connState, sh.conn.everReady = connReady, true }})
+		sh.postWait(shellMsg{do: func(sh *shell) { sh.conn.ctl.State, sh.conn.everReady = connReady, true }})
 	}
 }
 

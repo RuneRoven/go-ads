@@ -120,7 +120,7 @@ func (r *connShellRig) call(kind int) error {
 func (r *connShellRig) post(ev connEvent) { r.sh.postWait(shellMsg{conn: &ev}) }
 
 func (r *connShellRig) state() (s connState) {
-	r.sh.postWait(shellMsg{do: func(sh *shell) { s = sh.connState }})
+	r.sh.postWait(shellMsg{do: func(sh *shell) { s = sh.conn.state() }})
 	return s
 }
 

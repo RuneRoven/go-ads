@@ -1324,7 +1324,7 @@ func (sess *Session) markClosed() {
 func (sess *Session) releasePLCResources(wasDisconnected bool) {
 	// Terminal, so no need to quiesce dispatch. Takes the heartbeat with it, which
 	// is why Close no longer releases that separately.
-	handles := sess.takeNotificationHandles(false)
+	handles := sess.takeNotificationHandles()
 	// The online-change counter's registration goes too, or the PLC is left to
 	// clean it up after the socket closes.
 	if h := sess.onlineChange.notif.Swap(0); h != 0 {

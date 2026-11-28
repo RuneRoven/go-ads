@@ -38,7 +38,7 @@ func (s *sessSteps) dial(ctx context.Context, gen uint64, first bool, redial boo
 		return sess.connectDial(ctx, gen)
 	}
 	// The subs table owes the handles; this only empties the dispatch map.
-	sess.takeNotificationHandles(false)
+	sess.takeNotificationHandles()
 	sess.lifecycle.reconnectAttempts.Add(1)
 	sess.dialGen.Store(gen)
 	if err := sess.dialAndStart(); err != nil {
@@ -118,7 +118,7 @@ func (s *sessSteps) closeClient(first bool) {
 		c.tx.disconnected.Store(true) // requests fail fast from here on
 	}
 	sess.stopRuntimeStateWatch()
-	sess.takeNotificationHandles(false) // the subs table owes the handles
+	sess.takeNotificationHandles() // the subs table owes the handles
 	sess.tearDownAndReset()
 }
 

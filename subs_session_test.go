@@ -258,10 +258,10 @@ func TestEvent_ClientDropped0x715(t *testing.T) {
 		r.plc.dropClient()
 		time.Sleep(time.Minute)
 		synctest.Wait()
-		// Every registration: the caller's and the heartbeat, released together.
+		// Every registration: the caller's and both heartbeats, released together.
 		ev := firstEvent(&got, EventClientDropped)
-		if ev == nil || ev.Count != len(contractNames)+1 {
-			t.Errorf("client-dropped event %+v, want Count=%d", ev, len(contractNames)+1)
+		if ev == nil || ev.Count != len(contractNames)+2 {
+			t.Errorf("client-dropped event %+v, want Count=%d", ev, len(contractNames)+2)
 		}
 		if n := countEvents(&got, EventClientDropped); n != 1 {
 			t.Errorf("%d client-dropped events for one drop, want 1", n)

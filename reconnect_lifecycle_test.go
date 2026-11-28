@@ -214,7 +214,7 @@ func TestReconnect_CleanupKeepsTheUserChannel(t *testing.T) {
 
 	// What Reconnect does: park the subscriptions, then release the heartbeat.
 	sess.suspendSubscriptions()
-	sess.bestEffortDeleteNotifications(context.Background(), sess.takeNotificationHandles(false))
+	sess.bestEffortDeleteNotifications(context.Background(), sess.takeNotificationHandles())
 
 	sess.notifications.lock.Lock()
 	gotCh := sess.notifications.notificationChannel

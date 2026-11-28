@@ -29,7 +29,6 @@ type subsFakePLC struct {
 // subsRig drives the subs table and runs its workers on a fake PLC at once.
 type subsRig struct {
 	t       *testing.T
-	d       *fsmDef[subsMachine, subsState, subsEvent]
 	m       *subsMachine
 	s       subsState
 	now     time.Time
@@ -44,13 +43,14 @@ type subsRig struct {
 func newSubsRig(t *testing.T, mode HeartbeatRecovery) *subsRig {
 	opts := subsOpts{cycle: time.Second, baseTicks: 3, mode: mode, ceiling: 30 * time.Second, heartbeat: true}
 	return &subsRig{
-		t: t, d: subsDef(), m: newSubsMachine(opts), s: subsSuspended, now: time.Unix(1000, 0),
+		t: t, m: newSubsMachine(opts), s: subsSuspended, now: time.Unix(1000, 0),
 		plc: &subsFakePLC{next: 100, refuse: map[string]error{}}, replies: map[uint64]actReply{},
 	}
 }
 
 func (r *subsRig) step(ev subsEvent) {
-	r.run(fsmStep(r.d, r.m, &r.s, r.now, ev))
+	r.run(r.m.handle(r.now, ev))
+	r.s = r.m.state()
 	r.drain()
 }
 
@@ -59,7 +59,8 @@ func (r *subsRig) drain() {
 	for len(r.queue) > 0 {
 		next := r.queue[0]
 		r.queue = r.queue[1:]
-		r.run(fsmStep(r.d, r.m, &r.s, r.now, next))
+		r.run(r.m.handle(r.now, next))
+		r.s = r.m.state()
 	}
 }
 
@@ -67,6 +68,8 @@ func (r *subsRig) run(acts []action) {
 	for _, a := range acts {
 		r.acts = append(r.acts, a)
 		switch a := a.(type) {
+		case actLogUnexpected:
+			r.t.Errorf("in %v: %s", r.m.state(), a.Reason)
 		case actAddChunk:
 			r.plc.chunks = append(r.plc.chunks, len(a.Configs))
 			if r.plc.slowAbove > 0 && len(a.Configs) > r.plc.slowAbove {
@@ -104,7 +107,7 @@ func (r *subsRig) run(acts []action) {
 			}
 			r.queue = append(r.queue, subsEvent{Kind: subsKindDeleteDone, Gen: a.Gen, Codes: codes})
 		case actAddBeat:
-			done := subsEvent{Kind: subsKindBeatDone, Gen: a.Gen, Err: r.plc.beatErr}
+			done := subsEvent{Kind: subsKindBeatDone, Gen: a.Gen, Err: r.plc.beatErr, First: a.First}
 			if done.Err == nil {
 				done.Handle = 900 + uint32(len(r.plc.beats))
 				r.plc.beats = append(r.plc.beats, done.Handle)
@@ -115,6 +118,17 @@ func (r *subsRig) run(acts []action) {
 		default:
 		}
 	}
+}
+
+// lastBeatAdds counts registrations of the last beat, the one after the chunks.
+func lastBeatAdds(r *subsRig) int {
+	n := 0
+	for _, a := range r.acts {
+		if b, ok := a.(actAddBeat); ok && !b.First {
+			n++
+		}
+	}
+	return n
 }
 
 // actsOf counts the actions of type T so far.
@@ -212,30 +226,37 @@ var (
 	errPoolFull = ReturnCodeDeviceNoMoreHandles
 )
 
-func TestSubsTableComplete(t *testing.T) {
-	if p := fsmProblems(subsDef()); len(p) != 0 {
-		t.Errorf("subs table problems: %v", p)
+func TestSubsTableHasNoHoles(t *testing.T) {
+	if holes := subsTable.check(subsReceives); len(holes) > 0 {
+		t.Errorf("subs table holes: %v", holes)
 	}
 }
 
-func TestSubsTimerArmedAndStoppedTogether(t *testing.T) {
-	// The detector tick lives across the connected states by design; Suspended
-	// and Closing stop it on Entry.
-	d := subsDef()
-	fresh := func() *subsMachine { return newSubsMachine(subsOpts{cycle: time.Second, baseTicks: 3}) }
-	checkTimersPaired(t, d, fresh, subsTimerBeat)
+// The detector tick lives across the connected states by design; Suspended,
+// Closing and Closed stop it on Entry.
+func TestSubsEntryStopsTheDetector(t *testing.T) {
 	for _, st := range []subsState{subsSuspended, subsClosing, subsClosed} {
-		m := fresh()
+		m := newSubsMachine(subsOpts{cycle: time.Second, baseTicks: 3})
 		m.timers.arm(subsTimerBeat, time.Unix(2000, 0))
-		d.States[st].Enter(m, time.Unix(1000, 0))
+		m.now = time.Unix(1000, 0)
+		m.run(subsTable[st].Entry)
 		if _, armed := m.timers[subsTimerBeat]; armed {
 			t.Errorf("%v: Entry leaves the detector tick armed", st)
 		}
 	}
 }
 
-func TestSubsGridMatchesTable(t *testing.T) {
-	checkGrid(t, "subs_fsm.go", subsDef())
+// BackingOff arms its timer on Entry and stops it on Exit.
+func TestSubsBackoffTimerPaired(t *testing.T) {
+	m := newSubsMachine(subsOpts{cycle: time.Second, baseTicks: 3})
+	m.run(subsTable[subsBackingOff].Entry)
+	if _, armed := m.timers[subsTimerBackoff]; !armed {
+		t.Fatal("BackingOff Entry arms no backoff")
+	}
+	m.run(subsTable[subsBackingOff].Exit)
+	if _, armed := m.timers[subsTimerBackoff]; armed {
+		t.Error("BackingOff Exit leaves the backoff armed")
+	}
 }
 
 func TestStatusFor_Table(t *testing.T) {
@@ -382,6 +403,7 @@ func TestSubs_DormantResumes(t *testing.T) {
 			r.restore(2)
 		}},
 		{name: "resubscribe", wake: func(r *subsRig) { r.add("MAIN.gone") }},
+		{name: "new connection without a drop", wake: func(r *subsRig) { r.restore(2) }},
 	}
 	for _, w := range wakes {
 		t.Run(w.name, func(t *testing.T) {
@@ -582,7 +604,7 @@ func TestRecovery_SilenceReAddsInImmediate(t *testing.T) {
 	r.restore(1)
 	r.add("MAIN.a")
 	before := r.addsOf("MAIN.a")
-	for range 3 {
+	for range 3 + 1 { // a window, then the tick after the runtime poll
 		r.tick(beatSnapshot{Beats: 0})
 	}
 	if r.addsOf("MAIN.a") != before+1 {
@@ -604,8 +626,8 @@ func TestRecovery_ObserveNeverReAddsOnLoss(t *testing.T) {
 	if r.addsOf("MAIN.a") != before || len(r.plc.deletes) != 0 {
 		t.Errorf("Observe re-added %d times and deleted %v", r.addsOf("MAIN.a")-before, r.plc.deletes)
 	}
-	if r.s != subsObserving {
-		t.Errorf("state = %v, want Observing", r.s)
+	if r.s != subsConverged {
+		t.Errorf("state = %v, want Converged", r.s)
 	}
 	r.step(subsEvent{Kind: subsKindSuspend})
 	r.restore(2)
@@ -625,7 +647,7 @@ func TestRecovery_ConfirmNeedsTwoWindows(t *testing.T) {
 	if r.addsOf("MAIN.a") != before {
 		t.Fatal("Confirm re-added after one silent window")
 	}
-	for range 3 {
+	for range 3 + 1 { // the second window, then the tick after the runtime poll
 		r.tick(beatSnapshot{Beats: 0})
 	}
 	if r.addsOf("MAIN.a") != before+1 {
@@ -778,7 +800,7 @@ func TestRecovery_LossLogsErrorEveryCollapse(t *testing.T) {
 	r := newSubsRig(t, HeartbeatRecoveryImmediate)
 	r.restore(1)
 	r.add("MAIN.a")
-	for range 3 + 6 { // the second window is backed off to 6 ticks
+	for range 3 + 1 + 6 + 1 { // a window, the poll's tick; the second backed off to 6 ticks
 		r.tick(beatSnapshot{Beats: 0})
 	}
 	silent := r.logsOf(CodeNotifHeartbeatSilent)
@@ -924,9 +946,9 @@ func TestSys_BeatRegisteredAfterTheChunks(t *testing.T) {
 	r.add("MAIN.a")
 	beat, chunk := -1, -1
 	for i, a := range r.acts {
-		switch a.(type) {
+		switch a := a.(type) {
 		case actAddBeat:
-			if beat < 0 {
+			if beat < 0 && !a.First {
 				beat = i
 			}
 		case actAddChunk:
@@ -940,11 +962,11 @@ func TestSys_BeatRegisteredAfterTheChunks(t *testing.T) {
 		t.Fatalf("beat add at %d, first chunk at %d; want the beat after the chunks", beat, chunk)
 	}
 	r.add("MAIN.b")
-	if n := actsOf[actAddBeat](r); n != 1 {
+	if n := lastBeatAdds(r); n != 1 {
 		t.Errorf("%d beat registrations for two adds, want 1", n)
 	}
-	if r.m.beatHandle != r.plc.beats[0] {
-		t.Errorf("table holds beat %d, want %d", r.m.beatHandle, r.plc.beats[0])
+	if !slices.Contains(r.plc.beats, r.m.beatHandle) || r.m.beatHandle == r.m.canary {
+		t.Errorf("table holds beat %d of %v (first beat %d); want the last registered", r.m.beatHandle, r.plc.beats, r.m.canary)
 	}
 }
 
@@ -961,7 +983,7 @@ func TestSys_SilenceDropsAndReAddsTheBeat(t *testing.T) {
 	if !slices.Contains(r.plc.deletes, old) {
 		t.Errorf("deletes %v, want the dead beat %d", r.plc.deletes, old)
 	}
-	if n := actsOf[actAddBeat](r); n != 2 {
+	if n := lastBeatAdds(r); n != 2 {
 		t.Errorf("%d beat registrations, want 2 (first, after the silence)", n)
 	}
 	if r.m.beatHandle == old || r.m.beatHandle == 0 {
@@ -978,8 +1000,8 @@ func TestSys_DropOwesTheBeat(t *testing.T) {
 	old := r.m.beatHandle
 	r.acts = nil
 	r.step(subsEvent{Kind: subsKindSuspend})
-	if n := actsOf[actForgetBeat](r); n != 1 {
-		t.Errorf("%d beat forgets on the drop, want 1", n)
+	if n := actsOf[actForgetBeat](r); n != 2 {
+		t.Errorf("%d beat forgets on the drop, want 2 (first and last beat)", n)
 	}
 	r.restore(2)
 	n := 0
@@ -1009,15 +1031,74 @@ func TestSys_PauseDropsTheBeatUntilResume(t *testing.T) {
 	for range 5 {
 		r.tick(beatSnapshot{})
 	}
-	if n := actsOf[actAddBeat](r); n != 1 {
+	if n := lastBeatAdds(r); n != 1 {
 		t.Errorf("%d beat registrations while Paused, want only the first", n)
 	}
 	r.step(subsEvent{Kind: subsKindResume})
-	if n := actsOf[actAddBeat](r); n != 2 {
-		t.Errorf("%d beat registrations after Resume, want 2", n)
+	if n := lastBeatAdds(r); n != 1 {
+		t.Errorf("%d beat registrations right after Resume, want none new (settle delay)", n)
+	}
+	for range beatSettleTicks {
+		r.tick(beatSnapshot{})
+	}
+	if n := lastBeatAdds(r); n != 2 {
+		t.Errorf("%d beat registrations %d ticks after Resume, want 2", n, beatSettleTicks)
 	}
 	if !slices.Contains(r.plc.deletes, r.plc.beats[0]) {
 		t.Errorf("deletes %v, want the old beat %d", r.plc.deletes, r.plc.beats[0])
+	}
+}
+
+// A pass at the return to RUN adds the subscriptions without the first beat:
+// a CX7000 drops the registrations around a beat registered first at RUN.
+func TestSys_ResumePassSkipsTheFirstBeat(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	r.step(subsEvent{Kind: subsKindPause, State: ADSStateConfig})
+	r.acts = nil
+	r.step(subsEvent{Kind: subsKindResume})
+	for range beatSettleTicks + 2 {
+		r.tick(beatSnapshot{})
+	}
+	for _, a := range r.acts {
+		if b, ok := a.(actAddBeat); ok && b.First {
+			t.Fatal("the first beat was registered after Resume")
+		}
+	}
+	if r.status("MAIN.a") != subLive {
+		t.Errorf("MAIN.a %v after Resume, want live", r.status("MAIN.a"))
+	}
+}
+
+// A silent heartbeat asks for the runtime state first; the loss is acted on a
+// tick later, unless the runtime left RUN meanwhile.
+func TestRecovery_SilenceChecksTheRuntimeFirst(t *testing.T) {
+	for _, paused := range []bool{false, true} {
+		r := newSubsRig(t, HeartbeatRecoveryImmediate)
+		r.restore(1)
+		r.add("MAIN.a")
+		before := r.addsOf("MAIN.a")
+		r.acts = nil
+		for range 3 {
+			r.tick(beatSnapshot{Beats: 0})
+		}
+		if actsOf[actPollRuntime](r) != 1 || r.addsOf("MAIN.a") != before {
+			t.Fatalf("silence: %d runtime polls, %d re-adds; want 1, 0", actsOf[actPollRuntime](r), r.addsOf("MAIN.a")-before)
+		}
+		if paused {
+			r.step(subsEvent{Kind: subsKindPause, State: ADSStateConfig})
+			r.step(subsEvent{Kind: subsKindResume})
+			before = r.addsOf("MAIN.a")
+		}
+		r.tick(beatSnapshot{Beats: 0})
+		want := before + 1
+		if paused {
+			want = before // the pause already re-added: no second recovery
+		}
+		if got := r.addsOf("MAIN.a"); got != want {
+			t.Errorf("paused=%v: %d re-adds a tick after the poll, want %d", paused, got-before, want-before)
+		}
 	}
 }
 
@@ -1032,7 +1113,7 @@ func TestSys_FailedBeatRetriesAfterBackoff(t *testing.T) {
 		t.Fatalf("add with a refused beat: err %v status %v, want live", rep.Err, r.status("MAIN.a"))
 	}
 	r.tick(beatSnapshot{Beats: 1})
-	if n := actsOf[actAddBeat](r); n != 1 {
+	if n := lastBeatAdds(r); n != 1 {
 		t.Errorf("%d beat registrations one tick after a refusal, want 1 (backoff)", n)
 	}
 	r.plc.beatErr = nil
@@ -1063,5 +1144,182 @@ func TestSys_NoSilenceWithoutALiveBeat(t *testing.T) {
 	}
 	if n := r.addsOf("MAIN.a"); n != 1 {
 		t.Errorf("%d adds of MAIN.a, want 1: no re-add for a silence nobody could hear", n)
+	}
+}
+
+// A backoff that runs out with nothing left to retry returns to Converged.
+func TestSubs_BackoffWithNothingLeftConverges(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	h := r.add("MAIN.a").Results[0].Handle
+	r.plc.refuse["MAIN.a"] = errPoolFull
+	r.tick(beatSnapshot{Beats: 1, Stalled: []uint32{h}})
+	if r.s != subsBackingOff || r.status("MAIN.a") != subPending {
+		t.Fatalf("after a refused re-add: state %v, status %v; want BackingOff, pending", r.s, r.status("MAIN.a"))
+	}
+	r.del(h)
+	r.backoff()
+	if r.s != subsConverged {
+		t.Errorf("backoff over with nothing to retry: state %v, want Converged", r.s)
+	}
+}
+
+// Observe stays Converged and reports a loss once per episode: an Error and
+// the version callback; a beat that moves again ends the episode.
+func TestRecovery_ObserveReportsOncePerEpisode(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryObserve)
+	r.restore(1)
+	r.add("MAIN.a")
+	reports := func() int {
+		n := 0
+		for _, a := range r.acts {
+			if l, ok := a.(actLog); ok && l.Code == CodeNotifHeartbeatObserveOnly {
+				n++
+			}
+		}
+		if cb := actsOf[actVersionCallback](r); cb != n {
+			t.Fatalf("%d Error logs but %d version callbacks", n, cb)
+		}
+		return n
+	}
+	for range 9 {
+		r.tick(beatSnapshot{Beats: 0})
+	}
+	if n := reports(); n != 1 || r.s != subsConverged {
+		t.Fatalf("after three silent windows: %d reports, state %v; want 1, Converged", n, r.s)
+	}
+	r.tick(beatSnapshot{Beats: 1})
+	for range 3 + 1 { // a window, then the tick after the runtime poll
+		r.tick(beatSnapshot{Beats: 1})
+	}
+	if n := reports(); n != 2 {
+		t.Errorf("a second episode after the beat moved: %d reports, want 2", n)
+	}
+}
+
+// A change reported during a pass joins that pass: the key is added again
+// before the pass ends, not on a later tick.
+func TestPass_ChangeDuringAPassJoinsIt(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	before := r.addsOf("MAIN.a")
+	r.plc.hold = true
+	r.req++
+	r.step(subsEvent{Kind: subsKindAdd, ReqID: r.req, Configs: []NotificationConfig{{SymbolName: "MAIN.b"}}})
+	r.step(subsEvent{Kind: subsKindChanged, Keys: []subKey{subKey(symbolKey("MAIN.a"))}})
+	r.release()
+	if r.addsOf("MAIN.a") != before+1 || r.s != subsConverged {
+		t.Errorf("after the pass: %d re-adds of MAIN.a, state %v; want 1, Converged", r.addsOf("MAIN.a")-before, r.s)
+	}
+}
+
+// Every state settles under every event, op outcome and fact combination.
+func TestSubsTableHasNoLoops(t *testing.T) {
+	facts := []ctlValue{svWorkWanted, svPassIdle, svRetryNone, svHoldsNone, svModeObserve}
+	groups := make([][]ctlValue, 0, 2+len(facts))
+	groups = append(groups,
+		slices.Concat([]ctlValue{""}, subsEventValues),
+		slices.Concat([]ctlValue{""}, subsOutcomeValues))
+	for _, f := range facts {
+		groups = append(groups, []ctlValue{"", f})
+	}
+	if n := ctlNoLoops(t, "subs", subsTable, groups); n == 0 {
+		t.Fatal("explored nothing")
+	}
+}
+
+// A handle the PLC pushes that nobody owns is deleted at once from Converged.
+func TestPass_OrphanDeletedAtOnce(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	r.step(subsEvent{Kind: subsKindOrphan, Handles: []uint32{999}})
+	if !slices.Contains(r.plc.deletes, 999) || r.s != subsConverged {
+		t.Errorf("deletes %v, state %v; want 999 deleted, Converged", r.plc.deletes, r.s)
+	}
+}
+
+// A beat registered for an old connection that answers while idle is deleted.
+func TestSys_LateBeatWhileIdleIsDeleted(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	r.step(subsEvent{Kind: subsKindBeatDone, Gen: 0, Handle: 777})
+	if !slices.Contains(r.plc.deletes, 777) {
+		t.Errorf("deletes %v; want the late beat 777 deleted", r.plc.deletes)
+	}
+}
+
+// ACT: an add answered after its connection was dropped still holds a handle
+// on the PLC. It is reclaimed, deleted on the next connection, never dropped.
+func TestSubs_LateAddResultIsReclaimed(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.plc.hold = true
+	r.add("MAIN.a")
+	late := slices.Clone(r.held)
+	r.held = nil
+	r.step(subsEvent{Kind: subsKindSuspend})
+	r.queue = append(r.queue, late...)
+	r.drain()
+	r.plc.hold = false
+	r.restore(2)
+	h := late[0].Item.Handle
+	if !slices.Contains(r.plc.deletes, h) {
+		t.Errorf("late handle %d from the dropped connection never deleted; deletes %v", h, r.plc.deletes)
+	}
+}
+
+// A late add result that arrives while connected is deleted at once.
+func TestSubs_LateAddResultDeletedWhileConnected(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	r.step(subsEvent{Kind: subsKindItem, Gen: 0, Item: subsItem{Key: "main.x", Handle: 555}})
+	if !slices.Contains(r.plc.deletes, 555) || r.s != subsConverged {
+		t.Errorf("deletes %v, state %v; want 555 deleted, Converged", r.plc.deletes, r.s)
+	}
+}
+
+// The first beat registers before the first chunk; the last after the last.
+func TestSys_FirstBeatBeforeTheChunks(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	first, chunk := -1, -1
+	for i, a := range r.acts {
+		switch a := a.(type) {
+		case actAddBeat:
+			if a.First && first < 0 {
+				first = i
+			}
+		case actAddChunk:
+			if chunk < 0 {
+				chunk = i
+			}
+		default:
+		}
+	}
+	if first < 0 || first > chunk || r.m.canary == 0 {
+		t.Errorf("first beat at %d, first chunk at %d, canary %d; want the first beat first", first, chunk, r.m.canary)
+	}
+}
+
+// The first beat stops while the last flows: every subscription is re-added,
+// and the first beat is registered again ahead of them.
+func TestRecovery_OldDroppedReAddsAll(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	before, canary := r.addsOf("MAIN.a"), r.m.canary
+	for i := range 4 {
+		r.tick(beatSnapshot{Beats: uint64(i + 1), FirstBeats: 0})
+	}
+	if r.addsOf("MAIN.a") != before+1 || len(r.logsOf(CodeNotifOldDropped)) != 1 {
+		t.Fatalf("first beat silent: %d re-adds, %d old-dropped logs; want 1, 1", r.addsOf("MAIN.a")-before, len(r.logsOf(CodeNotifOldDropped)))
+	}
+	if r.m.canary == 0 || r.m.canary == canary || !slices.Contains(r.plc.deletes, canary) {
+		t.Errorf("first beat %d -> %d, deletes %v; want a new one and the old deleted", canary, r.m.canary, r.plc.deletes)
 	}
 }

@@ -699,8 +699,8 @@ func TestHeartbeat_OneBeatUnderConcurrentAdds(t *testing.T) {
 	if sess.notifications.heartbeatHandle.Load() == 0 {
 		t.Fatal("no heartbeat after two subscribes")
 	}
-	if got := cyclicAdds.Load(); got != 1 {
-		t.Errorf("%d cyclic registrations, want 1", got)
+	if got := cyclicAdds.Load(); got != 2 {
+		t.Errorf("%d cyclic registrations, want 2 (first and last beat)", got)
 	}
 	if got := deletes.Load(); got != 0 {
 		t.Errorf("%d deletes, want 0: no redundant beat to release", got)
@@ -897,16 +897,14 @@ func TestHeartbeat_ReconnectDoesNotInheritStaleQuietTicks(t *testing.T) {
 			" short of its threshold, so the timings above no longer hold", afterSetup, got)
 	}
 
-	// The drop. Direct store: Connected -> Reconnecting is a legal edge and the
-	// helper builds its FSM state the same way.
-	sess.lifecycle.state.value.Store(uint32(SessionStateReconnecting))
+	// The drop and the reconnect, as the conn table tells subs: suspend, then
+	// restore on the same transport (the stub keeps serving).
+	sh := sess.sh.Load()
+	sh.postWait(shellMsg{subs: &subsEvent{Kind: subsKindSuspend}})
 	time.Sleep(3 * cycle)
-
-	// The reconnect completing: the conn table announces Connected and advances
-	// the generation.
+	sh.postWait(shellMsg{subs: &subsEvent{Kind: subsKindRestore, Gen: sess.subsGen.Add(1)}})
+	time.Sleep(cycle) // the restore pass re-adds and registers the beat again
 	addsAtReconnect := adds.Load()
-	sess.lifecycle.state.set(SessionStateConnected)
-	sess.lifecycle.connectedGen.Add(1)
 
 	// A rebuilt session gets its full silence window; an inherited count of 6 trips on tick two.
 	time.Sleep(4 * cycle)

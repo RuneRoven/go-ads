@@ -13,14 +13,10 @@ type shell struct {
 	events chan shellMsg
 	done   chan struct{} // closed when the loop has ended
 
-	rt       *runtimeMachine
-	rtState  rtState
-	rtDef    *fsmDef[runtimeMachine, rtState, rtEvent]
+	rt       *runtimeCheck
 	rtTimers map[timerKind]*time.Timer
 
 	subs       *subsMachine
-	subsState  subsState
-	subsDef    *fsmDef[subsMachine, subsState, subsEvent]
 	subsTimers map[timerKind]*time.Timer
 	replies    map[uint64]chan actReply // callers waiting on a subs request
 	settled    []chan struct{}          // restores waiting for subs to settle
@@ -35,8 +31,6 @@ type shell struct {
 	rtLater    []rtEvent      // runtime events raised while running actions
 
 	conn        *connMachine // nil until initConn
-	connState   connState
-	connDef     *fsmDef[connMachine, connState, connEvent]
 	connTimers  map[timerKind]*time.Timer
 	connReplies map[uint64]chan error // Connect, Reconnect and Close calls waiting
 	connCancel  context.CancelFunc    // the conn worker in flight
@@ -71,13 +65,9 @@ func newShell(sess *Session) *shell {
 		sess:       sess,
 		events:     make(chan shellMsg, shellQueue),
 		done:       make(chan struct{}),
-		rt:         newRuntimeMachine(sess.stateWatchCycle()),
-		rtState:    rtUnknown,
-		rtDef:      runtimeDef(),
+		rt:         newRuntimeCheck(sess.stateWatchCycle()),
 		rtTimers:   map[timerKind]*time.Timer{},
 		subs:       newSubsMachine(sess.subsOpts()),
-		subsState:  subsSuspended,
-		subsDef:    subsDef(),
 		subsTimers: map[timerKind]*time.Timer{},
 		replies:    map[uint64]chan actReply{},
 		resolved:   map[uint32]resolvedItem{},
@@ -172,15 +162,15 @@ func (sh *shell) handle(msg shellMsg) {
 }
 
 func (sh *shell) stepRuntime(ev rtEvent) {
-	from := sh.rtState
-	acts := fsmStep(sh.rtDef, sh.rt, &sh.rtState, time.Now(), ev)
-	sh.sess.publishRuntime(sh.rtState, sh.rt.last)
+	from := sh.rt.state
+	acts := sh.rt.handle(time.Now(), ev)
+	sh.sess.publishRuntime(sh.rt.state, sh.rt.last)
 	for _, a := range acts {
 		sh.runRuntime(a)
 	}
-	sh.runtimeMoved(from, sh.rtState)
-	if sh.conn != nil && from != sh.rtState {
-		sh.connLater = append(sh.connLater, connEvent{Kind: connKindRuntime, Runtime: sh.rtState})
+	sh.runtimeMoved(from, sh.rt.state)
+	if sh.conn != nil && from != sh.rt.state {
+		sh.connLater = append(sh.connLater, connEvent{Kind: connKindRuntime, Runtime: sh.rt.state})
 	}
 }
 

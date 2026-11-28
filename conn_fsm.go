@@ -2,41 +2,18 @@ package ads
 
 import (
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"time"
 )
 
 // The conn machine owns the connection: dial, route, reload, wait for RUN,
-// restore, and the way back after a drop. Its grid, generated from the table:
-//
-// grid:begin
-// conn: state | connect | reconnect | step ok | step fail | transport error | step timer | backoff | cooldown | runtime | subs | request | stale | counter | close | cancel
-// Disconnected | -> Dialing | -> Dialing | stale | stale | stale | stale | stale | stale | record | ignore | not connected | ignore | ignore | -> Closed | drop waiter
-// Dialing | in progress | already reconnecting | late / -> Routing | late / first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | late / first connect: the step reports it / first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | stale | stale | record | ignore | not connected | ignore | ignore | -> Closing | last caller, no retries: -> Disconnected / drop waiter
-// Routing | in progress | already reconnecting | late / -> Reloading | late / redial: -> Redialing / redials spent: first connect: -> Disconnected / redials spent: unserved x3 -> Cooldown / redials spent: -> Backoff / first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | late / first connect: the step reports it / first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | stale | stale | record | ignore | not connected | ignore | ignore | -> Closing | last caller, no retries: -> Disconnected / drop waiter
-// Redialing | in progress | already reconnecting | stale | stale | closing it already | stale | -> Dialing | stale | record | ignore | not connected | ignore | ignore | -> Closing | last caller, no retries: -> Disconnected / drop waiter
-// Reloading | in progress | already reconnecting | late / NotServing: -> WaitingForRun / -> Restoring | late / not running: -> WaitingForRun / first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | late / first connect: the step reports it / first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | stale | stale | record | ignore | not connected | ignore | ignore | -> Closing | last caller, no retries: -> Disconnected / drop waiter
-// WaitingForRun | in progress | already reconnecting | stale | stale | late / first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | re-poll | stale | stale | Run: -> Reloading / record | ignore | not connected | ignore | ignore | -> Closing | last caller, no retries: -> Disconnected / drop waiter
-// Restoring | in progress | already reconnecting | stale | stale | late / first connect: -> Disconnected / unserved x3 -> Cooldown / -> Backoff | budget out: -> Ready | stale | stale | record | settled: -> Ready / Paused: -> WaitingForRun / ignore | not connected | remember | timed look: ignore / remember | -> Closing | last caller, no retries: -> Disconnected / drop waiter
-// Ready | already connected | -> Backoff (no wait) | stale | stale | late / -> Backoff / -> Disconnected | stale | stale | stale | record | ignore | forward | auto-reload: -> Checking | -> Checking | -> Closing | drop waiter
-// Checking | already connected | -> Backoff (no wait) | late / again: re-check / apply: -> Ready | late / outside RUN: -> Ready (reload on RUN) / retry 1, 2, 4 s, then reload all / reload failed: -> Ready | late / -> Backoff / -> Disconnected | check again | stale | stale | record | ignore | forward | one more round | timed look: ignore / one more round | -> Closing | drop waiter
-// Backoff | -> Dialing (skip wait) | -> Dialing | stale | stale | stale | stale | attempts used: -> Closing / -> Dialing | stale | record | ignore | not connected | ignore | ignore | -> Closing | last caller, no retries: -> Disconnected / drop waiter
-// Cooldown | -> Dialing | -> Dialing | stale | stale | stale | stale | stale | -> Dialing | record | ignore | not connected | ignore | ignore | -> Closing | last caller, no retries: -> Disconnected / drop waiter
-// Closing | closed | closed | stale | stale | ignore | release cut short: -> Closed | stale | stale | record | subs Closed: -> Closed / ignore | closed | ignore | ignore | wait | drop waiter
-// Closed | closed | closed | stale | stale | stale | stale | stale | stale | ignore | ignore | closed | ignore | ignore | closed already | drop waiter
-// grid:end
+// restore, and the way back after a drop.
 
 type connState int
 
 const (
 	connDisconnected connState = iota + 1
-	connDialing
-	connRouting
-	connRedialing
-	connReloading
-	connWaitingForRun
 	connRestoring
 	connReady
 	connChecking
@@ -44,22 +21,13 @@ const (
 	connCooldown
 	connClosing
 	connClosed
+	connConnecting // the link runs
 )
 
 func (s connState) String() string {
 	switch s {
 	case connDisconnected:
 		return "Disconnected"
-	case connDialing:
-		return "Dialing"
-	case connRouting:
-		return "Routing"
-	case connRedialing:
-		return "Redialing"
-	case connReloading:
-		return "Reloading"
-	case connWaitingForRun:
-		return "WaitingForRun"
 	case connRestoring:
 		return "Restoring"
 	case connReady:
@@ -74,6 +42,8 @@ func (s connState) String() string {
 		return "Closing"
 	case connClosed:
 		return "Closed"
+	case connConnecting:
+		return "Connecting"
 	default:
 		return "?"
 	}
@@ -180,10 +150,22 @@ type connMachine struct {
 	tookAttempts int    // dials the last way to Ready took
 	route        routeWindow
 	redialing    bool // the next dial is a route step's redial, not an attempt
+
+	ctl     ctlMachine[connState] // the table and where it stands
+	in      ctlInputs
+	link    ctlMachine[lnState] // the part that makes one connection usable
+	lin     ctlInputs
+	waitRun bool      // the link goes back to waiting for RUN, not to a new dial
+	now     time.Time // the step in progress, for the ops
+	ev      connEvent
+	out     []action
 }
 
 func newConnMachine(opts connOpts) *connMachine {
-	return &connMachine{timers: fsmTimers{}, opts: opts, rt: rtUnknown}
+	m := &connMachine{timers: fsmTimers{}, opts: opts, rt: rtUnknown, in: ctlInputs{}, lin: ctlInputs{}}
+	m.ctl = ctlMachine[connState]{Name: "conn", State: connDisconnected, Table: connTable, Unexpected: m.unexpected}
+	m.link = ctlMachine[lnState]{Name: "link", State: lnIdle, Table: linkTable, Unexpected: m.linkUnexpected}
+	return m
 }
 
 // Actions the conn machine asks the shell for.
@@ -241,8 +223,6 @@ func (actConnReply) isAction()    {}
 func (actPublish) isAction()      {}
 func (actPost) isAction()         {}
 
-type connCell = fsmCell[connMachine, connState, connEvent]
-
 // backoffFor is the wait before attempt n of the tiers (1-indexed).
 func (o connOpts) backoffFor(n int) time.Duration {
 	cfg := o.backoff
@@ -286,175 +266,10 @@ func (m *connMachine) exhausted() bool {
 	return m.opts.maxAttempts > 0 && m.attempts >= m.opts.maxAttempts
 }
 
-var (
-	connStale  = []connCell{{Label: "stale"}}
-	connIgnore = []connCell{{Label: "ignore"}}
-	connLate   = connCell{
-		Label: "late",
-		Guard: func(m *connMachine, _ time.Time, ev connEvent) bool { return !m.current(ev) },
-	}
-	connRefuseDown = []connCell{{Label: "not connected", Do: func(_ *connMachine, _ time.Time, ev connEvent) []action {
-		return []action{actConnReply{ReqID: ev.ReqID, Err: newError(CodeSessionNotConnected, "", nil)}}
-	}}}
-	connRefuseClosed = []connCell{{Label: "closed", Do: func(_ *connMachine, _ time.Time, ev connEvent) []action {
-		return []action{actConnReply{ReqID: ev.ReqID, Err: errSessionClosed}}
-	}}}
-	connInProgress = []connCell{{Label: "in progress", Do: func(_ *connMachine, _ time.Time, ev connEvent) []action {
-		return []action{actConnReply{ReqID: ev.ReqID, Err: errConnectInProgress}}
-	}}}
-	// connJoin: a Reconnect while one runs returns at once, as it always has.
-	connJoin = []connCell{{Label: "already reconnecting", Do: func(_ *connMachine, _ time.Time, ev connEvent) []action {
-		return []action{actConnReply{ReqID: ev.ReqID}}
-	}}}
-	connWait = func(label string, next connState) []connCell {
-		return []connCell{{Label: label, Next: next, Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-			m.waiters = append(m.waiters, ev.ReqID)
-			return nil
-		}}}
-	}
-	connToClosing = []connCell{{Label: "-> Closing", Next: connClosing, Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-		m.closers = append(m.closers, ev.ReqID)
-		return nil
-	}}}
-	connCancel = []connCell{{Label: "drop waiter", Do: connDropWaiter}}
-	// connCancelRetry: without auto-reconnect nobody wants the retries once the
-	// last caller waiting for them gave up.
-	connCancelRetry = []connCell{
-		{
-			Label: "last caller, no retries: -> Disconnected", Next: connDisconnected,
-			Guard: func(m *connMachine, _ time.Time, ev connEvent) bool {
-				return (!m.opts.autoReconnect || m.first()) && len(m.waiters) == 1 && m.waiters[0] == ev.ReqID
-			},
-			Do: func(m *connMachine, now time.Time, ev connEvent) []action {
-				return append(connDropWaiter(m, now, ev), actSubsCmd{Ev: subsEvent{Kind: subsKindSuspend}})
-			},
-		},
-		{Label: "drop waiter", Do: connDropWaiter},
-	}
-)
-
 func connDropWaiter(m *connMachine, _ time.Time, ev connEvent) []action {
 	m.waiters = slices.DeleteFunc(m.waiters, func(id uint64) bool { return id == ev.ReqID })
 	return []action{actSubsCmd{Ev: subsEvent{Kind: subsKindCancel, ReqID: ev.ReqID}}}
 }
-
-// connRuntime records the runtime's state in every state, then runs more; a
-// guard reads the new state from the event.
-func connRuntime(more ...connCell) []connCell {
-	record := func(m *connMachine, _ time.Time, ev connEvent) { m.rt = ev.Runtime }
-	if len(more) == 0 {
-		more = []connCell{{Label: "record"}}
-	}
-	out := make([]connCell, len(more))
-	for i, c := range more {
-		do := c.Do
-		c.Do = func(m *connMachine, now time.Time, ev connEvent) []action {
-			record(m, now, ev)
-			if do == nil {
-				return nil
-			}
-			return do(m, now, ev)
-		}
-		out[i] = c
-	}
-	return out
-}
-
-// connFail: a failed, timed-out or dropped step. A first Connect fails to its
-// caller (R-SES-002), three unserved attempts go quiet (R-RECON-011).
-func connFail(counted bool) []connCell {
-	fail := func(m *connMachine, ev connEvent) {
-		m.lastErr = ev.Err
-		if m.lastErr == nil {
-			m.lastErr = newError(CodeSessionReconnectFailed, "", errStepBudget)
-		}
-		if !counted {
-			m.noCount = true
-		}
-	}
-	return []connCell{
-		{
-			Label: "first connect: -> Disconnected", Next: connDisconnected,
-			Guard: func(m *connMachine, _ time.Time, _ connEvent) bool { return m.first() },
-			Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-				fail(m, ev)
-				return nil
-			},
-		},
-		{
-			Label: "unserved x3 -> Cooldown", Next: connCooldown,
-			Guard: func(m *connMachine, _ time.Time, ev connEvent) bool {
-				return ev.Unserved && m.unserved+1 >= unservedAttemptsBeforeCooldown
-			},
-			Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-				fail(m, ev)
-				m.unserved, m.heal = 0, true
-				return []action{actLog{
-					Level: slog.LevelError, Code: CodeRouteSilent, Err: ev.Err,
-					Msg:   "PLC accepted the connection but answered nothing; backing off completely before trying again",
-					Attrs: []any{"unservedAttempts", unservedAttemptsBeforeCooldown, "cooldown", m.opts.cooldown},
-				}}
-			},
-		},
-		{Label: "-> Backoff", Next: connBackoff, Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-			fail(m, ev)
-			if ev.Unserved {
-				m.unserved++
-			} else {
-				m.unserved = 0
-			}
-			m.wait = m.opts.backoffFor(max(m.attempts, 1))
-			return []action{actLog{
-				Level: slog.LevelWarn, Code: CodeSessionReconnectFailed, Err: ev.Err,
-				Msg: "reconnect step failed, retrying", Attrs: []any{"attempt", m.attempts, "servedNothing", ev.Unserved},
-			}}
-		}},
-	}
-}
-
-// connBusyFail is a result or transport error on a busy step: stale unless it
-// is about the current connection.
-func connBusyFail(counted bool) []connCell { return append([]connCell{connLate}, connFail(counted)...) }
-
-// connBusyDrop: during Connect the step itself meets the dead transport and
-// names the likely cause, which the bare drop cannot.
-func connBusyDrop(counted bool) []connCell {
-	return append([]connCell{connLate, {
-		Label: "first connect: the step reports it",
-		Guard: func(m *connMachine, _ time.Time, _ connEvent) bool { return m.first() },
-	}}, connFail(counted)...)
-}
-
-// connBusy is the table of a step that runs one worker under the step budget.
-func connBusy(start func(m *connMachine) action, budget func(o connOpts) time.Duration, ok []connCell, failRow []connCell) fsmState[connMachine, connState, connEvent] {
-	return fsmState[connMachine, connState, connEvent]{
-		Enter: func(m *connMachine, now time.Time) []action {
-			return []action{m.connecting(), start(m), m.timers.arm(connTimerStep, now.Add(budget(m.opts)))}
-		},
-		Exit: func(m *connMachine, _ time.Time) []action {
-			return append(m.timers.stop(connTimerStep), actCancelWorker{})
-		},
-		Rows: [][]connCell{
-			connKindConnect:        connInProgress,
-			connKindReconnect:      connJoin,
-			connKindStepOK:         append([]connCell{connLate}, ok...),
-			connKindStepFail:       failRow,
-			connKindTransportError: connBusyDrop(true),
-			connKindStep:           connFail(true),
-			connKindBackoff:        connStale,
-			connKindCooldown:       connStale,
-			connKindRuntime:        connRuntime(),
-			connKindSubs:           connIgnore,
-			connKindRequest:        connRefuseDown,
-			connKindStale:          connIgnore,
-			connKindCounter:        connIgnore,
-			connKindClose:          connToClosing,
-			connKindCancel:         connCancelRetry,
-		},
-	}
-}
-
-func stepBudget(o connOpts) time.Duration { return o.step }
 
 func (m *connMachine) enterDialing(now time.Time) []action {
 	redial := m.redialing
@@ -495,35 +310,6 @@ func (m *connMachine) takeRedial(r *routeRedial) {
 	m.route.redials++
 }
 
-// connRoutingFail: a route step that asks for a fresh connection gets one while its
-// window allows (plan 2.3: only the table dials); once spent, the step fails.
-func connRoutingFail() []connCell {
-	spent := func(ev connEvent) connEvent {
-		ev.Err = newError(CodeRouteActivationFailed, "", fmt.Errorf("redial budget spent and the transport is gone: %w", ev.Redial.Err))
-		return ev
-	}
-	out := []connCell{connLate, {
-		Label: "redial: -> Redialing", Next: connRedialing,
-		Guard: func(m *connMachine, now time.Time, ev connEvent) bool {
-			return ev.Redial != nil && m.mayRedial(now, ev.Redial)
-		},
-		Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-			m.takeRedial(ev.Redial)
-			return nil
-		},
-	}}
-	for _, c := range connFail(true) {
-		guard, do := c.Guard, c.Do
-		c.Label = "redials spent: " + c.Label
-		c.Guard = func(m *connMachine, now time.Time, ev connEvent) bool {
-			return ev.Redial != nil && (guard == nil || guard(m, now, spent(ev)))
-		}
-		c.Do = func(m *connMachine, now time.Time, ev connEvent) []action { return do(m, now, spent(ev)) }
-		out = append(out, c)
-	}
-	return append(out, connFail(true)...)
-}
-
 // drop takes a lost connection out of the connected states: subs suspends, the
 // caller hears of it, and the flap count decides the first wait.
 func (m *connMachine) drop(now time.Time, ev connEvent) []action {
@@ -553,20 +339,6 @@ func asError(err error, code Code) *Error {
 	return newError(code, "", err)
 }
 
-// connDropCells: a drop of the current connection reconnects, or ends at
-// Disconnected when the caller reconnects by hand.
-func connDropCells() []connCell {
-	return []connCell{
-		connLate,
-		{
-			Label: "-> Backoff", Next: connBackoff,
-			Guard: func(m *connMachine, _ time.Time, _ connEvent) bool { return m.opts.autoReconnect },
-			Do:    (*connMachine).drop,
-		},
-		{Label: "-> Disconnected", Next: connDisconnected, Do: (*connMachine).drop},
-	}
-}
-
 func (m *connMachine) forward(_ time.Time, ev connEvent) []action {
 	return []action{actSubsCmd{Ev: ev.Request}}
 }
@@ -587,56 +359,6 @@ func (m *connMachine) startCheck() action {
 func (m *connMachine) checkApplied(_ time.Time, _ connEvent) []action {
 	m.checked = true
 	return []action{actCheckApplied{Counted: m.counted, Stale: m.stale}}
-}
-
-// connConnected is the table shared by Ready and Checking.
-func connConnected(self connState) [][]connCell {
-	// Only an auto-reload reports stale here; Ignore and Close act on the spot.
-	stale := []connCell{{Label: "auto-reload: -> Checking", Next: connChecking, Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-		m.stale = true
-		return nil
-	}}}
-	counter := []connCell{{Label: "-> Checking", Next: connChecking, Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-		m.periodic, m.counted = ev.Periodic, !ev.Periodic
-		return nil
-	}}}
-	if self == connChecking {
-		stale = []connCell{{Label: "one more round", Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-			m.again, m.stale = true, true
-			return nil
-		}}}
-		counter = []connCell{
-			{Label: "timed look: ignore", Guard: func(_ *connMachine, _ time.Time, ev connEvent) bool { return ev.Periodic }},
-			{Label: "one more round", Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-				m.again, m.periodic, m.counted = true, false, true
-				return nil
-			}},
-		}
-	}
-	return [][]connCell{
-		connKindConnect: {{Label: "already connected", Do: func(_ *connMachine, _ time.Time, ev connEvent) []action {
-			return []action{actConnReply{ReqID: ev.ReqID, Err: errConnectInProgress}}
-		}}},
-		connKindReconnect: {{Label: "-> Backoff (no wait)", Next: connBackoff, Do: func(m *connMachine, now time.Time, ev connEvent) []action {
-			m.waiters = append(m.waiters, ev.ReqID)
-			out := m.drop(now, connEvent{Unserved: false})
-			m.wait = 0
-			return out
-		}}},
-		connKindStepOK:         connStale,
-		connKindStepFail:       connStale,
-		connKindTransportError: connDropCells(),
-		connKindStep:           connStale,
-		connKindBackoff:        connStale,
-		connKindCooldown:       connStale,
-		connKindRuntime:        connRuntime(), // pause and resume: shell.runtimeMoved
-		connKindSubs:           connIgnore,
-		connKindRequest:        {{Label: "forward", Do: (*connMachine).forward}},
-		connKindStale:          stale,
-		connKindCounter:        counter,
-		connKindClose:          connToClosing,
-		connKindCancel:         connCancel,
-	}
 }
 
 func (m *connMachine) enterReady(now time.Time) []action {
@@ -682,371 +404,6 @@ func (m *connMachine) enterClosed(_ time.Time) []action {
 	}
 	m.closers = nil
 	return out
-}
-
-func connDef() *fsmDef[connMachine, connState, connEvent] {
-	return &fsmDef[connMachine, connState, connEvent]{
-		Name: "conn",
-		Kinds: []string{
-			"connect", "reconnect", "step ok", "step fail", "transport error", "step timer", "backoff",
-			"cooldown", "runtime", "subs", "request", "stale", "counter", "close", "cancel",
-		},
-		StateName: connState.String,
-		KindOf:    func(e connEvent) int { return e.Kind },
-		TimerOf: func(e connEvent) (timerKind, bool) {
-			switch e.Kind {
-			case connKindStep:
-				return connTimerStep, true
-			case connKindBackoff:
-				return connTimerBackoff, true
-			case connKindCooldown:
-				return connTimerCooldown, true
-			default:
-				return 0, false
-			}
-		},
-		Timers: func(m *connMachine) fsmTimers { return m.timers },
-		States: []fsmState[connMachine, connState, connEvent]{
-			{},
-			connDisconnected: {
-				Enter: func(m *connMachine, _ time.Time) []action {
-					m.redial = false
-					return append([]action{actCloseClient{First: m.first()}, actPublish{State: SessionStateDisconnected}}, m.replyAll(m.lastErr)...)
-				},
-				Rows: [][]connCell{
-					connKindConnect: connWait("-> Dialing", connDialing),
-					connKindReconnect: {{Label: "-> Dialing", Next: connDialing, Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-						m.waiters = append(m.waiters, ev.ReqID)
-						m.redial = true
-						return nil
-					}}},
-					connKindStepOK:         connStale,
-					connKindStepFail:       connStale,
-					connKindTransportError: connStale,
-					connKindStep:           connStale,
-					connKindBackoff:        connStale,
-					connKindCooldown:       connStale,
-					connKindRuntime:        connRuntime(),
-					connKindSubs:           connIgnore,
-					connKindRequest:        connRefuseDown,
-					connKindStale:          connIgnore,
-					connKindCounter:        connIgnore,
-					connKindClose: {{Label: "-> Closed", Next: connClosed, Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-						m.closers = append(m.closers, ev.ReqID)
-						return nil
-					}}},
-					connKindCancel: connCancel,
-				},
-			},
-			connDialing: func() fsmState[connMachine, connState, connEvent] {
-				st := connBusy(nil, stepBudget, []connCell{{Label: "-> Routing", Next: connRouting}}, connBusyFail(true))
-				st.Enter = (*connMachine).enterDialing
-				return st
-			}(),
-			connRouting: connBusy(func(m *connMachine) action {
-				heal := m.heal
-				m.heal = false
-				return actRoute{Gen: m.gen, Heal: heal, First: m.first(), Resume: routeResume{Phase: m.route.phase, Deadline: m.route.deadline}}
-			}, stepBudget, []connCell{{Label: "-> Reloading", Next: connReloading}}, connRoutingFail()),
-			connRedialing: {
-				Enter: func(m *connMachine, now time.Time) []action {
-					return []action{m.connecting(), actCloseClient{}, m.timers.arm(connTimerBackoff, now.Add(m.wait))}
-				},
-				Exit: func(m *connMachine, _ time.Time) []action { return m.timers.stop(connTimerBackoff) },
-				Rows: [][]connCell{
-					connKindConnect:        connInProgress,
-					connKindReconnect:      connJoin,
-					connKindStepOK:         connStale,
-					connKindStepFail:       connStale,
-					connKindTransportError: {{Label: "closing it already"}},
-					connKindStep:           connStale,
-					connKindBackoff:        {{Label: "-> Dialing", Next: connDialing}},
-					connKindCooldown:       connStale,
-					connKindRuntime:        connRuntime(),
-					connKindSubs:           connIgnore,
-					connKindRequest:        connRefuseDown,
-					connKindStale:          connIgnore,
-					connKindCounter:        connIgnore,
-					connKindClose:          connToClosing,
-					connKindCancel:         connCancelRetry,
-				},
-			},
-			connReloading: connBusy(func(m *connMachine) action { return actReload{Gen: m.gen, First: m.first()} }, stepBudget,
-				[]connCell{
-					{
-						Label: "NotServing: -> WaitingForRun", Next: connWaitingForRun,
-						Guard: func(m *connMachine, _ time.Time, _ connEvent) bool { return m.rt == rtNotServing && !m.first() },
-					},
-					{Label: "-> Restoring", Next: connRestoring},
-				},
-				append([]connCell{
-					connLate,
-					{
-						Label: "not running: -> WaitingForRun", Next: connWaitingForRun,
-						Guard: func(_ *connMachine, _ time.Time, ev connEvent) bool { return ev.NotRunning },
-					},
-				}, connFail(true)...)),
-			connWaitingForRun: {
-				Enter: func(m *connMachine, now time.Time) []action {
-					return []action{m.connecting(), actRuntimeCmd{Ev: rtEvent{Kind: rtKindPollNow}}, m.timers.arm(connTimerStep, now.Add(m.opts.waitRun))}
-				},
-				Exit: func(m *connMachine, _ time.Time) []action { return m.timers.stop(connTimerStep) },
-				Rows: [][]connCell{
-					connKindConnect:        connInProgress,
-					connKindReconnect:      connJoin,
-					connKindStepOK:         connStale,
-					connKindStepFail:       connStale,
-					connKindTransportError: connBusyFail(false),
-					connKindStep: {{Label: "re-poll", Do: func(m *connMachine, now time.Time, _ connEvent) []action {
-						return []action{actRuntimeCmd{Ev: rtEvent{Kind: rtKindPollNow}}, m.timers.arm(connTimerStep, now.Add(m.opts.waitRun))}
-					}}},
-					connKindBackoff:  connStale,
-					connKindCooldown: connStale,
-					connKindRuntime: connRuntime(
-						connCell{
-							Label: "Run: -> Reloading", Next: connReloading,
-							Guard: func(_ *connMachine, _ time.Time, ev connEvent) bool { return ev.Runtime == rtRun },
-						},
-						connCell{Label: "record"},
-					),
-					connKindSubs:    connIgnore,
-					connKindRequest: connRefuseDown,
-					connKindStale:   connIgnore,
-					connKindCounter: connIgnore,
-					connKindClose:   connToClosing,
-					connKindCancel:  connCancelRetry,
-				},
-			},
-			connRestoring: {
-				Enter: func(m *connMachine, now time.Time) []action {
-					return []action{
-						m.connecting(),
-						actSubsCmd{Ev: subsEvent{Kind: subsKindRestore, Gen: m.gen}},
-						m.timers.arm(connTimerStep, now.Add(m.opts.restore)),
-					}
-				},
-				Exit: func(m *connMachine, _ time.Time) []action { return m.timers.stop(connTimerStep) },
-				Rows: [][]connCell{
-					connKindConnect:        connInProgress,
-					connKindReconnect:      connJoin,
-					connKindStepOK:         connStale,
-					connKindStepFail:       connStale,
-					connKindTransportError: connBusyFail(true),
-					connKindStep: {{Label: "budget out: -> Ready", Next: connReady, Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-						return []action{actLog{
-							Level: slog.LevelWarn, Code: CodeSessionRestoreSlow,
-							Msg: "subscriptions are still being restored; the session is ready and the rest follow", Attrs: []any{"budget", m.opts.restore},
-						}}
-					}}},
-					connKindBackoff:  connStale,
-					connKindCooldown: connStale,
-					connKindRuntime:  connRuntime(),
-					connKindSubs: {
-						{
-							Label: "settled: -> Ready", Next: connReady,
-							Guard: func(m *connMachine, _ time.Time, ev connEvent) bool {
-								return ev.Subs == subsConverged || ev.Subs == subsBackingOff || ev.Subs == subsObserving ||
-									ev.Subs == subsPaused && m.first()
-							},
-						},
-						{
-							Label: "Paused: -> WaitingForRun", Next: connWaitingForRun,
-							Guard: func(m *connMachine, _ time.Time, ev connEvent) bool { return ev.Subs == subsPaused && !m.first() },
-						},
-						{Label: "ignore"},
-					},
-					connKindRequest: connRefuseDown,
-					connKindStale:   {{Label: "remember", Do: connRemember}},
-					connKindCounter: {
-						{Label: "timed look: ignore", Guard: func(_ *connMachine, _ time.Time, ev connEvent) bool { return ev.Periodic }},
-						{Label: "remember", Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-							m.counterOwed = true
-							return nil
-						}},
-					},
-					connKindClose:  connToClosing,
-					connKindCancel: connCancelRetry,
-				},
-			},
-			connReady: {
-				Enter: (*connMachine).enterReady,
-				Rows:  connConnected(connReady),
-			},
-			connChecking: {
-				Enter: func(m *connMachine, _ time.Time) []action {
-					return []action{m.startCheck()}
-				},
-				Exit: func(m *connMachine, _ time.Time) []action {
-					m.tries, m.again, m.periodic, m.stale, m.counted = 0, false, false, false, false
-					return append(m.timers.stop(connTimerStep), actCancelWorker{})
-				},
-				Rows: func() [][]connCell {
-					rows := connConnected(connChecking)
-					rows[connKindStepOK] = []connCell{
-						connLate,
-						{
-							Label: "again: re-check",
-							Guard: func(m *connMachine, _ time.Time, _ connEvent) bool { return m.again },
-							Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-								m.again, m.tries = false, 0
-								return []action{m.startCheck()}
-							},
-						},
-						{Label: "apply: -> Ready", Next: connReady, Do: (*connMachine).checkApplied},
-					}
-					rows[connKindStepFail] = []connCell{
-						connLate,
-						{
-							Label: "outside RUN: -> Ready (reload on RUN)", Next: connReady,
-							Guard: func(_ *connMachine, _ time.Time, ev connEvent) bool { return ev.NotRunning },
-							Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-								m.checked = true
-								return nil
-							},
-						},
-						{
-							Label: "retry 1, 2, 4 s, then reload all",
-							Guard: func(m *connMachine, _ time.Time, _ connEvent) bool { return m.tries <= connCheckRetries },
-							Do: func(m *connMachine, now time.Time, _ connEvent) []action {
-								m.tries++
-								wait := time.Second << (m.tries - 1)
-								if m.tries > connCheckRetries {
-									wait = 0
-								}
-								return []action{m.timers.arm(connTimerStep, now.Add(wait))}
-							},
-						},
-						{Label: "reload failed: -> Ready", Next: connReady, Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-							m.checked = true
-							return []action{actLog{
-								Level: slog.LevelError, Code: CodeSymbolReloadFailed, Err: ev.Err,
-								Msg: "the online-change check failed and so did the full reload; symbols stay as they were",
-							}}
-						}},
-					}
-					rows[connKindStep] = []connCell{{Label: "check again", Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-						return []action{m.startCheck()}
-					}}}
-					return rows
-				}(),
-			},
-			connBackoff: {
-				Enter: func(m *connMachine, now time.Time) []action {
-					return []action{actCloseClient{}, actPublish{State: SessionStateReconnecting}, m.timers.arm(connTimerBackoff, now.Add(m.wait))}
-				},
-				Exit: func(m *connMachine, _ time.Time) []action { return m.timers.stop(connTimerBackoff) },
-				Rows: [][]connCell{
-					connKindConnect:        connWait("-> Dialing (skip wait)", connDialing),
-					connKindReconnect:      connWait("-> Dialing", connDialing),
-					connKindStepOK:         connStale,
-					connKindStepFail:       connStale,
-					connKindTransportError: connStale,
-					connKindStep:           connStale,
-					connKindBackoff: {
-						{
-							Label: "attempts used: -> Closing", Next: connClosing,
-							Guard: func(m *connMachine, _ time.Time, _ connEvent) bool { return m.exhausted() },
-							Do:    (*connMachine).giveUp,
-						},
-						{Label: "-> Dialing", Next: connDialing},
-					},
-					connKindCooldown: connStale,
-					connKindRuntime:  connRuntime(),
-					connKindSubs:     connIgnore,
-					connKindRequest:  connRefuseDown,
-					connKindStale:    connIgnore,
-					connKindCounter:  connIgnore,
-					connKindClose:    connToClosing,
-					connKindCancel:   connCancelRetry,
-				},
-			},
-			connCooldown: {
-				Enter: func(m *connMachine, now time.Time) []action {
-					return []action{actCloseClient{}, actPublish{State: SessionStateReconnecting}, m.timers.arm(connTimerCooldown, now.Add(m.opts.cooldown))}
-				},
-				Exit: func(m *connMachine, _ time.Time) []action { return m.timers.stop(connTimerCooldown) },
-				Rows: [][]connCell{
-					connKindConnect:        connWait("-> Dialing", connDialing),
-					connKindReconnect:      connWait("-> Dialing", connDialing),
-					connKindStepOK:         connStale,
-					connKindStepFail:       connStale,
-					connKindTransportError: connStale,
-					connKindStep:           connStale,
-					connKindBackoff:        connStale,
-					connKindCooldown:       {{Label: "-> Dialing", Next: connDialing}},
-					connKindRuntime:        connRuntime(),
-					connKindSubs:           connIgnore,
-					connKindRequest:        connRefuseDown,
-					connKindStale:          connIgnore,
-					connKindCounter:        connIgnore,
-					connKindClose:          connToClosing,
-					connKindCancel:         connCancelRetry,
-				},
-			},
-			connClosing: {
-				Enter: func(m *connMachine, now time.Time) []action {
-					return []action{
-						actSubsCmd{Ev: subsEvent{Kind: subsKindClose}},
-						m.timers.arm(connTimerStep, now.Add(m.opts.closeBudget)),
-					}
-				},
-				Exit: func(m *connMachine, _ time.Time) []action { return m.timers.stop(connTimerStep) },
-				Rows: [][]connCell{
-					connKindConnect:        connRefuseClosed,
-					connKindReconnect:      connRefuseClosed,
-					connKindStepOK:         connStale,
-					connKindStepFail:       connStale,
-					connKindTransportError: connIgnore,
-					connKindStep: {{Label: "release cut short: -> Closed", Next: connClosed, Do: func(m *connMachine, _ time.Time, _ connEvent) []action {
-						return []action{actLog{
-							Level: slog.LevelWarn, Code: CodeSessionCloseTimeout,
-							Msg: "close: releasing PLC resources took too long; closing without waiting", Attrs: []any{"budget", m.opts.closeBudget},
-						}}
-					}}},
-					connKindBackoff:  connStale,
-					connKindCooldown: connStale,
-					connKindRuntime:  connRuntime(),
-					connKindSubs: {
-						{
-							Label: "subs Closed: -> Closed", Next: connClosed,
-							Guard: func(_ *connMachine, _ time.Time, ev connEvent) bool { return ev.Subs == subsClosed },
-						},
-						{Label: "ignore"},
-					},
-					connKindRequest: connRefuseClosed,
-					connKindStale:   connIgnore,
-					connKindCounter: connIgnore,
-					connKindClose: {{Label: "wait", Do: func(m *connMachine, _ time.Time, ev connEvent) []action {
-						m.closers = append(m.closers, ev.ReqID)
-						return nil
-					}}},
-					connKindCancel: connCancel,
-				},
-			},
-			connClosed: {
-				Enter: (*connMachine).enterClosed,
-				Rows: [][]connCell{
-					connKindConnect:        connRefuseClosed,
-					connKindReconnect:      connRefuseClosed,
-					connKindStepOK:         connStale,
-					connKindStepFail:       connStale,
-					connKindTransportError: connStale,
-					connKindStep:           connStale,
-					connKindBackoff:        connStale,
-					connKindCooldown:       connStale,
-					connKindRuntime:        connIgnore,
-					connKindSubs:           connIgnore,
-					connKindRequest:        connRefuseClosed,
-					connKindStale:          connIgnore,
-					connKindCounter:        connIgnore,
-					connKindClose: {{Label: "closed already", Do: func(_ *connMachine, _ time.Time, ev connEvent) []action {
-						return []action{actConnReply{ReqID: ev.ReqID}}
-					}}},
-					connKindCancel: connCancel,
-				},
-			},
-		},
-	}
 }
 
 func connRemember(m *connMachine, _ time.Time, _ connEvent) []action {

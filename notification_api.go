@@ -34,10 +34,7 @@ type notificationManager struct {
 	lock                sync.Mutex
 	activeNotifications map[uint32]activeNotification
 	// rates outlive handles: one per subscribed symbol, keyed like configsByKey.
-	rates map[string]*symbolRate
-	// unreleased are handles a release never got to the PLC; the next
-	// takeNotificationHandles hands them out again.
-	unreleased          []uint32
+	rates               map[string]*symbolRate
 	notificationChannel chan *Update
 
 	// lastSubscribeNs is the last subscribe start, finish or sweep refresh; it drives only the short
@@ -64,6 +61,10 @@ type notificationManager struct {
 	// heartbeatBeats counts beats; the watchdog compares it to the last tick, never a clock, as a
 	// wall-clock step (no-RTC first NTP sync, resumed VM) would kill every live subscription.
 	heartbeatBeats atomic.Uint64
+	// firstBeatHandle is a second beat registered before the subscriptions: an overloaded PLC
+	// drops its oldest registrations, so it dies with them while the last beat lives on.
+	firstBeatHandle atomic.Uint32
+	firstBeatBeats  atomic.Uint64
 
 	// orphanDelete throttles unknown-handle Deletes so a leaked, still-firing subscription does not
 	// spam the PLC. orphanMu is apart from notifications.lock to keep dispatch fast.
@@ -135,46 +136,24 @@ type NotificationConfig struct {
 // dropped with a Warn and the user must re-subscribe.
 const resubscribeMaxAttempts = 3
 
-// takeNotificationHandles empties activeNotifications and returns every PLC-held handle, heartbeat
-// included. quiesceDispatch refreshes lastSubscribeNs so doomed samples read as race noise.
-func (sess *Session) takeNotificationHandles(quiesceDispatch bool) []uint32 {
+// takeNotificationHandles empties activeNotifications and returns every PLC-held handle, heartbeats
+// included.
+func (sess *Session) takeNotificationHandles() []uint32 {
 	sess.notifications.lock.Lock()
 	handles := make([]uint32, 0, len(sess.notifications.activeNotifications)+1)
 	for h := range sess.notifications.activeNotifications {
 		handles = append(handles, h)
 	}
-	if quiesceDispatch {
-		sess.notifications.lastSubscribeNs.Store(monoNanos())
-	}
 	sess.notifications.activeNotifications = make(map[uint32]activeNotification)
-	handles = append(handles, sess.notifications.unreleased...)
-	sess.notifications.unreleased = nil
 	sess.notifications.lock.Unlock()
 
 	if hb := sess.notifications.heartbeatHandle.Swap(0); hb != 0 {
 		handles = append(handles, hb)
 	}
+	if fb := sess.notifications.firstBeatHandle.Swap(0); fb != 0 {
+		handles = append(handles, fb)
+	}
 	return handles
-}
-
-// releaseNotificationHandles best-effort deletes handles PLC-side and reports each outcome; why
-// names the caller in the log.
-func (sess *Session) releaseNotificationHandles(ctx context.Context, handles []uint32, why string) deleteTally {
-	if len(handles) == 0 {
-		return deleteTally{}
-	}
-	tally, unreached := sess.bestEffortDeleteReporting(ctx, handles)
-	if len(unreached) > 0 {
-		// The PLC still serves these; forgetting them doubles its load after the link returns.
-		sess.notifications.lock.Lock()
-		sess.notifications.unreleased = append(sess.notifications.unreleased, unreached...)
-		sess.notifications.lock.Unlock()
-	}
-	sess.logger.Info("released PLC notification handles", "why", why,
-		"requested", len(handles), "deleted", tally.deleted,
-		"alreadyGone", tally.handleGone, "clientUnknown", tally.clientGone,
-		"keptForLater", len(unreached))
-	return tally
 }
 
 const (

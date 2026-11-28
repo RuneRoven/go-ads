@@ -836,6 +836,10 @@ func (sess *Session) registerBeat(ctx context.Context) (uint32, error) {
 // consumeHeartbeat records a beat. Returns true when the sample was the heartbeat
 // and must not reach the caller.
 func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
+	if handle != 0 && handle == sess.notifications.firstBeatHandle.Load() {
+		sess.notifications.firstBeatBeats.Add(1)
+		return true
+	}
 	if handle == 0 || handle != sess.notifications.heartbeatHandle.Load() {
 		return false
 	}

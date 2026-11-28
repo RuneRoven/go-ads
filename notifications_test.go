@@ -1088,36 +1088,6 @@ func TestBestEffortDeleteNotifications_ClientUnknownEndsTheFallback(t *testing.T
 	}
 }
 
-// A release that cannot reach the PLC must not forget the handles: the PLC keeps
-// serving them, so the next release (a reconnect, a recovery, Close) tries again.
-func TestReleaseNotificationHandles_KeepsWhatTheTransportNeverDelivered(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	srv.dropConnAlways(CommandIDDeleteDeviceNotification)
-	sess, c := newWiredTestSession(t, srv)
-	if !c.capabilities.sumDeleteNotifState.CompareAndSwap(0, 2) {
-		t.Fatal("could not force the sum delete into the unsupported state")
-	}
-	sess.notifications.lock.Lock()
-	for _, h := range []uint32{0x11, 0x12, 0x13} {
-		sess.notifications.activeNotifications[h] = activeNotification{Sym: &symbol{FullName: "MAIN.n"}}
-	}
-	sess.notifications.lock.Unlock()
-
-	tally := sess.releaseNotificationHandles(context.Background(), sess.takeNotificationHandles(true), "test")
-	if deleted := tally.gone(); deleted != 0 {
-		t.Fatalf("deleted %d over a dead transport", deleted)
-	}
-	got := sess.takeNotificationHandles(false)
-	slices.Sort(got)
-	if want := []uint32{0x11, 0x12, 0x13}; !slices.Equal(got, want) {
-		t.Errorf("handles handed out for the next release = %x, want %x", got, want)
-	}
-	if again := sess.takeNotificationHandles(false); len(again) != 0 {
-		t.Errorf("handles handed out twice: %x", again)
-	}
-}
-
 // A chunk the PLC did not answer in time is retried in smaller chunks instead of
 // failing the whole subscribe: a slow PLC manages less per request.
 func TestAddSymbolNotifications_TimedOutChunkIsRetriedSmaller(t *testing.T) {

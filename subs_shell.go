@@ -59,19 +59,19 @@ func (sh *shell) handleSubs(msg shellMsg) {
 
 func (sh *shell) stepSubs(ev subsEvent) {
 	if ev.Kind == subsKindRestore {
-		// Re-read per connection; without sum commands a pass is slower, so the
-		// ceiling of its backoff is higher.
-		sh.subs.opts = sh.sess.subsOpts()
-		sh.subs.opts.ceiling = sh.sess.recoveryBackoffCeiling(0)
+		sh.subs.opts = sh.sess.subsOpts() // re-read per connection
 		sh.subs.streak.stableTicks = 2 * max(sh.subs.opts.baseTicks, 1)
 	}
-	from := sh.subsState
-	for _, a := range fsmStep(sh.subsDef, sh.subs, &sh.subsState, time.Now(), ev) {
+	// Per step: the ceiling grows with the failures, and is higher once this
+	// connection learned it has no sum commands.
+	sh.subs.opts.ceiling = sh.sess.recoveryBackoffCeiling(sh.subs.streak.failures)
+	from := sh.subs.state()
+	for _, a := range sh.subs.handle(time.Now(), ev) {
 		sh.runSubs(a)
 	}
 	sh.afterSubs()
-	if sh.conn != nil && from != sh.subsState {
-		sh.connLater = append(sh.connLater, connEvent{Kind: connKindSubs, Subs: sh.subsState})
+	if sh.conn != nil && from != sh.subs.state() {
+		sh.connLater = append(sh.connLater, connEvent{Kind: connKindSubs, Subs: sh.subs.state()})
 	}
 }
 
@@ -121,8 +121,8 @@ func (sh *shell) afterSubs() {
 
 // subsSettled reports whether no subs pass is in flight.
 func (sh *shell) subsSettled() bool {
-	switch sh.subsState {
-	case subsConverged, subsBackingOff, subsObserving, subsPaused, subsSuspended, subsClosed:
+	switch sh.subs.state() {
+	case subsConverged, subsBackingOff, subsPaused, subsSuspended, subsClosed:
 		return true
 	default:
 		return false
@@ -174,11 +174,14 @@ func (sh *shell) runSubs(a action) {
 		sh.startWorker(func(ctx context.Context) { sess.addChunk(ctx, sh, a) })
 	case actAddBeat:
 		sh.startWorker(func(ctx context.Context) { sess.addBeat(ctx, sh, a) })
+	case actPollRuntime:
+		sh.rtLater = append(sh.rtLater, rtEvent{Kind: rtKindPollNow})
 	case actForgetBeat:
 		// A beat that died took the online-change counter with it.
 		if sess.notifications.heartbeatHandle.CompareAndSwap(a.Handle, 0) {
 			sh.rewatch = true
 		}
+		sess.notifications.firstBeatHandle.CompareAndSwap(a.Handle, 0)
 	case actDeleteHandles:
 		sh.startWorker(func(ctx context.Context) { sess.deleteHandles(ctx, sh, a) })
 	case actCancelWorker:
@@ -257,7 +260,10 @@ func (sh *shell) beatSnapshot() beatSnapshot {
 	if c := sess.client.Load(); c == nil || (c.ctx != nil && c.ctx.Err() != nil) {
 		return beatSnapshot{Blind: true}
 	}
-	return beatSnapshot{Beats: sess.notifications.heartbeatBeats.Load(), Stalled: sess.stalledHandles(floor)}
+	return beatSnapshot{
+		Beats: sess.notifications.heartbeatBeats.Load(), FirstBeats: sess.notifications.firstBeatBeats.Load(),
+		Stalled: sess.stalledHandles(floor),
+	}
 }
 
 // beatKeeper notices a dead link from frames and beats; it needs the subs
@@ -273,7 +279,7 @@ func (sh *shell) keepBeat() {
 	c := sess.client.Load()
 	// Paused: silence is expected; its poll still notices a dead link. A pass
 	// in flight: its request's own timeout does.
-	if !sess.heartbeatEnabled() || len(sh.subs.requested) == 0 || c == nil || sh.subsState == subsPaused || sh.subs.pass.busy {
+	if !sess.heartbeatEnabled() || len(sh.subs.requested) == 0 || c == nil || sh.subs.state() == subsPaused || sh.subs.pass.busy {
 		b.frameless = 0
 		return
 	}
@@ -362,13 +368,17 @@ func (sess *Session) addBeat(ctx context.Context, sh *shell, a actAddBeat) {
 	// from reading as an orphan, whose handle the reaper would delete.
 	tok := sess.beginSubscribe()
 	h, err := sess.registerBeat(ctx)
-	if h != 0 {
+	switch {
+	case h == 0:
+	case a.First:
+		sess.notifications.firstBeatHandle.Store(h)
+	default:
 		// Published before the result is posted: a beat sample must not read as
 		// an unknown handle, which the orphan reaper deletes.
 		sess.notifications.heartbeatHandle.Store(h)
 	}
 	sess.endSubscribe(ctx, tok, nil)
-	sh.postWait(shellMsg{subs: &subsEvent{Kind: subsKindBeatDone, Gen: a.Gen, Handle: h, Err: err}})
+	sh.postWait(shellMsg{subs: &subsEvent{Kind: subsKindBeatDone, Gen: a.Gen, Handle: h, Err: err, First: a.First}})
 }
 
 // deleteHandles is the worker of actDeleteHandles: it reports the PLC's answer

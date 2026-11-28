@@ -78,6 +78,7 @@ const (
 	CodeNotifResubscribeDropped       Code = "ads.notif.resubscribe_dropped"
 	CodeNotifRecoveryFlapping         Code = "ads.notif.recovery_flapping"
 	CodeNotifCyclicStalled            Code = "ads.notif.cyclic_stalled"
+	CodeNotifOldDropped               Code = "ads.notif.old_dropped"
 	CodeNotifDeliverySlow             Code = "ads.notif.delivery_slow"
 	CodeNotifCycleBelowFirstTask      Code = "ads.notif.cycle_below_first_task"
 	CodeNotifCycleOversampled         Code = "ads.notif.cycle_oversampled"
@@ -205,6 +206,7 @@ var catalog = map[Code]codeDef{
 	CodeNotifResubscribeDropped:         {category: CategoryConfig, doc: "configs dropped after per-config retry cap"},
 	CodeNotifRecoveryFlapping:           {category: CategoryPLC, doc: "subscriptions drop again after each recovery"},
 	CodeNotifCyclicStalled:              {category: CategoryPLC, doc: "cyclic subscription silent while beat continues"},
+	CodeNotifOldDropped:                 {category: CategoryPLC, doc: "first beat silent, last beat alive: PLC dropped older registrations"},
 	CodeNotifDeliverySlow:               {category: CategoryPLC, doc: "samples arrive far slower than cycle"},
 	CodeNotifCycleBelowFirstTask:        {category: CategoryConfig, doc: "requested cycle < first task cycle"},
 	CodeNotifCycleOversampled:           {category: CategoryConfig, doc: "ServerCycle faster than writing task"},
