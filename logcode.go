@@ -22,11 +22,21 @@ func logCode(ctx context.Context, lg *slog.Logger, level slog.Level, code Code, 
 	if rc, ok := returnCodeOf(err); ok {
 		r.AddAttrs(slog.String("ads_code", fmt.Sprintf("0x%04X", uint32(rc))))
 	}
-	if err != nil {
-		r.AddAttrs(slog.Any("error", err))
+	if detail := errDetail(code, err); detail != nil {
+		r.AddAttrs(slog.Any("error", detail))
 	}
 	r.Add(args...)
 	_ = lg.Handler().Handle(ctx, r)
+}
+
+// errDetail is err without the part the record already says: an *Error with
+// the logged code and no Op adds only its cause.
+func errDetail(code Code, err error) error {
+	e, ok := err.(*Error) //nolint:errorlint // only the outermost error repeats the record's text
+	if ok && e.Code == code && e.Op == "" {
+		return e.Err
+	}
+	return err
 }
 
 // codeText is the catalog text of code, or the code itself if it has none.

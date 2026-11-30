@@ -403,3 +403,17 @@ func TestConsumerDrops_WarnOncePerInterval(t *testing.T) {
 		t.Errorf("100 dropped samples logged %d warnings, want 1", got)
 	}
 }
+
+// An error with the logged code adds only its detail; the catalog text is the message.
+func TestLogCode_SameCodeErrorLogsOnlyItsDetail(t *testing.T) {
+	logs := &testLogHandler{}
+	err := newError(CodeSessionDisconnected, "", ErrTransportClosed)
+	logCode(context.Background(), slog.New(logs), slog.LevelWarn, CodeSessionDisconnected, err)
+	r := logs.findByAttr("code", string(CodeSessionDisconnected))
+	if r == nil {
+		t.Fatal("no record written")
+	}
+	if got := r.Attrs["error"]; got != ErrTransportClosed.Error() {
+		t.Errorf("error attr %q, want only the detail %q", got, ErrTransportClosed.Error())
+	}
+}
