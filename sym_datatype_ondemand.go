@@ -60,7 +60,7 @@ func (c *Client) fetchTypes(ctx context.Context, names []string, found map[strin
 				case it.code == ReturnCodeDeviceInvalidSize:
 					single = append(single, names[i])
 				case isTransientDeviceCode(it.code):
-					transient = fmt.Errorf("datatype %q: %w", names[i], it.code)
+					transient = coded(CodeSymbolLoadFailed, "LoadDataTypes", fmt.Errorf("datatype %q: %w", names[i], it.code))
 				default:
 					*missing = append(*missing, names[i])
 				}
@@ -75,7 +75,7 @@ func (c *Client) fetchTypes(ctx context.Context, names []string, found map[strin
 		case isDeviceVerdict(err):
 			*missing = append(*missing, name)
 		default:
-			return fmt.Errorf("datatype %q: %w", name, err)
+			return coded(CodeSymbolLoadFailed, "LoadDataTypes", fmt.Errorf("datatype %q: %w", name, err))
 		}
 	}
 	return transient
@@ -157,7 +157,7 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) error {
 		}
 		sess.cache.lock.Unlock()
 		if err != nil {
-			return fmt.Errorf("datatype lookup: %w", err)
+			return coded(CodeSymbolLoadFailed, "LoadDataTypes", err)
 		}
 		queue = next
 	}

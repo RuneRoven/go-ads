@@ -150,7 +150,7 @@ func (sess *Session) connCall(ctx context.Context, kind int) error {
 	case <-ctx.Done():
 		// Waited, so the caller returns to the state the cancel left.
 		sh.postWait(shellMsg{conn: &connEvent{Kind: connKindCancel, ReqID: id}})
-		return ctx.Err()
+		return newError(CodeRequestCancelled, "connCall", ctx.Err())
 	case <-sh.done:
 		// A reply waiting for a teardown may still come after the shell ended;
 		// no new one starts once it has.

@@ -33,6 +33,7 @@ const (
 	CodeQueueRecvOverflow     Code = "ams.queue.recv_overflow"
 	CodeRequestTimeout        Code = "ams.request.timeout"
 	CodeRequestCancelled      Code = "ams.request.cancelled"
+	CodeRequestRefused        Code = "ams.request.refused"
 	CodeRouterMailboxFull     Code = "ams.router.mailbox_full"
 	CodeRouterUnresponsive    Code = "ams.router.unresponsive"
 	CodeRouteNotServed        Code = "ams.route.not_served"
@@ -59,6 +60,7 @@ const (
 	CodeSessionCloseFailed            Code = "ads.session.close_failed"
 	CodeSessionReconnectTakeover      Code = "ads.session.reconnect_takeover"
 	CodeSessionHandshakeUnbalanced    Code = "ads.session.handshake_unbalanced"
+	CodeSessionLocalHandshakeFailed   Code = "ads.session.local_handshake_failed"
 	CodeConfigOptionRejected          Code = "ads.config.option_rejected"
 	CodeConfigOptionClamped           Code = "ads.config.option_clamped"
 	CodeConfigInvalidArgument         Code = "ads.config.invalid_argument"
@@ -68,6 +70,7 @@ const (
 	CodeRuntimeTaskOverrun            Code = "ads.runtime.task_overrun"
 	CodeRuntimeTaskLoadHigh           Code = "ads.runtime.task_load_high"
 	CodeRuntimeTaskStatsUnsupported   Code = "ads.runtime.task_stats_unsupported"
+	CodeRuntimeTaskStatsFailed        Code = "ads.runtime.task_stats_failed"
 	CodeNotifHeartbeatSilent          Code = "ads.notif.heartbeat_silent"
 	CodeNotifDroppedAfterRestore      Code = "ads.notif.dropped_after_restore"
 	CodeNotifHeartbeatObserveOnly     Code = "ads.notif.heartbeat_observe_only"
@@ -130,6 +133,8 @@ const (
 	CodeSymbolArrayUneven             Code = "ads.symbol.array_uneven"
 	CodeSymbolHandleReleaseFailed     Code = "ads.symbol.handle_release_failed"
 	CodeSymbolNotLoaded               Code = "ads.symbol.not_loaded"
+	CodeSymbolLookupFailed            Code = "ads.symbol.lookup_failed"
+	CodeSymbolLoadFailed              Code = "ads.symbol.load_failed"
 	CodeValueUnparsable               Code = "ads.value.unparsable"
 	CodeValueJSONDefault              Code = "ads.value.json_default"
 	CodeValueUnserializable           Code = "ads.value.unserializable"
@@ -189,10 +194,11 @@ var catalog = map[Code]codeDef{
 	CodeQueueRecvOverflow:               {category: CategoryPLC, doc: "the inbound reply queue is full; frames dropped (PLC overrun or slow handler)"},
 	CodeRequestTimeout:                  {category: CategoryTransient, doc: "no reply within requestTimeout"},
 	CodeRequestCancelled:                {category: CategoryTransient, doc: "request cancelled by caller or shutdown"},
+	CodeRequestRefused:                  {category: CategoryPLC, byReturnCode: true, doc: "the PLC refused the request"},
 	CodeRouterMailboxFull:               {category: CategoryPLC, doc: "the PLC's AMS router mailbox is full and refused a request; the PLC is not keeping up", hint: "usually too many notifications or too short cycle times for this CPU; on small PLCs the router may stay full until the runtime restarts"},
 	CodeRouterUnresponsive:              {category: CategoryTransient, sentinels: []error{ErrRouterUnresponsive}, doc: "the PLC answered neither router read; it is overloaded or unreachable", hint: "an overloaded PLC stops answering requests shortly before it drops every subscription; subscribe again once it answers"},
 	CodeRouteNotServed:                  {category: CategoryConfig, sentinels: []error{ErrRouteNotServed}, doc: "reset before any frame (route/NetID/port/credentials/eviction)", hint: "a reset right after TCP connect means one of: no route on the PLC for sourceNetID, targetNetID does not exist on this PLC, rejected route credentials, targetPort addresses no running runtime (851 on TwinCAT 3, 801 on TwinCAT 2), or another client on this host IP took the router's single per-host TCP slot"},
-	CodeRouteSilent:                     {category: CategoryConfig, doc: "the PLC accepted the connection but answered nothing; backing off before trying again"},
+	CodeRouteSilent:                     {category: CategoryConfig, doc: "the PLC accepted the connection but answered neither GetSymbolVersion nor ReadState; backing off before trying again", hint: "a stale or duplicate route entry for this source NetID, or another client using this IP, can hold a TwinCAT router in this state"},
 	CodeRouteActivationFailed:           {category: CategoryConfig, doc: "route registered but never served"},
 	CodeRouteRegisterFailed:             {category: CategoryConfig, doc: "UDP route registration refused or unanswered"},
 	CodeRoutePeerRoute:                  {category: CategoryConfig, doc: "PLC answers only on its own inbound connection", hint: "the device treats its route to this host as a peer route. Its route table most likely holds more than one entry for this source NetID; a client that cannot accept the inbound connection sees every request time out"},
@@ -213,6 +219,7 @@ var catalog = map[Code]codeDef{
 	CodeSessionCloseFailed:              {category: CategoryBug, doc: "Close returned an error in the stale-detection path"},
 	CodeSessionReconnectTakeover:        {category: CategoryBug, doc: "leftover Reconnecting state adopted"},
 	CodeSessionHandshakeUnbalanced:      {category: CategoryBug, doc: "handshake counter imbalance"},
+	CodeSessionLocalHandshakeFailed:     {category: CategoryConfig, doc: "the handshake with the local AMS router failed"},
 	CodeConfigOptionRejected:            {category: CategoryConfig, doc: "invalid option ignored; the previous value is kept"},
 	CodeConfigOptionClamped:             {category: CategoryConfig, doc: "option value clamped to the ADS limit"},
 	CodeConfigInvalidArgument:           {category: CategoryConfig, doc: "bad API argument"},
@@ -222,6 +229,7 @@ var catalog = map[Code]codeDef{
 	CodeRuntimeTaskOverrun:              {category: CategoryPLC, doc: "a PLC task overran its cycle", hint: "the task did not finish within its cycle; on the PLC's first task this also delays notifications"},
 	CodeRuntimeTaskLoadHigh:             {category: CategoryPLC, doc: "a PLC task uses most of its cycle"},
 	CodeRuntimeTaskStatsUnsupported:     {category: CategoryPLC, sentinels: []error{errTaskStatsUnsupported}, doc: "no task statistics exposed"},
+	CodeRuntimeTaskStatsFailed:          {category: CategoryTransient, doc: "task statistics could not be read"},
 	CodeNotifHeartbeatSilent:            {category: CategoryTransient, doc: "no notification heartbeat within the allowed window; re-subscribing"},
 	CodeNotifDroppedAfterRestore:        {category: CategoryPLC, doc: "the PLC dropped the subscriptions again soon after they were restored"},
 	CodeNotifHeartbeatObserveOnly:       {category: CategoryTransient, doc: "subscriptions stopped delivering; not re-subscribing (WithHeartbeatRecovery(Observe))"},
@@ -284,6 +292,8 @@ var catalog = map[Code]codeDef{
 	CodeSymbolArrayUneven:               {category: CategoryBug, doc: "the array size is not a whole number of elements; member offsets may be wrong"},
 	CodeSymbolHandleReleaseFailed:       {category: CategoryTransient, doc: "symbol handle release failed"},
 	CodeSymbolNotLoaded:                 {category: CategoryConfig, doc: "call needs LoadSymbols first"},
+	CodeSymbolLookupFailed:              {category: CategoryPLC, byReturnCode: true, doc: "the PLC refused a symbol lookup by name"},
+	CodeSymbolLoadFailed:                {category: CategoryTransient, doc: "symbols or datatypes could not be loaded from the PLC"},
 	CodeValueUnparsable:                 {category: CategoryBug, sentinels: []error{ErrBatchValueUnparsable}, doc: "bytes don't decode against cached type"},
 	CodeValueJSONDefault:                {category: CategoryBug, doc: "a cached value could not be converted to JSON; a zero value is used instead"},
 	CodeValueUnserializable:             {category: CategoryConfig, sentinels: []error{ErrBatchValueUnserializable}, doc: "value can't be encoded for type"},

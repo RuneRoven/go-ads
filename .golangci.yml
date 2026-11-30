@@ -60,6 +60,7 @@ linters:
     - usestdlibvars
     - wastedassign
     - whitespace
+    - wrapcheck
 
   # Wanted, but off until the code they flag is changed. Each says what
   # fixing its findings would break.
@@ -88,8 +89,11 @@ linters:
       - comments
       - common-false-positives
     rules:
-      - linters: [errcheck, forbidigo]
+      - linters: [errcheck, forbidigo, wrapcheck]
         path: _test\.go$
+      # The engine has no catalog; ads codes its errors where it calls it.
+      - linters: [wrapcheck]
+        path: ^internal/
       - linters: [govet]
         path: _test\.go$
         text: "shadow"
@@ -122,6 +126,16 @@ linters:
       errorf-multi: true
     exhaustive:
       default-signifies-exhaustive: true
+    # Every error from another package gets a catalog code where it enters.
+    wrapcheck:
+      # fmt.Errorf and errors.New stay accepted: TestErrors_EveryErrorHasACode
+      # confines them to newError arguments and the listed detail helpers.
+      ignore-sigs:
+        - newError(
+        - coded(
+        - errors.Join(
+        - fmt.Errorf(
+        - errors.New(
     govet:
       enable-all: true
       disable:

@@ -85,12 +85,12 @@ func judgeErrorCall(call *ast.CallExpr, stack []ast.Node) string {
 	}
 	inNewError := len(stack) > 0 && isNewErrorCall(stack[len(stack)-1])
 	switch {
-	case fn == "fmt.Errorf" && strings.Contains(format, "%w"):
-		return "" // wraps an error that carries its own code
 	case inNewError && fn == "fmt.Errorf" && (!literal || strings.Contains(format, "%")):
 		return "" // a format with values: facts
 	case inNewError:
 		return "detail " + strconv.Quote(format) + " is a fixed sentence: the catalog text is the message"
+	case strings.Contains(format, "%w"):
+		return fn + "(" + strconv.Quote(format) + ") wraps with text: return err, or newError with a code"
 	default:
 		return fn + "(" + strconv.Quote(format) + ") has no code: wrap it in newError"
 	}
@@ -122,7 +122,7 @@ func isNewErrorCall(n ast.Node) bool {
 		return false
 	}
 	id, ok := call.Fun.(*ast.Ident)
-	return ok && id.Name == "newError"
+	return ok && (id.Name == "newError" || id.Name == "coded")
 }
 
 func selectorName(e ast.Expr) string {

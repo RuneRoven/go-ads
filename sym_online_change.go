@@ -237,7 +237,7 @@ func (sess *Session) checkOnlineChange(ctx context.Context, mode checkMode, snap
 	}
 	select {
 	case <-ctx.Done():
-		return ctx.Err()
+		return newError(CodeRequestCancelled, "checkOnlineChange", ctx.Err())
 	case <-time.After(onlineChangeSettle):
 	}
 	return sess.checkPass(ctx, "second", true)
@@ -306,7 +306,7 @@ func (sess *Session) awaitOnlineChangeCheck(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		return fmt.Errorf("waiting for the check after a PLC online change: %w", ctx.Err())
+		return newError(CodeRequestCancelled, "awaitOnlineChangeCheck", ctx.Err())
 	}
 }
 
@@ -316,7 +316,7 @@ func (sess *Session) awaitReload(ctx context.Context) error {
 	for sess.reloadInProgress.Load() {
 		select {
 		case <-ctx.Done():
-			return fmt.Errorf("waiting for the symbol reload: %w", ctx.Err())
+			return newError(CodeRequestCancelled, "awaitReload", ctx.Err())
 		case <-sess.lifecycle.closedCh:
 			return newError(CodeSessionDisconnected, "waiting for the symbol reload", nil)
 		case <-time.After(20 * time.Millisecond):
@@ -357,7 +357,7 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 		// The table download is one bulk transfer; afterwards the cache already
 		// describes the new program, and only subscriptions need attention.
 		if err := sess.LoadSymbols(ctx); err != nil {
-			return nil, fmt.Errorf("reloading the symbol table: %w", err)
+			return nil, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
 		}
 		sess.cache.lock.Lock()
 		for _, n := range names {
@@ -372,7 +372,7 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 	} else {
 		results, err := sess.client.Load().infoByName(ctx, names)
 		if err != nil {
-			return nil, fmt.Errorf("re-reading symbol entries: %w", err)
+			return nil, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
 		}
 		for i, r := range results {
 			switch {
@@ -381,7 +381,7 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 			case errors.Is(r.err, ReturnCodeDeviceSymbolNoFound):
 				removed[symbolKey(names[i])] = true
 			default:
-				return nil, fmt.Errorf("re-reading %s: %w", names[i], r.err)
+				return nil, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", fmt.Errorf("re-reading %s: %w", names[i], r.err))
 			}
 		}
 		typeNames := make([]string, 0, len(oldTypes))
@@ -390,7 +390,7 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 		}
 		found, _, err := sess.client.Load().dataTypesByName(ctx, typeNames)
 		if err != nil {
-			return nil, fmt.Errorf("re-reading datatypes: %w", err)
+			return nil, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
 		}
 		freshTypes = found
 	}

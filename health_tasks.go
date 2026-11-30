@@ -81,7 +81,7 @@ func (sess *Session) readTaskStats(ctx context.Context) ([]taskStat, error) {
 		t, err := sess.taskAt(ctx, c, i)
 		if err != nil {
 			sess.plcTasksMu.Unlock()
-			return nil, fmt.Errorf("task table entry %d: %w", i, err)
+			return nil, coded(CodeRuntimeTaskStatsFailed, "readTaskStats", fmt.Errorf("task table entry %d: %w", i, err))
 		}
 		if !t.exists {
 			break
@@ -101,15 +101,15 @@ func (sess *Session) readTaskStats(ctx context.Context) ([]taskStat, error) {
 		s := &stats[i]
 		b, err := c.readOnPort(ctx, s.Port, taskCountersGroup, taskCountersOffset, 16)
 		if err != nil {
-			return nil, fmt.Errorf("task %q counters on port %d: %w", s.Name, s.Port, err)
+			return nil, coded(CodeRuntimeTaskStatsFailed, "readTaskStats", fmt.Errorf("task %q counters on port %d: %w", s.Name, s.Port, err))
 		}
 		if decErr := s.decodeCounters(b); decErr != nil {
-			return nil, fmt.Errorf("task %q on port %d: %w", s.Name, s.Port, decErr)
+			return nil, coded(CodeRuntimeTaskStatsFailed, "readTaskStats", fmt.Errorf("task %q on port %d: %w", s.Name, s.Port, decErr))
 		}
 		s.ReadAt = time.Now()
 		e, err := c.readOnPort(ctx, s.Port, taskCountersGroup, taskExceedOffset, 4)
 		if err != nil {
-			return nil, fmt.Errorf("task %q exceed counter on port %d: %w", s.Name, s.Port, err)
+			return nil, coded(CodeRuntimeTaskStatsFailed, "readTaskStats", fmt.Errorf("task %q exceed counter on port %d: %w", s.Name, s.Port, err))
 		}
 		if len(e) < 4 {
 			return nil, newError(CodeFrameMalformed, "", fmt.Errorf("task %q exceed counter on port %d: %d bytes, want 4", s.Name, s.Port, len(e)))
@@ -225,7 +225,7 @@ func (sess *Session) readCPULoad(ctx context.Context) (cpuLoad, error) {
 	}{{cpuUsageOffset, &u.Percent}, {cpuLimitOffset, &u.Limit}} {
 		b, err := c.readOnPort(ctx, realtimePort, realtimeGroup, f.offset, 4)
 		if err != nil {
-			return cpuLoad{}, fmt.Errorf("real-time CPU usage (offset %d): %w", f.offset, err)
+			return cpuLoad{}, coded(CodeRuntimeTaskStatsFailed, "readCPULoad", fmt.Errorf("real-time CPU usage (offset %d): %w", f.offset, err))
 		}
 		if len(b) < 4 {
 			return cpuLoad{}, newError(CodeFrameMalformed, "", fmt.Errorf("real-time CPU usage (offset %d): %d bytes", f.offset, len(b)))

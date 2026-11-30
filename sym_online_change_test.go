@@ -3,6 +3,7 @@ package ads
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"log/slog"
 	"slices"
 	"strings"
@@ -367,7 +368,8 @@ func TestOnlineChange_FlagsSamplesAndHoldsReadsDuringCheck(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 	_, err = sess.ReadMultipleSymbols(ctx, []string{"MAIN.b"})
 	cancel()
-	if err == nil || !strings.Contains(err.Error(), "online change") {
+	var e *Error
+	if !errors.As(err, &e) || e.Code != CodeRequestCancelled || e.Op != "awaitOnlineChangeCheck" {
 		t.Errorf("read during the check returned %v, want it held until the deadline", err)
 	}
 

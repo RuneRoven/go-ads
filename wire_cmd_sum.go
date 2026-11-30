@@ -70,13 +70,13 @@ func sumCommandOnce[Req any, Res any](ctx context.Context, c *Client, spec sumCm
 	writeData := make([]byte, n*spec.itemWriteSize)
 	for i, req := range requests {
 		if err := spec.encode(writeData[i*spec.itemWriteSize:(i+1)*spec.itemWriteSize], req); err != nil {
-			return nil, fmt.Errorf("encode item %d: %w", i, err)
+			return nil, coded(CodeRequestRefused, "", fmt.Errorf("encode item %d: %w", i, err))
 		}
 	}
 	readLen := uint32(n * spec.itemReadSize)
 	resp, err := c.WriteRead(ctx, uint32(spec.group), uint32(n), readLen, writeData)
 	if err != nil {
-		return nil, fmt.Errorf("sum command (group 0x%X) failed: %w", uint32(spec.group), err)
+		return nil, coded(CodeRequestRefused, "", fmt.Errorf("sum command (group 0x%X) failed: %w", uint32(spec.group), err))
 	}
 	if len(resp) < n*spec.itemReadSize {
 		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("sum group 0x%X answer is %d bytes, want at least %d", uint32(spec.group), len(resp), n*spec.itemReadSize))
@@ -109,7 +109,7 @@ func (c *Client) SumRead(ctx context.Context, requests []SumReadRequest) ([]SumR
 	}
 	resp, err := c.WriteRead(ctx, uint32(GroupSumupRead), uint32(len(requests)), sumReadPlainLen(requests), writeData)
 	if err != nil {
-		return nil, fmt.Errorf("SumRead failed: %w", err)
+		return nil, coded(CodeRequestRefused, "SumRead", err)
 	}
 	return c.parseSumReadPlainResponse(resp, requests)
 }
@@ -179,7 +179,7 @@ func (c *Client) sumReadProbe(ctx context.Context, count uint32, readLen uint32,
 			return c.parseSumReadResponse(resp, int(count), requests)
 		}
 		if !isSumCommandUnsupportedError(err) {
-			return nil, fmt.Errorf("SumRead failed: %w", err)
+			return nil, coded(CodeRequestRefused, "SumRead", err)
 		}
 		c.logger.Info("SumRead command not supported, trying the next", "group", fmt.Sprintf("0x%X", uint32(g)), "error", err)
 	}
@@ -195,7 +195,7 @@ func (c *Client) sumReadExec(ctx context.Context, group Group, count uint32, rea
 	}
 	resp, err := c.WriteRead(ctx, uint32(group), count, readLen, writeData)
 	if err != nil {
-		return nil, fmt.Errorf("SumRead failed: %w", err)
+		return nil, coded(CodeRequestRefused, "SumRead", err)
 	}
 	if group == GroupSumupRead {
 		return c.parseSumReadPlainResponse(resp, requests)
@@ -308,7 +308,7 @@ func (c *Client) sumReadFallback(ctx context.Context, requests []SumReadRequest)
 		var rc ReturnCode
 		if !errors.As(err, &rc) {
 			// Not the PLC's answer: the link failed, and every further item would cost a timeout.
-			return results[:i], fmt.Errorf("SumRead fallback stopped at item %d of %d: %w", i, len(requests), err)
+			return results[:i], coded(CodeRequestRefused, "SumRead", fmt.Errorf("SumRead fallback stopped at item %d of %d: %w", i, len(requests), err))
 		}
 		results[i].Error = rc
 		logCode(ctx, c.logger, slog.LevelWarn, CodeReadItemFailed, err, "index", i)
@@ -397,7 +397,7 @@ func (c *Client) sumWriteOnce(ctx context.Context, requests []SumWriteRequest) (
 
 	resp, err := c.WriteRead(ctx, uint32(GroupSumupWrite), uint32(n), readLen, writeData)
 	if err != nil {
-		return nil, fmt.Errorf("SumWrite failed: %w", err)
+		return nil, coded(CodeRequestRefused, "SumWrite", err)
 	}
 	if len(resp) < n*4 {
 		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("SumWrite answer is %d bytes, want %d", len(resp), n*4))
@@ -422,7 +422,7 @@ func (c *Client) sumWriteFallback(ctx context.Context, requests []SumWriteReques
 		var rc ReturnCode
 		if !errors.As(err, &rc) {
 			// Not the PLC's answer: item i's outcome is unknown, and the rest are not sent.
-			return results[:i], fmt.Errorf("SumWrite fallback stopped at item %d of %d: %w", i, len(requests), err)
+			return results[:i], coded(CodeRequestRefused, "SumWrite", fmt.Errorf("SumWrite fallback stopped at item %d of %d: %w", i, len(requests), err))
 		}
 		results[i].Error = rc
 		logCode(ctx, c.logger, slog.LevelWarn, CodeWriteItemFailed, err, "index", i)
@@ -712,7 +712,7 @@ func (c *Client) sumDeleteNotificationFallback(ctx context.Context, handles []ui
 	if i := slices.IndexFunc(transport[:started], func(err error) bool { return err != nil }); i >= 0 {
 		// Don't synthesize codes that would lie about the cause downstream.
 		logCode(ctx, c.logger, slog.LevelWarn, CodeNotifReleaseAborted, transport[i], "handle", handles[i], "processed", i, "remaining", len(handles)-i)
-		return codes[:i], fmt.Errorf("sumDeleteNotificationFallback aborted at handle index %d: %w", i, transport[i])
+		return codes[:i], coded(CodeNotifReleaseAborted, "", fmt.Errorf("sumDeleteNotificationFallback aborted at handle index %d: %w", i, transport[i]))
 	}
 	if started < len(handles) {
 		for j := started; j < len(handles); j++ {

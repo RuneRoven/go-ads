@@ -79,6 +79,7 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.runtime.state_unavailable` | plc | system service gives no runtime state |  |  |
 | `ads.runtime.task_load_high` | plc | a PLC task uses most of its cycle |  |  |
 | `ads.runtime.task_overrun` | plc | a PLC task overran its cycle | the task did not finish within its cycle; on the PLC's first task this also delays notifications |  |
+| `ads.runtime.task_stats_failed` | transient | task statistics could not be read |  |  |
 | `ads.runtime.task_stats_unsupported` | plc | no task statistics exposed |  | `(task statistics unsupported)` |
 | `ads.session.close_failed` | bug | Close returned an error in the stale-detection path |  |  |
 | `ads.session.close_release_cut` | transient | Close stopped releasing notification handles before all were released |  |  |
@@ -87,6 +88,7 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.session.disconnected` | transient | the session lost its connection; no data is read until it reconnects |  | `ErrDisconnected` |
 | `ads.session.flapping` | plc | the connection keeps dropping soon after each reconnect; cooling down before the next |  |  |
 | `ads.session.handshake_unbalanced` | bug | handshake counter imbalance |  |  |
+| `ads.session.local_handshake_failed` | config | the handshake with the local AMS router failed |  |  |
 | `ads.session.not_connected` | config | call before Connect |  | `ErrDisconnected` |
 | `ads.session.reconnect_exhausted` | transient | reconnect attempts exhausted; the session is closed |  |  |
 | `ads.session.reconnect_failed` | transient | a reconnect attempt failed; retrying |  |  |
@@ -102,6 +104,8 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.symbol.datatype_decode_failed` | bug | a datatype or symbol table entry could not be decoded |  |  |
 | `ads.symbol.gone_after_reconnect` | config | a subscribed symbol is missing after reconnect; skipped |  |  |
 | `ads.symbol.handle_release_failed` | transient | symbol handle release failed |  |  |
+| `ads.symbol.load_failed` | transient | symbols or datatypes could not be loaded from the PLC |  |  |
+| `ads.symbol.lookup_failed` | by return code | the PLC refused a symbol lookup by name |  |  |
 | `ads.symbol.not_found` | config | symbol name unknown to PLC |  | `ErrBatchSymbolUnresolved` |
 | `ads.symbol.not_loaded` | config | call needs LoadSymbols first |  |  |
 | `ads.symbol.reload_cap_exhausted` | plc | too many reloads in the window; falling back to Ignore |  |  |
@@ -123,13 +127,14 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ams.queue.notif_overflow` | plc | the inbound notification queue is full; frames dropped (PLC overrun or slow handler) |  |  |
 | `ams.queue.recv_overflow` | plc | the inbound reply queue is full; frames dropped (PLC overrun or slow handler) |  |  |
 | `ams.request.cancelled` | transient | request cancelled by caller or shutdown |  |  |
+| `ams.request.refused` | by return code | the PLC refused the request |  |  |
 | `ams.request.timeout` | transient | no reply within requestTimeout |  |  |
 | `ams.route.activation_failed` | config | route registered but never served |  |  |
 | `ams.route.not_served` | config | reset before any frame (route/NetID/port/credentials/eviction) | a reset right after TCP connect means one of: no route on the PLC for sourceNetID, targetNetID does not exist on this PLC, rejected route credentials, targetPort addresses no running runtime (851 on TwinCAT 3, 801 on TwinCAT 2), or another client on this host IP took the router's single per-host TCP slot | `ErrRouteNotServed` |
 | `ams.route.peer_listen_failed` | config | the inbound AMS port could not be bound; a device that needs it may time out every request | pass WithAmsPeerListen(port) to use a different port, or WithoutAmsPeerFallback() to opt out |  |
 | `ams.route.peer_route` | config | PLC answers only on its own inbound connection | the device treats its route to this host as a peer route. Its route table most likely holds more than one entry for this source NetID; a client that cannot accept the inbound connection sees every request time out |  |
 | `ams.route.register_failed` | config | UDP route registration refused or unanswered |  |  |
-| `ams.route.silent` | config | the PLC accepted the connection but answered nothing; backing off before trying again |  |  |
+| `ams.route.silent` | config | the PLC accepted the connection but answered neither GetSymbolVersion nor ReadState; backing off before trying again | a stale or duplicate route entry for this source NetID, or another client using this IP, can hold a TwinCAT router in this state |  |
 | `ams.route.source_ip_mismatch` | config | TCP and UDP source IPs differ (NAT, Docker or VPN?) | set WithHostIP() to the IP the PLC can reach |  |
 | `ams.router.mailbox_full` | plc | the PLC's AMS router mailbox is full and refused a request; the PLC is not keeping up | usually too many notifications or too short cycle times for this CPU; on small PLCs the router may stay full until the runtime restarts |  |
 | `ams.router.memory_falling` | plc | the PLC router's free memory is falling fast while subscriptions run | a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll |  |

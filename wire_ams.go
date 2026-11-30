@@ -44,7 +44,7 @@ func ParseAMSHeader(b []byte) (AMSHeader, error) {
 		return h, newError(CodeFrameMalformed, "", fmt.Errorf("header %d bytes, need %d", len(b), AMSHeaderSize))
 	}
 	if err := binary.Read(bytes.NewReader(b[:AMSHeaderSize]), binary.LittleEndian, &h); err != nil {
-		return h, fmt.Errorf("ams: parse header: %w", err)
+		return h, coded(CodeFrameMalformed, "ParseAMSHeader", err)
 	}
 	if h.Length > MaxAMSPayloadSize {
 		return h, newError(CodeFrameMalformed, "", fmt.Errorf("payload length %d exceeds MaxAMSPayloadSize %d", h.Length, MaxAMSPayloadSize))
@@ -144,13 +144,13 @@ func (c *Client) encodeTo(target AMSAddress, command CommandID, data []byte, inv
 
 	buff := new(bytes.Buffer)
 	if err := binary.Write(buff, binary.LittleEndian, tcpHeader); err != nil {
-		return nil, err
+		return nil, newError(CodeFrameEncodeFailed, "", err)
 	}
 	if err := binary.Write(buff, binary.LittleEndian, header); err != nil {
-		return nil, err
+		return nil, newError(CodeFrameEncodeFailed, "", err)
 	}
 	if err := binary.Write(buff, binary.LittleEndian, data); err != nil {
-		return nil, err
+		return nil, newError(CodeFrameEncodeFailed, "", err)
 	}
 	c.logger.Log(context.Background(), LevelTrace, "data to transmit", "data", data)
 	c.logger.Log(context.Background(), LevelTrace, "The encoded AMS header:", hexAttr("bytes", buff.Bytes()))

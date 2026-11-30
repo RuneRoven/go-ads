@@ -80,7 +80,7 @@ func (c *Client) AddDeviceNotification(
 	if err = binary.Read(respBuffer, binary.LittleEndian, &notificationResponse); err != nil {
 		// Debug: the caller gets the error (R-CL-014).
 		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifAddReplyMalformed, err)
-		return 0, err
+		return 0, newError(CodeNotifAddReplyMalformed, "", err)
 	}
 	if notificationResponse.Error != 0 {
 		// Debug: the caller gets the code and decides what it means (R-CL-014).

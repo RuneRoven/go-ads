@@ -25,7 +25,7 @@ func (sess *Session) WriteToSymbol(ctx context.Context, symbolName string, value
 func (sess *Session) writeToSymbol(ctx context.Context, symbolName string, value string) error {
 	symbol, err := sess.getSymbol(ctx, symbolName)
 	if err != nil {
-		return fmt.Errorf("write to %q: %w", symbolName, err)
+		return coded(CodeRequestRefused, "WriteToSymbol", fmt.Errorf("write to %q: %w", symbolName, err))
 	}
 
 	// Serialize under cache.lock like the parse paths: a child rebuild swaps
@@ -46,7 +46,7 @@ func (sess *Session) writeToSymbol(ctx context.Context, symbolName string, value
 		if errors.As(err, &rc) {
 			sess.handleStaleDetection(rc)
 		}
-		return plcVerdict(CodeWriteItemFailed, "WriteToSymbol", fmt.Errorf("%q: %w", symbolName, err))
+		return coded(CodeWriteItemFailed, "WriteToSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
 
 	// Re-resolve via cache.symbols: the captured symbol may be stranded if loadSymbols swapped the
@@ -81,7 +81,7 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 
 	symbol, err := sess.getSymbol(ctx, symbolName)
 	if err != nil {
-		return "", fmt.Errorf("read %q: %w", symbolName, err)
+		return "", coded(CodeRequestRefused, "ReadFromSymbol", fmt.Errorf("read %q: %w", symbolName, err))
 	}
 
 	// Always read the PLC: nothing invalidates a cached value when the PLC or
@@ -105,7 +105,7 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 		if retriesLeft > 0 && sess.epoch() != gen {
 			return sess.readFromSymbolRetry(ctx, symbolName, retriesLeft-1)
 		}
-		return "", plcVerdict(CodeReadItemFailed, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, err))
+		return "", coded(CodeReadItemFailed, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
 
 	// R-CACHE-009: cached symbol.Length differing from the payload length means an online change;
@@ -227,7 +227,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		if retriesLeft > 0 && sess.epoch() != gen {
 			return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft-1)
 		}
-		return nil, fmt.Errorf("batch read failed: %w", err)
+		return nil, coded(CodeRequestRefused, "ReadMultipleSymbols", err)
 	}
 	if len(results) == len(requests) {
 		v := results[len(results)-1]
@@ -403,7 +403,7 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 
 	results, err := sess.client.Load().sumWriteWithFallback(ctx, requests)
 	if err != nil {
-		return nil, fmt.Errorf("batch write failed: %w", err)
+		return nil, coded(CodeRequestRefused, "WriteMultipleSymbols", err)
 	}
 
 	// R-CACHE-009: fire online-change detection for first stale per-item code.

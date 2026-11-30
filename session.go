@@ -36,7 +36,8 @@ func (sess *Session) dialTCP() (net.Conn, error) {
 	if sess.localBindIP != nil {
 		dialer.LocalAddr = &net.TCPAddr{IP: sess.localBindIP}
 	}
-	return dialer.Dial("tcp", net.JoinHostPort(sess.ip, strconv.Itoa(sess.port)))
+	conn, err := dialer.Dial("tcp", net.JoinHostPort(sess.ip, strconv.Itoa(sess.port)))
+	return conn, coded(CodeTCPDialFailed, "", err)
 }
 
 // sessionLifecycle holds context, waitgroup, single-flight reconnect signaling, the FSM
@@ -591,7 +592,7 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 			if rerr != nil {
 				// WithRoute is explicit: swallowing this leaves later commands failing with TargetNotFound
 				// on a "successful" connection. The table closes the published Client.
-				return fmt.Errorf("route registration failed during connect: %w", rerr)
+				return coded(CodeRouteRegisterFailed, "Connect", rerr)
 			}
 			if registered {
 				// The PLC may reset connections from a NetID it did not know: a fresh one, then wait.
@@ -620,9 +621,9 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 					haveVersion = false
 				} else {
 					if ferr != nil {
-						err = fmt.Errorf("%w (the peer-route fallback could not run: %w)", err, ferr)
+						err = errors.Join(err, ferr)
 					}
-					return fmt.Errorf("route registration during connect: %w", err)
+					return coded(CodeRouteRegisterFailed, "Connect", err)
 				}
 			} else {
 				// The ordinary probe worked: no inbound listener needed (forgetPeerRouteHostIfUnused).
@@ -658,13 +659,7 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 					haveVersion = false // the probe above never got a value
 					break
 				}
-				hint := "a stale or duplicate route entry for source NetID " + sess.sourceAddr().NetIDString() +
-					", or another client using this IP, can hold a TwinCAT router in this state"
-				if ferr != nil {
-					hint += "; the peer-route fallback could not run: " + ferr.Error()
-				}
-				return fmt.Errorf("PLC at %s accepted the connection but answered neither GetSymbolVersion nor ReadState: %w (%s)",
-					sess.ip, err, hint)
+				return errors.Join(newError(CodeRouteSilent, "Connect", err), ferr)
 			}
 			sess.logger.Debug("could not read symbol version during connect, but the PLC is answering", "error", err)
 		default:
@@ -724,7 +719,7 @@ func (sess *Session) awaitRouterAwake(ctx context.Context) error {
 			return nil
 		}
 		if ctx.Err() != nil {
-			return fmt.Errorf("waiting for the PLC's AMS router: %w", ctx.Err())
+			return newError(CodeRequestCancelled, "awaitRouterAwake", ctx.Err())
 		}
 		if time.Now().After(deadline) {
 			return newError(CodeRouterUnresponsive, "", fmt.Errorf("no identify answer in %v", routerDeafGrace))
@@ -736,7 +731,7 @@ func (sess *Session) awaitRouterAwake(ctx context.Context) error {
 		select {
 		case <-time.After(routerAwakePoll):
 		case <-ctx.Done():
-			return fmt.Errorf("waiting for the PLC's AMS router: %w", ctx.Err())
+			return newError(CodeRequestCancelled, "awaitRouterAwake", ctx.Err())
 		}
 	}
 }
@@ -773,7 +768,6 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 		if isTransportDead(probeErr) && time.Now().Before(resume.Deadline) {
 			return false, &routeRedial{Phase: routePhaseProbe, Since: time.Now(), Err: probeErr}
 		}
-		probeErr = fmt.Errorf("probe failed after retries: %w", probeErr)
 	} else {
 		// Force mode → always register
 		if sess.route.forceRouteRegistration {
@@ -792,7 +786,7 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 			return false, nil
 		}
 		if sess.isClosed() {
-			return false, fmt.Errorf("%w during route probe", errSessionClosed)
+			return false, newError(CodeSessionClosed, "ensureRouteOnConnect", nil)
 		}
 
 		// A dead transport looks exactly like a missing route, and registering on it
@@ -945,9 +939,9 @@ func (sess *Session) waitDuringActivation(ctx context.Context, d time.Duration) 
 	case <-timer.C:
 		return nil
 	case <-sess.lifecycle.closedCh:
-		return fmt.Errorf("%w while waiting for route activation", errSessionClosed)
+		return newError(CodeSessionClosed, "waitDuringActivation", nil)
 	case <-ctx.Done():
-		return fmt.Errorf("route activation wait aborted: %w", ctx.Err())
+		return newError(CodeRequestCancelled, "waitDuringActivation", ctx.Err())
 	}
 }
 
@@ -985,10 +979,10 @@ func (sess *Session) awaitRouteActive(ctx context.Context, deadline time.Time) (
 	var lastErr error
 	for attempt := 1; ; attempt++ {
 		if sess.isClosed() {
-			return 0, fmt.Errorf("%w while waiting for route activation", errSessionClosed)
+			return 0, newError(CodeSessionClosed, "awaitRouteActive", nil)
 		}
 		if err := ctx.Err(); err != nil {
-			return 0, fmt.Errorf("route activation aborted: %w", err)
+			return 0, coded(CodeRouteActivationFailed, "awaitRouteActive", err)
 		}
 		probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 		version, err := sess.probeRouteVersion(probeCtx)
@@ -1028,8 +1022,7 @@ func (sess *Session) awaitRouteActive(ctx context.Context, deadline time.Time) (
 			return 0, err
 		}
 	}
-	return 0, fmt.Errorf("route %q was registered but the PLC did not serve it within %v: %w",
-		sess.route.name, total, lastErr)
+	return 0, newError(CodeRouteActivationFailed, "", fmt.Errorf("route %q, %v: %w", sess.route.name, total, lastErr))
 }
 
 // probeRouteVersion sends GetSymbolVersion to verify the PLC accepts our source NetID. The
@@ -1229,7 +1222,7 @@ func (sess *Session) reloadSymbolsAndResubscribe(ctx context.Context) error {
 	// loaded the table, the names in use for one that resolves on demand.
 	if err := sess.reloadSymbols(ctx); err != nil {
 		sess.emit(Event{Kind: EventSymbolsReloaded, Err: newError(CodeSymbolReloadFailed, "reloading symbols", err)})
-		return fmt.Errorf("reloading symbols: %w", err)
+		return coded(CodeSymbolReloadFailed, "reload", err)
 	}
 	sess.subscriptionsChanged(nil, true)
 	sess.emit(Event{Kind: EventSymbolsReloaded})
@@ -1428,7 +1421,7 @@ func (sess *Session) Reconnect(ctx context.Context) error {
 		return errSessionClosed
 	}
 	if err := sess.connCall(ctx, connKindReconnect); err != nil {
-		return fmt.Errorf("reconnect: %w", err)
+		return coded(CodeSessionReconnectFailed, "Reconnect", err)
 	}
 	return nil
 }
@@ -1459,7 +1452,7 @@ func (sess *Session) ensureRoute(ctx context.Context, resume routeResume) error 
 		}
 		sess.logger.Info("registering route (forced/fallback)", "probeFailures", probeFailures)
 		if err := sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password)); err != nil {
-			return fmt.Errorf("route registration failed: %w", err)
+			return coded(CodeRouteRegisterFailed, "ensureRoute", err)
 		}
 		sess.route.markRegistered()
 		// Same activation lag as on connect; failing here feeds the reconnect loop's retry.
@@ -1479,7 +1472,7 @@ func (sess *Session) ensureRoute(ctx context.Context, resume routeResume) error 
 	}
 
 	if sess.isClosed() {
-		return fmt.Errorf("%w during route probe", errSessionClosed)
+		return newError(CodeSessionClosed, "ensureRoute", nil)
 	}
 
 	// Probe failed → register with credentials, unless we already did recently.
@@ -1492,7 +1485,7 @@ func (sess *Session) ensureRoute(ctx context.Context, resume routeResume) error 
 	}
 	sess.logger.Info("route probe failed, registering route", "error", probeErr, "probeFailures", failuresAfter)
 	if err := sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password)); err != nil {
-		return fmt.Errorf("route registration failed after probe: %w", err)
+		return coded(CodeRouteRegisterFailed, "ensureRoute", err)
 	}
 	sess.route.markRegistered()
 	_, err := sess.awaitRouteActive(ctx, time.Time{})
@@ -1524,12 +1517,12 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 		// Partial discovery — re-download what was loaded
 		if listLoaded {
 			if err := sess.LoadSymbolList(ctx, SlowDiscoveryConfig{}); err != nil {
-				return fmt.Errorf("reload symbol list: %w", err)
+				return coded(CodeSymbolLoadFailed, "reloadSymbols", err)
 			}
 		}
 		if dtLoaded {
 			if err := sess.LoadDataTypes(ctx, SlowDiscoveryConfig{}); err != nil {
-				return fmt.Errorf("reload datatypes: %w", err)
+				return coded(CodeSymbolLoadFailed, "reloadSymbols", err)
 			}
 		}
 
@@ -1556,9 +1549,9 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 				if sess.lifecycle.strictReconnect {
 					sess.lifecycle.strictReconnectFailures++
 					if sess.lifecycle.strictReconnectMaxAttempts == 0 || sess.lifecycle.strictReconnectFailures > sess.lifecycle.strictReconnectMaxAttempts {
-						return fmt.Errorf("re-resolve symbol %q (strict mode, %d failures): %w", name, sess.lifecycle.strictReconnectFailures, err)
+						return newError(CodeSymbolGoneAfterReconnect, "WithStrictReconnect", fmt.Errorf("symbol %q, %d failures: %w", name, sess.lifecycle.strictReconnectFailures, err))
 					}
-					return fmt.Errorf("re-resolve symbol %q (strict mode, attempt %d/%d): %w", name, sess.lifecycle.strictReconnectFailures, sess.lifecycle.strictReconnectMaxAttempts, err)
+					return newError(CodeSymbolGoneAfterReconnect, "WithStrictReconnect", fmt.Errorf("symbol %q, attempt %d/%d: %w", name, sess.lifecycle.strictReconnectFailures, sess.lifecycle.strictReconnectMaxAttempts, err))
 				}
 				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "symbol", name)
 			}
@@ -1589,7 +1582,7 @@ func (sess *Session) dialAndStart() error {
 	configureKeepAlive(newConn)
 	if sess.isClosed() {
 		_ = newConn.Close() // closed mid-dial; nothing to report
-		return fmt.Errorf("%w during dial", errSessionClosed)
+		return newError(CodeSessionClosed, "dialAndStart", nil)
 	}
 	c := sess.publishWiredClient(newConn)
 	// The local port at INFO, on every dial this path makes: correlating a drop
@@ -1684,7 +1677,7 @@ func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why err
 
 	for attempt := 1; attempt <= peerFallbackProbes; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return false, err
+			return false, newError(CodeRequestCancelled, "tryPeerFallback", err)
 		}
 		if _, err := sess.client.Load().GetSymbolVersion(ctx); err == nil {
 			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "attempts", attempt, "listenPort", sess.peerListenPortOrDefault())
@@ -1694,7 +1687,7 @@ func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why err
 		select {
 		case <-time.After(200 * time.Millisecond):
 		case <-ctx.Done():
-			return false, ctx.Err()
+			return false, newError(CodeRequestCancelled, "tryPeerFallback", ctx.Err())
 		}
 	}
 	return false, nil
@@ -1804,12 +1797,12 @@ func (sess *Session) releasePeerListener() {
 func (sess *Session) localHandshake() error {
 	resp, err := sess.client.Load().send([]byte{0, 16, 2, 0, 0, 0, 0, 0})
 	if err != nil {
-		return fmt.Errorf("local handshake send: %w", err)
+		return coded(CodeSessionLocalHandshakeFailed, "localHandshake", err)
 	}
 	buf := bytes.NewBuffer(resp)
 	result := AMSAddress{}
 	if err := binary.Read(buf, binary.LittleEndian, &result); err != nil {
-		return fmt.Errorf("local handshake parse: %w", err)
+		return coded(CodeSessionLocalHandshakeFailed, "localHandshake", err)
 	}
 	sess.logger.Info("local mode handshake result", "result", result)
 	sess.sourceMu.Lock()
@@ -1923,23 +1916,23 @@ func (sess *Session) loadSymbols(ctx context.Context) error {
 
 	res, err := c.GetSymbolUploadInfo(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get symbol upload info: %w", err)
+		return coded(CodeSymbolLoadFailed, "loadSymbols", err)
 	}
 	datatypesResponse, err := c.DownloadDataTypes(ctx, res.DataTypeLength)
 	if err != nil {
-		return fmt.Errorf("failed to upload datatypes: %w", err)
+		return coded(CodeSymbolLoadFailed, "loadSymbols", err)
 	}
 	datatypes, err := parseUploadSymbolInfoDataTypes(datatypesResponse, sess.logger)
 	if err != nil {
-		return fmt.Errorf("failed to parse datatypes: %w", err)
+		return coded(CodeSymbolDatatypeDecodeFailed, "loadSymbols", err)
 	}
 	symbolsResponse, err := c.DownloadSymbolList(ctx, res.SymbolLength)
 	if err != nil {
-		return fmt.Errorf("failed to upload symbols: %w", err)
+		return coded(CodeSymbolLoadFailed, "loadSymbols", err)
 	}
 	symbols, err := parseUploadSymbolInfoSymbols(symbolsResponse, datatypes, sess.logger)
 	if err != nil {
-		return fmt.Errorf("failed to parse symbols: %w", err)
+		return coded(CodeSymbolDatatypeDecodeFailed, "loadSymbols", err)
 	}
 	sess.cache.lock.Lock()
 	// Invalidate Handle on every old symbol before the swap, so a holder of an old pointer fails
@@ -1978,7 +1971,7 @@ func (sess *Session) AddRoute(ctx context.Context, routeName string, username st
 	case err := <-done:
 		return err
 	case <-ctx.Done():
-		return fmt.Errorf("AddRoute aborted: %w", ctx.Err())
+		return newError(CodeRequestCancelled, "AddRoute", ctx.Err())
 	}
 }
 

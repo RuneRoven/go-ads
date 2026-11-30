@@ -22,7 +22,7 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return newError(CodeRequestCancelled, "sleepCtx", ctx.Err())
 	}
 }
 
@@ -129,7 +129,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	// Step 2: Get upload info (small request)
 	uploadInfo, err := sess.client.Load().GetSymbolUploadInfo(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get symbol upload info: %w", err)
+		return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 	}
 
 	if sleepErr := sleepCtx(ctx, cfg.ChunkDelay); sleepErr != nil {
@@ -148,12 +148,12 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 		sess.logger.Info("chunked datatype download failed, falling back to single request", "error", err)
 		datatypesData, err = sess.client.Load().DownloadDataTypes(ctx, uploadInfo.DataTypeLength)
 		if err != nil {
-			return fmt.Errorf("failed to download datatypes: %w", err)
+			return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 		}
 	}
 	datatypes, err := parseUploadSymbolInfoDataTypes(datatypesData, sess.logger)
 	if err != nil {
-		return fmt.Errorf("failed to parse datatypes: %w", err)
+		return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 	}
 
 	if sleepErr := sleepCtx(ctx, cfg.ChunkDelay); sleepErr != nil {
@@ -172,12 +172,12 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 		sess.logger.Info("chunked symbol download failed, falling back to single request", "error", err)
 		symbolsData, err = sess.client.Load().DownloadSymbolList(ctx, uploadInfo.SymbolLength)
 		if err != nil {
-			return fmt.Errorf("failed to download symbols: %w", err)
+			return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 		}
 	}
 	symbols, err := parseUploadSymbolInfoSymbols(symbolsData, datatypes, sess.logger)
 	if err != nil {
-		return fmt.Errorf("failed to parse symbols: %w", err)
+		return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 	}
 
 	// Step 5: Store results
@@ -242,7 +242,7 @@ func (c *Client) downloadInChunks(ctx context.Context, group uint32, totalLength
 				c.capabilities.chunkedDownloadSupported.Store(false)
 				c.capabilities.chunkedDownloadChecked.Store(true)
 			}
-			return nil, fmt.Errorf("chunk read at offset %d failed: %w", offset, err)
+			return nil, coded(CodeSymbolLoadFailed, "DownloadInChunks", fmt.Errorf("chunk read at offset %d failed: %w", offset, err))
 		}
 		if len(chunk) == 0 {
 			return nil, newError(CodeFrameMalformed, "", fmt.Errorf("chunk read at offset %d returned 0 bytes", offset))
@@ -298,7 +298,7 @@ func (sess *Session) logSymbolGot(sym *symbol) {
 // the name; any other failure keeps its own code.
 func symbolLookupError(name string, err error) error {
 	if !errors.Is(err, ReturnCodeDeviceSymbolNoFound) {
-		return fmt.Errorf("symbol %q: %w", name, err)
+		return coded(CodeSymbolLookupFailed, "", fmt.Errorf("symbol %q: %w", name, err))
 	}
 	return newError(CodeSymbolNotFound, "", fmt.Errorf("symbol %q: %w", name, err))
 }
@@ -357,7 +357,7 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	// Members are linked before the symbol is shared; an incomplete lookup is
 	// not cached, so the next call asks again.
 	if typesErr := sess.ensureTypes(ctx, []*symbol{sym}); typesErr != nil {
-		return nil, fmt.Errorf("symbol %q: %w", symbolName, typesErr)
+		return nil, coded(CodeSymbolLoadFailed, "", fmt.Errorf("symbol %q: %w", symbolName, typesErr))
 	}
 
 	handle, err := sess.client.Load().GetHandleByName(ctx, symbolName)
@@ -412,7 +412,7 @@ func (c *Client) GetSymbolInfoByName(ctx context.Context, symbolName string) (*s
 		append([]byte(symbolName), 0),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("GetSymbolInfoByName(%s) failed: %w", symbolName, err)
+		return nil, coded(CodeSymbolLookupFailed, "GetSymbolInfoByName", fmt.Errorf("GetSymbolInfoByName(%s) failed: %w", symbolName, err))
 	}
 	return parseSymbolInfo(resp, symbolName)
 }
@@ -423,21 +423,21 @@ func parseSymbolInfo(resp []byte, symbolName string) (*symbol, error) {
 	buff := bytes.NewBuffer(resp)
 	entry := symbolEntry{}
 	if err := binary.Read(buff, binary.LittleEndian, &entry); err != nil {
-		return nil, fmt.Errorf("failed to parse symbol entry for %s: %w", symbolName, err)
+		return nil, coded(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("failed to parse symbol entry for %s: %w", symbolName, err))
 	}
 	name := make([]byte, entry.NameLength)
 	if err := binary.Read(buff, binary.LittleEndian, name); err != nil {
-		return nil, fmt.Errorf("reading symbol name for %s: %w", symbolName, err)
+		return nil, coded(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("reading symbol name for %s: %w", symbolName, err))
 	}
 	buff.Next(1) // null terminator
 	dt := make([]byte, entry.TypeLength)
 	if err := binary.Read(buff, binary.LittleEndian, dt); err != nil {
-		return nil, fmt.Errorf("reading symbol type for %s: %w", symbolName, err)
+		return nil, coded(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("reading symbol type for %s: %w", symbolName, err))
 	}
 	buff.Next(1) // null terminator
 	comment := make([]byte, entry.CommentLength)
 	if err := binary.Read(buff, binary.LittleEndian, comment); err != nil {
-		return nil, fmt.Errorf("reading symbol comment for %s: %w", symbolName, err)
+		return nil, coded(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("reading symbol comment for %s: %w", symbolName, err))
 	}
 	dataType := normalizeStringDataType(cString(dt))
 	flags := SymbolFlag(entry.Flags)
@@ -461,7 +461,7 @@ func parseSymbolInfo(resp []byte, symbolName string) (*symbol, error) {
 func (c *Client) GetHandleByName(ctx context.Context, symbolName string) (uint32, error) {
 	resp, err := c.WriteRead(ctx, uint32(GroupSymbolHandleByName), 0, 4, append([]byte(symbolName), 0))
 	if err != nil {
-		return 0, fmt.Errorf("getting handle for %q: %w", symbolName, err)
+		return 0, coded(CodeSymbolLookupFailed, "GetHandleByName", fmt.Errorf("getting handle for %q: %w", symbolName, err))
 	}
 	if len(resp) < 4 {
 		return 0, newError(CodeFrameMalformed, "", fmt.Errorf("handle for %q: %d bytes", symbolName, len(resp)))
@@ -480,28 +480,28 @@ func (c *Client) GetSymbolUploadInfo(ctx context.Context) (SymbolUploadInfo, err
 		c.logger.Debug("GroupSymbolUploadInfo2 not supported, falling back to GroupSymbolUploadInfo", "error", err)
 		res, err = c.Read(ctx, uint32(GroupSymbolUploadInfo), 0, 16)
 		if err != nil {
-			return uploadInfo, fmt.Errorf("GetSymbolUploadInfo failed: %w", err)
+			return uploadInfo, coded(CodeSymbolLoadFailed, "GetSymbolUploadInfo", err)
 		}
 	}
 	buff := bytes.NewBuffer(res)
 	if err := binary.Read(buff, binary.LittleEndian, &uploadInfo.SymbolCount); err != nil {
-		return uploadInfo, fmt.Errorf("reading SymbolCount: %w", err)
+		return uploadInfo, coded(CodeSymbolLoadFailed, "GetSymbolUploadInfo", err)
 	}
 	if err := binary.Read(buff, binary.LittleEndian, &uploadInfo.SymbolLength); err != nil {
-		return uploadInfo, fmt.Errorf("reading SymbolLength: %w", err)
+		return uploadInfo, coded(CodeSymbolLoadFailed, "GetSymbolUploadInfo", err)
 	}
 	if err := binary.Read(buff, binary.LittleEndian, &uploadInfo.DataTypeCount); err != nil {
-		return uploadInfo, fmt.Errorf("reading DataTypeCount: %w", err)
+		return uploadInfo, coded(CodeSymbolLoadFailed, "GetSymbolUploadInfo", err)
 	}
 	if err := binary.Read(buff, binary.LittleEndian, &uploadInfo.DataTypeLength); err != nil {
-		return uploadInfo, fmt.Errorf("reading DataTypeLength: %w", err)
+		return uploadInfo, coded(CodeSymbolLoadFailed, "GetSymbolUploadInfo", err)
 	}
 	if buff.Len() >= 8 {
 		if err := binary.Read(buff, binary.LittleEndian, &uploadInfo.ExtraCount); err != nil {
-			return uploadInfo, fmt.Errorf("reading ExtraCount: %w", err)
+			return uploadInfo, coded(CodeSymbolLoadFailed, "GetSymbolUploadInfo", err)
 		}
 		if err := binary.Read(buff, binary.LittleEndian, &uploadInfo.ExtraLength); err != nil {
-			return uploadInfo, fmt.Errorf("reading ExtraLength: %w", err)
+			return uploadInfo, coded(CodeSymbolLoadFailed, "GetSymbolUploadInfo", err)
 		}
 	}
 	return uploadInfo, nil
@@ -512,7 +512,7 @@ func (c *Client) GetSymbolUploadInfo(ctx context.Context) (SymbolUploadInfo, err
 func (c *Client) DownloadSymbolList(ctx context.Context, length uint32) ([]byte, error) {
 	res, err := c.Read(ctx, uint32(GroupSymbolUpload), 0, length)
 	if err != nil {
-		return nil, fmt.Errorf("DownloadSymbolList failed: %w", err)
+		return nil, coded(CodeSymbolLoadFailed, "DownloadSymbolList", err)
 	}
 	return res, nil
 }
@@ -522,7 +522,7 @@ func (c *Client) DownloadSymbolList(ctx context.Context, length uint32) ([]byte,
 func (c *Client) DownloadDataTypes(ctx context.Context, length uint32) ([]byte, error) {
 	res, err := c.Read(ctx, uint32(GroupSymbolDataTypeUpload), 0x0, length)
 	if err != nil {
-		return nil, fmt.Errorf("DownloadDataTypes failed: %w", err)
+		return nil, coded(CodeSymbolLoadFailed, "DownloadDataTypes", err)
 	}
 	return res, nil
 }
@@ -532,7 +532,7 @@ func (c *Client) DownloadDataTypes(ctx context.Context, length uint32) ([]byte, 
 func (c *Client) GetSymbolVersion(ctx context.Context) (uint8, error) {
 	data, err := c.Read(ctx, uint32(GroupSymbolVersion), 0, 1)
 	if err != nil {
-		return 0, fmt.Errorf("failed to read symbol version: %w", err)
+		return 0, coded(CodeSymbolVersionReadFailed, "GetSymbolVersion", err)
 	}
 	if len(data) < 1 {
 		return 0, newError(CodeFrameMalformed, "", fmt.Errorf("symbol version answer: %d bytes", len(data)))
@@ -586,7 +586,7 @@ func (sess *Session) RefreshSymbols(ctx context.Context) error {
 	// Reload symbols
 	err = sess.loadSymbols(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to refresh symbols: %w", err)
+		return coded(CodeSymbolLoadFailed, "RefreshSymbols", err)
 	}
 
 	sess.cache.lock.Lock()
@@ -619,7 +619,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	// Get upload info
 	uploadInfo, err := sess.client.Load().GetSymbolUploadInfo(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get symbol upload info: %w", err)
+		return coded(CodeSymbolLoadFailed, "LoadSymbolList", err)
 	}
 
 	time.Sleep(cfg.ChunkDelay)
@@ -636,14 +636,14 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 		sess.logger.Info("chunked symbol download failed, falling back to single request", "error", err)
 		symbolsData, err = sess.client.Load().DownloadSymbolList(ctx, uploadInfo.SymbolLength)
 		if err != nil {
-			return fmt.Errorf("failed to download symbols: %w", err)
+			return coded(CodeSymbolLoadFailed, "LoadSymbolList", err)
 		}
 	}
 
 	// Parse without datatypes — no child expansion
 	symbols, err := parseUploadSymbolInfoSymbols(symbolsData, nil, sess.logger)
 	if err != nil {
-		return fmt.Errorf("failed to parse symbols: %w", err)
+		return coded(CodeSymbolLoadFailed, "LoadSymbolList", err)
 	}
 
 	sess.cache.lock.Lock()
@@ -683,7 +683,7 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 	// Get upload info
 	uploadInfo, err := sess.client.Load().GetSymbolUploadInfo(ctx)
 	if err != nil {
-		return fmt.Errorf("failed to get symbol upload info: %w", err)
+		return coded(CodeSymbolLoadFailed, "LoadDataTypes", err)
 	}
 
 	time.Sleep(cfg.ChunkDelay)
@@ -700,13 +700,13 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 		sess.logger.Info("chunked datatype download failed, falling back to single request", "error", err)
 		datatypesData, err = sess.client.Load().DownloadDataTypes(ctx, uploadInfo.DataTypeLength)
 		if err != nil {
-			return fmt.Errorf("failed to download datatypes: %w", err)
+			return coded(CodeSymbolLoadFailed, "LoadDataTypes", err)
 		}
 	}
 
 	datatypes, err := parseUploadSymbolInfoDataTypes(datatypesData, sess.logger)
 	if err != nil {
-		return fmt.Errorf("failed to parse datatypes: %w", err)
+		return coded(CodeSymbolLoadFailed, "LoadDataTypes", err)
 	}
 
 	sess.cache.lock.Lock()

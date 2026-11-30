@@ -94,12 +94,12 @@ func returnCodeCategory(rc ReturnCode) Category {
 	return CategoryPLC
 }
 
-// plcVerdict gives err code when it is the PLC's answer; a transport failure
-// keeps the code it already has.
-func plcVerdict(code Code, op string, err error) error {
-	var rc ReturnCode
-	if !errors.As(err, &rc) {
-		return fmt.Errorf("%s: %w", op, err)
+// coded gives err code unless it already carries one, so a code is set once,
+// where the failure is first understood.
+func coded(code Code, op string, err error) error {
+	var e *Error
+	if err == nil || errors.As(err, &e) {
+		return err
 	}
 	return newError(code, op, err)
 }

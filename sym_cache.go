@@ -442,22 +442,22 @@ func parseUploadSymbolInfoSymbols(data []byte, datatypes map[string]SymbolUpload
 		begBuff := buff.Len()
 		result := symbolEntry{}
 		if err := binary.Read(buff, binary.LittleEndian, &result); err != nil {
-			return nil, fmt.Errorf("reading symbol entry: %w", err)
+			return nil, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 		}
 
 		name := make([]byte, result.NameLength)
 		dt := make([]byte, result.TypeLength)
 		comment := make([]byte, result.CommentLength)
 		if err := binary.Read(buff, binary.LittleEndian, name); err != nil {
-			return nil, fmt.Errorf("reading symbol name: %w", err)
+			return nil, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 		}
 		buff.Next(1)
 		if err := binary.Read(buff, binary.LittleEndian, dt); err != nil {
-			return nil, fmt.Errorf("reading symbol type: %w", err)
+			return nil, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 		}
 		buff.Next(1)
 		if err := binary.Read(buff, binary.LittleEndian, comment); err != nil {
-			return nil, fmt.Errorf("reading symbol comment: %w", err)
+			return nil, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 		}
 		buff.Next(1)
 		item := symbolUploadSymbol{}
@@ -586,7 +586,7 @@ func parseUploadSymbolInfoDataTypes(data []byte, lg *slog.Logger) (datatypes map
 	for buff.Len() > 0 {
 		header, err := decodeSymbolUploadDataType(buff, "", lg)
 		if err != nil {
-			return nil, fmt.Errorf("parsing datatype entry: %w", err)
+			return nil, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 		}
 		datatypes[header.Name] = header
 	}
@@ -652,7 +652,7 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 	childData := make([]byte, childLen)
 	n, err := data.Read(childData)
 	if err != nil {
-		return header, fmt.Errorf("reading children of %s (got %d of %d bytes): %w", header.Name, n, childLen, err)
+		return header, coded(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("reading children of %s (got %d of %d bytes): %w", header.Name, n, childLen, err))
 	}
 
 	buff := bytes.NewBuffer(childData)
@@ -667,7 +667,7 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 		for i := 0; i < int(header.DatatypeEntry.ArrayDim); i++ {
 			err = binary.Read(buff, binary.LittleEndian, &arrayInfo)
 			if err != nil {
-				return header, fmt.Errorf("reading array info for %s: %w", header.Name, err)
+				return header, coded(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("reading array info for %s: %w", header.Name, err))
 			}
 			arrayLevels = append(arrayLevels, arrayInfo)
 		}
@@ -677,7 +677,7 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 		for j := 0; j < int(result.SubItems); j++ {
 			child, err := decodeSymbolUploadDataType(buff, header.Name, lg)
 			if err != nil {
-				return header, fmt.Errorf("reading subitem %d of %s: %w", j, header.Name, err)
+				return header, coded(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("reading subitem %d of %s: %w", j, header.Name, err))
 			}
 			header.Children[child.Name] = &child
 		}

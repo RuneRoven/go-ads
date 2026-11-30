@@ -102,7 +102,7 @@ func (c *Client) sumReadWrite(ctx context.Context, reqs []sumRWRequest, what str
 		// the device refusing, see sumReadWriteRefused.
 		var rc ReturnCode
 		if !errors.As(err, &rc) {
-			return nil, fmt.Errorf("%s (%d items): %w", what, len(reqs), err)
+			return nil, coded(CodeRequestRefused, "SumReadWrite", fmt.Errorf("%s (%d items): %w", what, len(reqs), err))
 		}
 		c.sumReadWriteRefused(err, fallback)
 		return nil, errSumReadWriteUnsupported

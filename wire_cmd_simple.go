@@ -56,7 +56,7 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group uint32, of
 		return nil, newError(CodeFrameMalformed, "Read", err)
 	}
 	if response.Error > 0 {
-		err = fmt.Errorf("ADS error in Read: %w", response.Error)
+		err = coded(CodeRequestRefused, "Read", response.Error)
 		return
 	}
 	// Body must hold the declared Length; reject undersized rather than pass a truncated
@@ -103,7 +103,7 @@ func (c *Client) Write(ctx context.Context, group uint32, offset uint32, data []
 		return newError(CodeFrameMalformed, "Write", err)
 	}
 	if respCode > 0 {
-		return fmt.Errorf("ADS error in Write: %w", respCode)
+		return coded(CodeRequestRefused, "Write", respCode)
 	}
 
 	return nil
@@ -155,7 +155,7 @@ func (c *Client) WriteRead(ctx context.Context, group uint32, offset uint32, rea
 		return nil, newError(CodeFrameMalformed, "WriteRead", err)
 	}
 	if response.Error > 0 {
-		return nil, fmt.Errorf("ADS error in WriteRead: %w", response.Error)
+		return nil, coded(CodeRequestRefused, "WriteRead", response.Error)
 	}
 	// validate body length against declared Length (same rationale as Read above).
 	if uint64(respBuff.Len()) < uint64(response.Length) {
@@ -202,7 +202,7 @@ func (c *Client) readStateOn(ctx context.Context, target AMSAddress) (response S
 		return response, newError(CodeFrameMalformed, "ReadState", err)
 	}
 	if stateResponse.Error > 0 {
-		return response, fmt.Errorf("ADS error in ReadState: %w", stateResponse.Error)
+		return response, coded(CodeRequestRefused, "ReadState", stateResponse.Error)
 	}
 	c.logger.Debug("read state response",
 		"ADSState", uint16(stateResponse.ADSState),
@@ -243,7 +243,7 @@ func (c *Client) ReadDeviceInfo(ctx context.Context) (response DeviceInfo, err e
 		return response, newError(CodeFrameMalformed, "ReadDeviceInfo", err)
 	}
 	if deviceInfoResponse.Error > 0 {
-		err = fmt.Errorf("ADS error in ReadDeviceInfo: %w", deviceInfoResponse.Error)
+		err = coded(CodeRequestRefused, "ReadDeviceInfo", deviceInfoResponse.Error)
 		return
 	}
 

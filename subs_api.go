@@ -27,7 +27,7 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 	case res[0].Skipped != nil:
 		return 0, res[0].Skipped
 	case res[0].Error != ReturnCodeNoErrors:
-		return 0, fmt.Errorf("notification for %q: %w", symbolName, res[0].Error)
+		return 0, coded(CodeNotifAddRefused, "AddSymbolNotification", fmt.Errorf("notification for %q: %w", symbolName, res[0].Error))
 	default:
 		return res[0].Handle, nil
 	}
@@ -126,7 +126,7 @@ func (sess *Session) subsRequest(ctx context.Context, msg shellMsg) (actReply, e
 		return r, nil
 	case <-ctx.Done():
 		sh.postAsync(shellMsg{subs: &subsEvent{Kind: subsKindCancel, ReqID: msg.subs.ReqID}})
-		return actReply{}, ctx.Err()
+		return actReply{}, newError(CodeRequestCancelled, "subsRequest", ctx.Err())
 	case <-sh.done:
 		return actReply{}, errSessionClosed
 	}
@@ -218,7 +218,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 		}
 		if err != nil {
 			sess.logger.Debug("error getting symbol for batch notification", "error", err, "symbol", cfg.SymbolName)
-			post(key, 0, fmt.Errorf("resolve symbol %q: %w", cfg.SymbolName, err), resolvedItem{})
+			post(key, 0, coded(CodeNotifAddRefused, "", fmt.Errorf("resolve symbol %q: %w", cfg.SymbolName, err)), resolvedItem{})
 			continue
 		}
 		// A reload zeroes handles under the cache lock; read them the same way.
@@ -256,7 +256,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 	}
 	if keep, why := sess.routerBudget(ctx, requests); keep < len(requests) {
 		for _, p := range todo[keep:] {
-			post(p.key, 0, fmt.Errorf("symbol %q: %w", p.cfg.SymbolName, why), resolvedItem{})
+			post(p.key, 0, coded(CodeNotifAddRefused, "", fmt.Errorf("symbol %q: %w", p.cfg.SymbolName, why)), resolvedItem{})
 		}
 		todo, requests, checks = todo[:keep], requests[:keep], checks[:keep]
 		if keep == 0 {

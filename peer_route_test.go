@@ -103,8 +103,8 @@ func TestPeerRoute_DisabledStillFailsClearly(t *testing.T) {
 	if rec := logs.findByMessage("listening for inbound PLC connections"); rec == nil {
 		t.Error("no listener was ever bound: the fallback did not run, so this test would pass with it deleted")
 	}
-	if !strings.Contains(err.Error(), "answered neither GetSymbolVersion nor ReadState") {
-		t.Errorf("error %q does not report what was tried", err)
+	if !errors.Is(err, CodeRouteSilent) {
+		t.Errorf("error %q, want %s", err, CodeRouteSilent)
 	}
 }
 

@@ -373,7 +373,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "BOOL":
 		v, e := strconv.ParseBool(value)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 
 		if v {
@@ -384,13 +384,13 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "BYTE", "USINT": // Unsigned Short INT 0 to 255
 		v, e := strconv.ParseUint(value, 10, 8)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 		buf.WriteByte(uint8(v))
 	case "UINT", "WORD", "UINT16":
 		v, e := strconv.ParseUint(value, 10, 16)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 
 		v16 := uint16(v)
@@ -400,7 +400,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "UDINT", "DWORD":
 		v, e := strconv.ParseUint(value, 10, 32)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 
 		v32 := uint32(v)
@@ -411,13 +411,13 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "SINT": // Short INT -128 to 127
 		v, e := strconv.ParseInt(value, 10, 8)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 		buf.WriteByte(byte(int8(v)))
 	case "INT", "INT16":
 		v, e := strconv.ParseInt(value, 10, 16)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 
 		v16 := int16(v)
@@ -427,7 +427,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "DINT":
 		v, e := strconv.ParseInt(value, 10, 32)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 
 		v32 := int32(v)
@@ -438,7 +438,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "REAL":
 		v, e := strconv.ParseFloat(value, 32)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 
 		v32 := math.Float32bits(float32(v))
@@ -448,7 +448,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "LREAL":
 		v, e := strconv.ParseFloat(value, 64)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 
 		v64 := math.Float64bits(v)
@@ -458,7 +458,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "LINT":
 		v, e := strconv.ParseInt(value, 10, 64)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 		if err := binary.Write(buf, binary.LittleEndian, &v); err != nil {
 			return nil, fmt.Errorf("binary.Write LINT failed: %w", err)
@@ -466,7 +466,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 	case "ULINT", "LWORD":
 		v, e := strconv.ParseUint(value, 10, 64)
 		if e != nil {
-			return nil, e
+			return nil, fmt.Errorf("%q: %w", value, e)
 		}
 		if err := binary.Write(buf, binary.LittleEndian, &v); err != nil {
 			return nil, fmt.Errorf("binary.Write ULINT failed: %w", err)
