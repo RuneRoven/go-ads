@@ -383,7 +383,7 @@ func WithNotificationHeartbeat(interval time.Duration, missed int) SessionOption
 			// no heartbeat at all, so clamp rather than fail.
 			if interval > maxADSCycleTime {
 				if s.logger != nil {
-					logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionClamped, nil, "requested", interval, "using", maxADSCycleTime, "option", "heartbeat interval")
+					logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionClamped, nil, "requested", interval, "using", maxADSCycleTime, "option", "WithNotificationHeartbeat")
 				}
 				interval = maxADSCycleTime
 			}

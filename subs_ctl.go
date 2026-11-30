@@ -229,7 +229,7 @@ var (
 		}
 		m.pauseSaid = true
 		return append(out, actLog{
-			Level: slog.LevelInfo, Code: CodeRuntimeNotRunning, Attrs: []any{"step", "subscriptions wait"},
+			Level: slog.LevelInfo, Code: CodeNotifPausedNotRunning,
 		})
 	})
 	soEnterClosing = subsDo("release all", func(m *subsMachine) []action {
@@ -602,8 +602,8 @@ func (m *subsMachine) closeOffline(ev subsEvent) []action {
 		return nil
 	}
 	return []action{actLog{
-		Level: slog.LevelWarn, Code: CodeNotifReleaseFailed,
-		Attrs: []any{"step", "closed without a connection; earlier handles not deleted", "handles", len(m.owed)},
+		Level: slog.LevelWarn, Code: CodeNotifOwedOffline,
+		Attrs: []any{"handles", len(m.owed)},
 	}}
 }
 

@@ -207,7 +207,7 @@ var (
 		m.emit(cvReady)
 		return []action{actLog{
 			Level: slog.LevelWarn, Code: CodeSessionCloseTimeout,
-			Attrs: []any{"step", "release took too long", "budget", m.opts.closeBudget},
+			Attrs: []any{"budget", m.opts.closeBudget},
 		}}
 	})
 )

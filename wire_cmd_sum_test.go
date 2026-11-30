@@ -97,7 +97,7 @@ func TestParseSumReadResponse_TruncationLogsError(t *testing.T) {
 	}
 
 	logOut := logBuf.String()
-	if !strings.Contains(logOut, "step=truncated") {
+	if !strings.Contains(logOut, "code="+string(CodeReadSumResponseInvalid)) {
 		t.Errorf("expected truncation log, got: %s", logOut)
 	}
 }
@@ -133,7 +133,7 @@ func TestParseSumReadResponse_PerItemOversize(t *testing.T) {
 	}
 
 	logOut := logBuf.String()
-	if !strings.Contains(logOut, "item oversize") {
+	if !strings.Contains(logOut, "code="+string(CodeReadSumResponseInvalid)) {
 		t.Errorf("expected per-item oversize log, got: %s", logOut)
 	}
 }
@@ -560,7 +560,7 @@ func TestParseSumReadResponse_ErroredItemOverflowsRemaining(t *testing.T) {
 	if results[1].Error != ReturnCodeDeviceInvalidSize {
 		t.Errorf("results[1].Error = %v, want DeviceInvalidSize (errored-item overflow cascade)", results[1].Error)
 	}
-	if !strings.Contains(logBuf.String(), "errored item length") {
+	if !strings.Contains(logBuf.String(), "code="+string(CodeReadSumResponseInvalid)) {
 		t.Errorf("expected errored-item-overflow log, got: %s", logBuf.String())
 	}
 }

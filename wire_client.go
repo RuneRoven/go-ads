@@ -23,18 +23,6 @@ import (
 // reply already in flight to a recvWorker is not lost to the drop closing its channel.
 const droppedResponseGrace = 100 * time.Millisecond
 
-// resetAfterConnectHint explains a reset right after connect (log line and error).
-// Keep all five causes: eviction by another client looks like a missing route.
-func resetAfterConnectHint(source AMSAddress, target AMSAddress) string {
-	return fmt.Sprintf("a reset right after TCP connect means one of: "+
-		"no route is registered on the PLC for our NetID (%s), "+
-		"the target NetID (%s) does not exist on this PLC, "+
-		"the route credentials were rejected, "+
-		"AMS port %d addresses no running runtime (expect 851 on TwinCAT 3, 801 on TwinCAT 2), "+
-		"or another client on this host IP took the router's single per-host TCP slot and evicted us",
-		source.NetIDString(), target.NetIDString(), target.Port)
-}
-
 // framesSeen reports how many AMS frames this client has decoded across both
 // socket directions.
 func (c *Client) framesSeen() uint64 {
@@ -84,7 +72,6 @@ func (c *Client) logDropVerdict(err error) {
 	if c.wasEstablished() {
 		logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPDroppedEstablished, err,
 			append(attrs,
-				"hint", establishedDropHint(),
 				"sourceNetID", c.sourceAddr().NetIDString(),
 				"targetNetID", c.target.NetIDString(),
 				"targetPort", c.target.Port)...)
@@ -93,21 +80,12 @@ func (c *Client) logDropVerdict(err error) {
 	if isLikelyMissingRoute(err) {
 		logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeRouteNotServed, err,
 			append(attrs,
-				"hint", resetAfterConnectHint(c.sourceAddr(), c.target),
 				"sourceNetID", c.sourceAddr().NetIDString(),
 				"targetNetID", c.target.NetIDString(),
 				"targetPort", c.target.Port)...)
 		return
 	}
-	logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, append(attrs, "step", "listen")...)
-}
-
-// establishedDropHint explains a reset on a connection that had been working; the
-// route was served, so it names the causes that end a healthy connection.
-func establishedDropHint() string {
-	return "this connection had been carrying AMS frames, so the route was being served: " +
-		"look at another client on this host IP taking the router's single per-host TCP slot, " +
-		"a PLC runtime restart or CONFIG toggle, or the network path (a VPN or subnet router in between)"
+	logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, attrs...)
 }
 
 // isLikelyMissingRoute reports whether err (wrapped io.EOF or ECONNRESET) suggests
@@ -547,15 +525,15 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 		}
 		var tcpHeader amsTCPHeader
 		if err := binary.Read(bytes.NewReader(hdrBytes[:]), binary.LittleEndian, &tcpHeader); err != nil {
-			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, err, "primary", primary, "step", "listen header")
+			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameStreamCorrupt, err, "primary", primary)
 			if primary {
 				c.callOnDrop()
 			}
 			return
 		}
 		if tcpHeader.Length > maxAMSPacket {
-			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil,
-				"length", tcpHeader.Length, "primary", primary, "step", "packet length over limit")
+			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameStreamCorrupt, nil,
+				"length", tcpHeader.Length, "primary", primary)
 			if primary {
 				c.callOnDrop()
 			}
@@ -577,7 +555,7 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 				c.logger.Debug("inbound PLC connection failed mid-frame", "error", err)
 				return
 			}
-			logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, "step", "body")
+			logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err)
 			c.callOnDrop()
 			return
 		}
@@ -662,11 +640,11 @@ func (c *Client) notifWorker() {
 			return
 		case data := <-c.tx.notifQueue:
 			if len(data) < 32 || int(binary.LittleEndian.Uint32(data[20:24])) != len(data)-32 {
-				logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "bytes", len(data), "step", "notification frame")
+				logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "bytes", len(data))
 				continue
 			}
 			if err := decodeNotification(data[32:], route); err != nil {
-				logCode(c.ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "step", "device notification")
+				logCode(c.ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err)
 			}
 		}
 	}
@@ -690,26 +668,26 @@ func (c *Client) recvWorker() {
 func (c *Client) handleReceive(ctx context.Context, data []byte) {
 	c.logger.Log(context.Background(), LevelTrace, "in read")
 	if len(data) < 32 {
-		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "bytes", len(data), "step", "header too short")
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "bytes", len(data))
 		return
 	}
 	buff := bytes.NewBuffer(data)
 	header := AMSHeader{}
 	if err := binary.Read(buff, binary.LittleEndian, &header); err != nil {
-		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, err, "step", "header")
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, err)
 		return
 	}
 	c.logger.Log(context.Background(), LevelTrace, "header info", "header", header)
 	adsData := data[32:]
 	if len(adsData) != int(header.Length) {
 		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil,
-			"declared", header.Length, "bytes", len(adsData), "step", "body")
+			"declared", header.Length, "bytes", len(adsData))
 		return
 	}
 	switch header.Command {
 	case CommandIDDeviceNotification:
 		if err := c.deviceNotification(ctx, adsData); err != nil {
-			logCode(ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "step", "device notification")
+			logCode(ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err)
 		}
 	default:
 		c.logger.Log(context.Background(), LevelTrace, "default receive")
@@ -756,24 +734,24 @@ func (c *Client) transmitWorker() {
 			// Bound the write: without a deadline a wedged link blocks here for the kernel
 			// retry period (~15 min) and never reports a drop. Same budget as a request.
 			if err := conn.SetWriteDeadline(time.Now().Add(c.requestTimeout)); err != nil {
-				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "step", "set write deadline")
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err)
 				c.callOnDrop()
 				return
 			}
 			if _, err := writer.Write(data); err != nil {
-				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "step", "send")
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err)
 				c.callOnDrop()
 				return
 			}
 			if err := writer.Flush(); err != nil {
-				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "step", "flush")
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err)
 				c.callOnDrop()
 				return
 			}
 			// Cleared so an idle socket is never judged by a stale deadline: the
 			// next write sets its own.
 			if err := conn.SetWriteDeadline(time.Time{}); err != nil {
-				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "step", "clear write deadline")
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err)
 				c.callOnDrop()
 				return
 			}
@@ -956,9 +934,7 @@ func (c *Client) noteRouterReply(code ReturnCode) {
 	if ok, _ := c.gate.every("mailbox", mailboxWarnInterval, time.Now()); !ok {
 		return
 	}
-	logCode(c.ctx, c.logger, slog.LevelWarn, CodeRouterMailboxFull, code,
-		"detail", "usually too many notifications or too short cycle times for this CPU; "+
-			"on small PLCs the router may stay full until the runtime restarts")
+	logCode(c.ctx, c.logger, slog.LevelWarn, CodeRouterMailboxFull, code)
 }
 
 // requestAbortedLog is requestAborted for a request in flight: a timeout is a

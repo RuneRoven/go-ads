@@ -27,6 +27,7 @@ const (
 	CodeTCPLinkSilent         Code = "ams.tcp.link_silent"
 	CodeTCPClosed             Code = "ams.tcp.closed"
 	CodeFrameMalformed        Code = "ams.frame.malformed"
+	CodeFrameStreamCorrupt    Code = "ams.frame.stream_corrupt"
 	CodeFrameEncodeFailed     Code = "ams.frame.encode_failed"
 	CodeQueueNotifOverflow    Code = "ams.queue.notif_overflow"
 	CodeQueueRecvOverflow     Code = "ams.queue.recv_overflow"
@@ -68,6 +69,7 @@ const (
 	CodeRuntimeTaskLoadHigh           Code = "ads.runtime.task_load_high"
 	CodeRuntimeTaskStatsUnsupported   Code = "ads.runtime.task_stats_unsupported"
 	CodeNotifHeartbeatSilent          Code = "ads.notif.heartbeat_silent"
+	CodeNotifDroppedAfterRestore      Code = "ads.notif.dropped_after_restore"
 	CodeNotifHeartbeatObserveOnly     Code = "ads.notif.heartbeat_observe_only"
 	CodeNotifHeartbeatUnavailable     Code = "ads.notif.heartbeat_unavailable"
 	CodeNotifHeartbeatHandleCollision Code = "ads.notif.heartbeat_handle_collision"
@@ -84,11 +86,21 @@ const (
 	CodeNotifCycleOversampled         Code = "ads.notif.cycle_oversampled"
 	CodeNotifCycleIgnoredInContext    Code = "ads.notif.cycle_ignored_incontext"
 	CodeNotifInContextFallback        Code = "ads.notif.incontext_fallback"
+	CodeNotifPausedNotRunning         Code = "ads.notif.paused_not_running"
+	CodeNotifInContextByCycle         Code = "ads.notif.incontext_by_cycle"
 	CodeNotifOrphanHandle             Code = "ads.notif.orphan_handle"
 	CodeNotifOrphanDeleteFailed       Code = "ads.notif.orphan_delete_failed"
 	CodeNotifReleaseFailed            Code = "ads.notif.release_failed"
+	CodeNotifOwedGivenUp              Code = "ads.notif.owed_given_up"
+	CodeNotifOwedOffline              Code = "ads.notif.owed_offline"
+	CodeSessionCloseReleaseCut        Code = "ads.session.close_release_cut"
+	CodeNotifReleasePartial           Code = "ads.notif.release_partial"
+	CodeNotifReleaseAborted           Code = "ads.notif.release_aborted"
 	CodeNotifHandlesReleased          Code = "ads.notif.handles_released"
+	CodeNotifOwedReleased             Code = "ads.notif.owed_released"
 	CodeNotifAddRefused               Code = "ads.notif.add_refused"
+	CodeNotifSubscriptionDormant      Code = "ads.notif.subscription_dormant"
+	CodeNotifAddUnbound               Code = "ads.notif.add_unbound"
 	CodeNotifAddTransportFailed       Code = "ads.notif.add_transport_failed"
 	CodeNotifChunkTimeout             Code = "ads.notif.chunk_timeout"
 	CodeNotifDuplicate                Code = "ads.notif.duplicate"
@@ -99,20 +111,27 @@ const (
 	CodeNotifEarlyBufferFull          Code = "ads.notif.early_buffer_full"
 	CodeNotifChannelClosed            Code = "ads.notif.channel_closed"
 	CodeNotifDecodeFailed             Code = "ads.notif.decode_failed"
+	CodeNotifAddReplyMalformed        Code = "ads.notif.add_reply_malformed"
 	CodeSymbolNotFound                Code = "ads.symbol.not_found"
+	CodeSymbolRemovedByOnlineChange   Code = "ads.symbol.removed_by_online_change"
 	CodeSymbolGoneAfterReconnect      Code = "ads.symbol.gone_after_reconnect"
 	CodeSymbolCacheStranded           Code = "ads.symbol.cache_stranded"
 	CodeSymbolVersionReadFailed       Code = "ads.symbol.version_read_failed"
+	CodeSymbolCheckFailedReload       Code = "ads.symbol.check_failed_reload"
 	CodeSymbolStaleDetected           Code = "ads.symbol.stale_detected"
+	CodeSymbolChangedUnsignalled      Code = "ads.symbol.changed_unsignalled"
 	CodeSymbolReloadCapExhausted      Code = "ads.symbol.reload_cap_exhausted"
 	CodeSymbolReloadFailed            Code = "ads.symbol.reload_failed"
 	CodeSymbolBaseTypeUnresolved      Code = "ads.symbol.base_type_unresolved"
+	CodeSymbolBaseTypeInferred        Code = "ads.symbol.base_type_inferred"
 	CodeSymbolTypeCycle               Code = "ads.symbol.type_cycle"
 	CodeSymbolDatatypeDecodeFailed    Code = "ads.symbol.datatype_decode_failed"
 	CodeSymbolArrayInvalid            Code = "ads.symbol.array_invalid"
+	CodeSymbolArrayUneven             Code = "ads.symbol.array_uneven"
 	CodeSymbolHandleReleaseFailed     Code = "ads.symbol.handle_release_failed"
 	CodeSymbolNotLoaded               Code = "ads.symbol.not_loaded"
 	CodeValueUnparsable               Code = "ads.value.unparsable"
+	CodeValueJSONDefault              Code = "ads.value.json_default"
 	CodeValueUnserializable           Code = "ads.value.unserializable"
 	CodeValueMarshalFailed            Code = "ads.value.marshal_failed"
 	CodeValueInvalidText              Code = "ads.value.invalid_text"
@@ -128,6 +147,9 @@ const (
 
 	// ams layer
 	CodeRouterMemoryLow        Code = "ams.router.memory_low"
+	CodeRouterMemoryFalling    Code = "ams.router.memory_falling"
+	CodeRouterMemoryNearlyFull Code = "ams.router.memory_nearly_full"
+	CodeRouterMemoryQuarter    Code = "ams.router.memory_quarter"
 	CodeRouterMemoryUnreadable Code = "ams.router.memory_unreadable"
 
 	// ads layer
@@ -136,7 +158,10 @@ const (
 	CodeNotifAliasCollision             Code = "ads.notif.alias_collision"
 	CodeCallbackSlow                    Code = "ads.callback.slow"
 	CodeReadChangedDuringRead           Code = "ads.read.changed_during_read"
-	CodeNotifLoadRisk                   Code = "ads.notif.load_risk"
+	CodeNotifRiskOnChangeLoad           Code = "ads.notif.risk_onchange_load"
+	CodeNotifRiskUnbatched              Code = "ads.notif.risk_unbatched"
+	CodeNotifRiskRouterFill             Code = "ads.notif.risk_router_fill"
+	CodeNotifRiskFastFirstTask          Code = "ads.notif.risk_fast_first_task"
 	CodeCapabilityNoOnlineChangeCounter Code = "ads.capability.no_online_change_counter"
 )
 
@@ -147,31 +172,33 @@ type codeDef struct {
 	byReturnCode bool
 	sentinels    []error // older errors the code also matches
 	doc          string
+	hint         string // what to do or why; logged as the hint attribute
 }
 
 var catalog = map[Code]codeDef{
 	CodeTCPDialFailed:                   {category: CategoryTransient, doc: "TCP connect to the PLC failed"},
-	CodeTCPDroppedEstablished:           {category: CategoryTransient, sentinels: []error{ErrEstablishedDropped}, doc: "the PLC closed a connection that had carried frames"},
+	CodeTCPDroppedEstablished:           {category: CategoryTransient, sentinels: []error{ErrEstablishedDropped}, doc: "the PLC closed a connection that had carried frames", hint: "the connection had carried AMS frames, so the route was served: suspect another client on this host IP taking the router's single per-host TCP slot, a runtime restart or CONFIG toggle, or the network path (VPN or subnet router)"},
 	CodeTCPReadFailed:                   {category: CategoryTransient, doc: "socket read failed for another reason"},
 	CodeTCPWriteFailed:                  {category: CategoryTransient, doc: "socket write/deadline failed"},
-	CodeTCPLinkSilent:                   {category: CategoryTransient, doc: "no frame arrived on either socket for N windows; reconnecting"},
+	CodeTCPLinkSilent:                   {category: CategoryTransient, doc: "no frame arrived on either socket for N windows; reconnecting", hint: "re-subscribing cannot fix a link that is gone, and retrying on it keeps TCP from noticing"},
 	CodeTCPClosed:                       {category: CategoryTransient, sentinels: []error{ErrTransportClosed}, doc: "request on a closed transport"},
 	CodeFrameMalformed:                  {category: CategoryBug, doc: "inbound frame fails AMS framing checks"},
+	CodeFrameStreamCorrupt:              {category: CategoryBug, doc: "the byte stream from the PLC cannot be framed; the connection is closed"},
 	CodeFrameEncodeFailed:               {category: CategoryBug, doc: "request could not be encoded"},
 	CodeQueueNotifOverflow:              {category: CategoryPLC, doc: "the inbound notification queue is full; frames dropped (PLC overrun or slow handler)"},
 	CodeQueueRecvOverflow:               {category: CategoryPLC, doc: "the inbound reply queue is full; frames dropped (PLC overrun or slow handler)"},
 	CodeRequestTimeout:                  {category: CategoryTransient, doc: "no reply within requestTimeout"},
 	CodeRequestCancelled:                {category: CategoryTransient, doc: "request cancelled by caller or shutdown"},
-	CodeRouterMailboxFull:               {category: CategoryPLC, doc: "the PLC's AMS router mailbox is full and refused a request; the PLC is not keeping up"},
-	CodeRouterUnresponsive:              {category: CategoryTransient, sentinels: []error{ErrRouterUnresponsive}, doc: "the PLC answered neither router read; it is overloaded or unreachable"},
-	CodeRouteNotServed:                  {category: CategoryConfig, sentinels: []error{ErrRouteNotServed}, doc: "reset before any frame (route/NetID/port/credentials/eviction)"},
+	CodeRouterMailboxFull:               {category: CategoryPLC, doc: "the PLC's AMS router mailbox is full and refused a request; the PLC is not keeping up", hint: "usually too many notifications or too short cycle times for this CPU; on small PLCs the router may stay full until the runtime restarts"},
+	CodeRouterUnresponsive:              {category: CategoryTransient, sentinels: []error{ErrRouterUnresponsive}, doc: "the PLC answered neither router read; it is overloaded or unreachable", hint: "an overloaded PLC stops answering requests shortly before it drops every subscription; subscribe again once it answers"},
+	CodeRouteNotServed:                  {category: CategoryConfig, sentinels: []error{ErrRouteNotServed}, doc: "reset before any frame (route/NetID/port/credentials/eviction)", hint: "a reset right after TCP connect means one of: no route on the PLC for sourceNetID, targetNetID does not exist on this PLC, rejected route credentials, targetPort addresses no running runtime (851 on TwinCAT 3, 801 on TwinCAT 2), or another client on this host IP took the router's single per-host TCP slot"},
 	CodeRouteSilent:                     {category: CategoryConfig, doc: "the PLC accepted the connection but answered nothing; backing off before trying again"},
 	CodeRouteActivationFailed:           {category: CategoryConfig, doc: "route registered but never served"},
 	CodeRouteRegisterFailed:             {category: CategoryConfig, doc: "UDP route registration refused or unanswered"},
-	CodeRoutePeerRoute:                  {category: CategoryConfig, doc: "PLC answers only on its own inbound connection"},
-	CodeRoutePeerListenFailed:           {category: CategoryConfig, doc: "the inbound AMS port could not be bound; a device that needs it may time out every request"},
-	CodeRouteSourceIPMismatch:           {category: CategoryConfig, doc: "TCP and UDP source IPs differ (NAT, Docker or VPN?)"},
-	CodeTargetNetIDMismatch:             {category: CategoryConfig, doc: "the configured target NetID differs from the one the device reports"},
+	CodeRoutePeerRoute:                  {category: CategoryConfig, doc: "PLC answers only on its own inbound connection", hint: "the device treats its route to this host as a peer route. Its route table most likely holds more than one entry for this source NetID; a client that cannot accept the inbound connection sees every request time out"},
+	CodeRoutePeerListenFailed:           {category: CategoryConfig, doc: "the inbound AMS port could not be bound; a device that needs it may time out every request", hint: "pass WithAmsPeerListen(port) to use a different port, or WithoutAmsPeerFallback() to opt out"},
+	CodeRouteSourceIPMismatch:           {category: CategoryConfig, doc: "TCP and UDP source IPs differ (NAT, Docker or VPN?)", hint: "set WithHostIP() to the IP the PLC can reach"},
+	CodeTargetNetIDMismatch:             {category: CategoryConfig, doc: "the configured target NetID differs from the one the device reports", hint: "usually a wrong or stale target NetID; legitimate when this host is a router and the target sits behind it"},
 	CodeTargetDiscoveryFailed:           {category: CategoryConfig, doc: "target address could not be discovered"},
 	CodeTargetPortNotFound:              {category: CategoryConfig, doc: "AMS port not served. In CONFIG this is plc: see ads.runtime.not_running"},
 	CodeTargetUnreachable:               {category: CategoryConfig, doc: "router does not know the target NetID"},
@@ -189,13 +216,14 @@ var catalog = map[Code]codeDef{
 	CodeConfigOptionRejected:            {category: CategoryConfig, doc: "invalid option ignored; the previous value is kept"},
 	CodeConfigOptionClamped:             {category: CategoryConfig, doc: "option value clamped to the ADS limit"},
 	CodeConfigInvalidArgument:           {category: CategoryConfig, doc: "bad API argument"},
-	CodeRuntimeNotRunning:               {category: CategoryPLC, sentinels: []error{ErrRuntimeNotRunning}, doc: "PLC runtime not in RUN (CONFIG/STOP); waiting for it"},
+	CodeRuntimeNotRunning:               {category: CategoryPLC, sentinels: []error{ErrRuntimeNotRunning}, doc: "PLC runtime not in RUN (CONFIG/STOP); waiting for it", hint: "in CONFIG the runtime port does not exist, so those calls cannot succeed"},
 	CodeRuntimeStateUnavailable:         {category: CategoryPLC, doc: "system service gives no runtime state"},
 	CodeRuntimeCPUNearLimit:             {category: CategoryPLC, doc: "PLC real-time CPU load is near its configured limit"},
-	CodeRuntimeTaskOverrun:              {category: CategoryPLC, doc: "a PLC task overran its cycle"},
+	CodeRuntimeTaskOverrun:              {category: CategoryPLC, doc: "a PLC task overran its cycle", hint: "the task did not finish within its cycle; on the PLC's first task this also delays notifications"},
 	CodeRuntimeTaskLoadHigh:             {category: CategoryPLC, doc: "a PLC task uses most of its cycle"},
 	CodeRuntimeTaskStatsUnsupported:     {category: CategoryPLC, sentinels: []error{errTaskStatsUnsupported}, doc: "no task statistics exposed"},
 	CodeNotifHeartbeatSilent:            {category: CategoryTransient, doc: "no notification heartbeat within the allowed window; re-subscribing"},
+	CodeNotifDroppedAfterRestore:        {category: CategoryPLC, doc: "the PLC dropped the subscriptions again soon after they were restored"},
 	CodeNotifHeartbeatObserveOnly:       {category: CategoryTransient, doc: "subscriptions stopped delivering; not re-subscribing (WithHeartbeatRecovery(Observe))"},
 	CodeNotifHeartbeatUnavailable:       {category: CategoryPLC, doc: "the notification heartbeat could not be created; retrying, and until then a silent subscription loss goes unnoticed"},
 	CodeNotifHeartbeatHandleCollision:   {category: CategoryPLC, doc: "the PLC returned a heartbeat handle already used by a subscription; not using it"},
@@ -204,19 +232,29 @@ var catalog = map[Code]codeDef{
 	CodeNotifResubscribeEmpty:           {category: CategoryPLC, doc: "re-subscribe bound zero items"},
 	CodeNotifResubscribePartial:         {category: CategoryTransient, doc: "subscriptions were restored only partly; the missing ones deliver nothing until a later pass"},
 	CodeNotifResubscribeDropped:         {category: CategoryConfig, doc: "configs dropped after per-config retry cap"},
-	CodeNotifRecoveryFlapping:           {category: CategoryPLC, doc: "the PLC drops the subscriptions soon after each re-subscribe; it cannot carry this notification load"},
+	CodeNotifRecoveryFlapping:           {category: CategoryPLC, doc: "the PLC drops the subscriptions soon after each re-subscribe; it cannot carry this notification load", hint: "subscribe to fewer symbols, to structs or arrays instead of their members, use a longer CycleTime, or poll with ReadMultipleSymbols"},
 	CodeNotifCyclicStalled:              {category: CategoryPLC, doc: "cyclic subscriptions stopped delivering while the heartbeat arrives; re-subscribing them"},
 	CodeNotifOldDropped:                 {category: CategoryPLC, doc: "the first heartbeat stopped while the last one arrives: the PLC dropped its older registrations; re-subscribing them"},
-	CodeNotifDeliverySlow:               {category: CategoryPLC, doc: "notifications arrive far slower than their cycle; the PLC is not keeping up"},
-	CodeNotifCycleBelowFirstTask:        {category: CategoryConfig, doc: "notifications cannot arrive faster than the PLC's first task"},
-	CodeNotifCycleOversampled:           {category: CategoryConfig, doc: "ServerCycle samples faster than the task that writes the variable; most samples repeat"},
-	CodeNotifCycleIgnoredInContext:      {category: CategoryConfig, doc: "in-context notifications ignore CycleTime and arrive every cycle of the owning task"},
+	CodeNotifDeliverySlow:               {category: CategoryPLC, doc: "notifications arrive far slower than their cycle; the PLC is not keeping up", hint: "too many notifications or too short cycle times for this PLC; raise the cycle times, subscribe to structs or arrays instead of single members, or use fewer subscriptions"},
+	CodeNotifCycleBelowFirstTask:        {category: CategoryConfig, doc: "notifications cannot arrive faster than the PLC's first task", hint: "ServerCycle and ServerOnChange are checked in the first task's cycle; make the fast task the first task, or use ServerCycle2/ServerOnChange2 for a variable owned by a faster task"},
+	CodeNotifCycleOversampled:           {category: CategoryConfig, doc: "ServerCycle samples faster than the task that writes the variable; most samples repeat", hint: "use ServerOnChange, a CycleTime of at least the writing task's cycle, or ServerCycle2 to sample at the end of that task's cycle"},
+	CodeNotifCycleIgnoredInContext:      {category: CategoryConfig, doc: "in-context notifications ignore CycleTime and arrive every cycle of the owning task", hint: "ServerCycle2/ServerOnChange2 send the task context in place of the cycle time; use ServerCycle/ServerOnChange to get a slower rate"},
 	CodeNotifInContextFallback:          {category: CategoryConfig, doc: "in-context mode unavailable; fell back"},
-	CodeNotifOrphanHandle:               {category: CategoryTransient, doc: "samples arrive for a notification handle this session does not own"},
+	CodeNotifPausedNotRunning:           {category: CategoryPLC, doc: "subscriptions wait for the PLC runtime to return to RUN"},
+	CodeNotifInContextByCycle:           {category: CategoryConfig, doc: "an in-context subscription without a task context of its own is checked in the task whose cycle equals its CycleTime"},
+	CodeNotifOrphanHandle:               {category: CategoryTransient, doc: "samples arrive for a notification handle this session does not own", hint: "a previous session's subscriptions are still registered on the PLC; deleting them"},
 	CodeNotifOrphanDeleteFailed:         {category: CategoryTransient, doc: "deleting an orphan handle failed"},
 	CodeNotifReleaseFailed:              {category: CategoryTransient, doc: "notification handle delete failed"},
+	CodeNotifOwedGivenUp:                {category: CategoryTransient, doc: "gave up deleting handles of an earlier connection; the orphan path deletes them if they stream"},
+	CodeNotifOwedOffline:                {category: CategoryTransient, doc: "closed without a connection; handles of an earlier connection were not deleted"},
+	CodeSessionCloseReleaseCut:          {category: CategoryTransient, doc: "Close stopped releasing notification handles before all were released"},
+	CodeNotifReleasePartial:             {category: CategoryPLC, doc: "the PLC did not release some notification handles"},
+	CodeNotifReleaseAborted:             {category: CategoryTransient, doc: "releasing notification handles stopped: the transport failed"},
 	CodeNotifHandlesReleased:            {category: CategoryTransient, doc: "released PLC notification handles"},
+	CodeNotifOwedReleased:               {category: CategoryTransient, doc: "released the notification handles of an earlier connection"},
 	CodeNotifAddRefused:                 {category: CategoryPLC, byReturnCode: true, doc: "the PLC refused a notification add"},
+	CodeNotifSubscriptionDormant:        {category: CategoryConfig, doc: "a subscription stopped being retried after its attempts were refused; it stays requested"},
+	CodeNotifAddUnbound:                 {category: CategoryTransient, doc: "the PLC accepted a subscription the session could not bind; it stays requested and is retried until Close"},
 	CodeNotifAddTransportFailed:         {category: CategoryTransient, sentinels: []error{ErrNotificationTransportFailure}, doc: "notification adds could not be sent; the transport failed"},
 	CodeNotifChunkTimeout:               {category: CategoryPLC, doc: "subscribe chunk timed out; halving"},
 	CodeNotifDuplicate:                  {category: CategoryConfig, sentinels: []error{ErrNotificationDuplicate}, doc: "symbol already subscribed"},
@@ -227,20 +265,27 @@ var catalog = map[Code]codeDef{
 	CodeNotifEarlyBufferFull:            {category: CategoryPLC, doc: "samples that arrived before their subscription was registered were dropped (buffer full)"},
 	CodeNotifChannelClosed:              {category: CategoryConfig, doc: "the caller closed its update channel while still subscribed"},
 	CodeNotifDecodeFailed:               {category: CategoryBug, doc: "notification frame/response not decodable"},
+	CodeNotifAddReplyMalformed:          {category: CategoryBug, doc: "the PLC's reply to a notification add could not be decoded"},
 	CodeSymbolNotFound:                  {category: CategoryConfig, sentinels: []error{ErrBatchSymbolUnresolved}, doc: "symbol name unknown to PLC"},
+	CodeSymbolRemovedByOnlineChange:     {category: CategoryPLC, doc: "an online change removed a subscribed symbol; it stays requested and returns if the symbol does"},
 	CodeSymbolGoneAfterReconnect:        {category: CategoryConfig, doc: "a subscribed symbol is missing after reconnect; skipped"},
 	CodeSymbolCacheStranded:             {category: CategoryTransient, sentinels: []error{ErrBatchSymbolVanished}, doc: "answer for a symbol the cache dropped"},
 	CodeSymbolVersionReadFailed:         {category: CategoryTransient, doc: "symbol version read failed; continuing"},
+	CodeSymbolCheckFailedReload:         {category: CategoryTransient, doc: "checking the symbols after an online change kept failing; reloading all symbols and re-subscribing"},
 	CodeSymbolStaleDetected:             {category: CategoryTransient, doc: "the PLC reports the cached symbols as stale"},
+	CodeSymbolChangedUnsignalled:        {category: CategoryTransient, doc: "symbols changed on the PLC without an online-change signal; re-subscribed them, and values read before may have been wrong"},
 	CodeSymbolReloadCapExhausted:        {category: CategoryPLC, doc: "too many reloads in the window; falling back to Ignore"},
 	CodeSymbolReloadFailed:              {category: CategoryTransient, doc: "the online-change check and the full reload both failed; symbols stay as they were"},
-	CodeSymbolBaseTypeUnresolved:        {category: CategoryConfig, doc: "no datatype table loaded; the base type is inferred from size (LoadSymbols recommended)"},
+	CodeSymbolBaseTypeUnresolved:        {category: CategoryConfig, doc: "no datatype table loaded; a user-defined type's value is delivered unconverted (LoadSymbols recommended)", hint: "4- and 8-byte widths are ambiguous (DINT/REAL, LINT/LREAL share them), so they cannot be inferred from size; call LoadSymbols (or LoadDataTypes) to load the datatype table; without it this symbol's value is delivered as an unconverted string"},
+	CodeSymbolBaseTypeInferred:          {category: CategoryConfig, doc: "no datatype table loaded; the base type is inferred from size (LoadSymbols recommended)"},
 	CodeSymbolTypeCycle:                 {category: CategoryBug, doc: "type/children depth cap hit"},
 	CodeSymbolDatatypeDecodeFailed:      {category: CategoryBug, doc: "a datatype or symbol table entry could not be decoded"},
 	CodeSymbolArrayInvalid:              {category: CategoryBug, doc: "array dimensions invalid or inconsistent"},
+	CodeSymbolArrayUneven:               {category: CategoryBug, doc: "the array size is not a whole number of elements; member offsets may be wrong"},
 	CodeSymbolHandleReleaseFailed:       {category: CategoryTransient, doc: "symbol handle release failed"},
 	CodeSymbolNotLoaded:                 {category: CategoryConfig, doc: "call needs LoadSymbols first"},
 	CodeValueUnparsable:                 {category: CategoryBug, sentinels: []error{ErrBatchValueUnparsable}, doc: "bytes don't decode against cached type"},
+	CodeValueJSONDefault:                {category: CategoryBug, doc: "a cached value could not be converted to JSON; a zero value is used instead"},
 	CodeValueUnserializable:             {category: CategoryConfig, sentinels: []error{ErrBatchValueUnserializable}, doc: "value can't be encoded for type"},
 	CodeValueMarshalFailed:              {category: CategoryBug, doc: "JSON marshal of value failed"},
 	CodeValueInvalidText:                {category: CategoryBug, doc: "cached value text not parseable for type"},
@@ -253,13 +298,19 @@ var catalog = map[Code]codeDef{
 	CodeCapabilityChunkedUnsupported:    {category: CategoryPLC, doc: "chunked download unsupported; fallback"},
 	CodeInternalInvariant:               {category: CategoryBug, doc: "internal invariant violated"},
 	CodeInternalPanicRecovered:          {category: CategoryBug, doc: "panic recovered in library goroutine"},
-	CodeRouterMemoryLow:                 {category: CategoryPLC, sentinels: []error{ErrRouterMemoryLow}, doc: "the PLC router's free memory is low"},
+	CodeRouterMemoryLow:                 {category: CategoryPLC, sentinels: []error{ErrRouterMemoryLow}, doc: "subscribing would leave the PLC router below its reserve; not subscribing all", hint: "on TwinCAT 2 a full router stopped the whole runtime in tests and only a power cycle recovered it; subscribe fewer symbols, or structs and arrays instead of their members, or poll"},
+	CodeRouterMemoryFalling:             {category: CategoryPLC, doc: "the PLC router's free memory is falling fast while subscriptions run", hint: "a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll"},
+	CodeRouterMemoryNearlyFull:          {category: CategoryPLC, doc: "the PLC router is nearly full while subscriptions run", hint: "a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll"},
+	CodeRouterMemoryQuarter:             {category: CategoryPLC, doc: "the PLC router has less than a quarter of its memory free", hint: "a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll"},
 	CodeRouterMemoryUnreadable:          {category: CategoryPLC, doc: "the PLC router's memory could not be read; subscriptions are not checked against it"},
 	CodeNotifClientUnknown:              {category: CategoryPLC, doc: "the PLC dropped this client and every registration of it (0x715)"},
 	CodeNotifHandleAmbiguous:            {category: CategoryConfig, doc: "a delete names a handle number that two subscriptions were given"},
 	CodeNotifAliasCollision:             {category: CategoryTransient, doc: "the PLC handed out a handle number the caller holds for another subscription; adding again"},
 	CodeCallbackSlow:                    {category: CategoryConfig, doc: "an event callback runs long; later events wait for it"},
 	CodeReadChangedDuringRead:           {category: CategoryTransient, doc: "the online-change counter moved again during a batched read"},
-	CodeNotifLoadRisk:                   {category: CategoryConfig, doc: "this mix of subscriptions can overload the PLC"},
-	CodeCapabilityNoOnlineChangeCounter: {category: CategoryPLC, doc: "the PLC has no online-change counter: a change of a variable's type can deliver wrong values until the symbols are checked again"},
+	CodeNotifRiskOnChangeLoad:           {category: CategoryConfig, doc: "on-change subscriptions are checked every first-task cycle; this many can overload the PLC", hint: "with a 1 ms first task a CX8190 carried about 660 and a CX7000 about 200 on-change subscriptions at 100 ms in tests; make a slower task the first task, subscribe fewer symbols, or poll"},
+	CodeNotifRiskUnbatched:              {category: CategoryConfig, doc: "MaxDelay 0 at fast cycles sends one message per sample; smaller PLCs drop such subscriptions", hint: "in tests a CX7000 dropped 50 subscriptions at 10 ms with MaxDelay 0 and carried 400 with MaxDelay 20 ms; set a MaxDelay"},
+	CodeNotifRiskRouterFill:             {category: CategoryConfig, doc: "subscriptions that sample faster than the first task with a long MaxDelay can fill the PLC's router", hint: "in tests 200 such subscriptions at CycleTime 0 with MaxDelay 100 ms filled a CX7000's router until a power cycle; use a CycleTime of at least the first task's, a MaxDelay of 20 ms or less, or fewer subscriptions"},
+	CodeNotifRiskFastFirstTask:          {category: CategoryConfig, doc: "subscriptions with maxDelay 0 on a PLC whose first task runs faster than 1 ms may stop", hint: "in tests the PLC delivered for about a second and then deleted such subscriptions itself; a maxDelay of 10 ms or more kept every sample"},
+	CodeCapabilityNoOnlineChangeCounter: {category: CategoryPLC, doc: "the PLC has no online-change counter: a change of a variable's type can deliver wrong values until the symbols are checked again", hint: "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download"},
 }

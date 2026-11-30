@@ -321,7 +321,7 @@ func probeLink(sess *Session, c *Client, timeout time.Duration) {
 func (sh *shell) linkDead() {
 	sh.beat.frameless = 0
 	logCode(context.Background(), sh.sess.logger, slog.LevelError, CodeTCPLinkSilent, nil,
-		"windows", heartbeatFailuresBeforeReconnect, "detail", "re-subscribing cannot fix a link that is gone, and retrying on it keeps TCP from noticing")
+		"windows", heartbeatFailuresBeforeReconnect)
 	sh.connLater = append(sh.connLater, connEvent{Kind: connKindTransportError, Gen: sh.conn.gen, Err: newError(CodeTCPLinkSilent, "", nil)})
 }
 

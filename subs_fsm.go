@@ -567,7 +567,8 @@ func (m *subsMachine) lossReport(lost []subKey, silence bool) []action {
 	if silence {
 		code = CodeNotifHeartbeatSilent
 		if m.streak.failures > 0 {
-			attrs = append(attrs, "retry", m.streak.failures) // dropped again soon after a restore
+			code = CodeNotifDroppedAfterRestore
+			attrs = append(attrs, "retry", m.streak.failures)
 		}
 	}
 	emit := actEmit{Event: Event{

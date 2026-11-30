@@ -25,6 +25,9 @@ func logCode(ctx context.Context, lg *slog.Logger, level slog.Level, code Code, 
 	if detail := errDetail(code, err); detail != nil {
 		r.AddAttrs(slog.Any("error", detail))
 	}
+	if h := catalog[code].hint; h != "" {
+		r.AddAttrs(slog.String("hint", h))
+	}
 	r.Add(args...)
 	_ = lg.Handler().Handle(ctx, r)
 }

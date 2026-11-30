@@ -203,7 +203,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		// Last resort: infer the base type from size when the ADST_ code is unavailable (BaseType=0 or
 		// BIGTYPE) and the datatype table did not resolve it; 1/2 bytes only, see inferBaseType.
 		if inferred := inferBaseType(s.Length, s.BaseType); inferred != "" {
-			s.warnInferenceOnce("step", "read",
+			s.warnInferenceOnce(
 				"symbol", s.DataType, "size", s.Length, "baseType", s.BaseType, "inferred", inferred)
 			resolved := *s
 			resolved.DataType = inferred
@@ -361,7 +361,7 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 			if inferred == "" {
 				return nil, fmt.Errorf("data type %q not parseable and size %d not inferable (only 1/2 byte sizes auto-inferred to avoid REAL/LREAL ambiguity); call LoadSymbols() first or use a known type", s.DataType, s.Length)
 			}
-			s.warnInferenceOnce("step", "write",
+			s.warnInferenceOnce(
 				"symbol", s.DataType,
 				"size", s.Length,
 				"baseType", s.BaseType,

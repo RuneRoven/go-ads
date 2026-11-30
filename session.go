@@ -425,12 +425,11 @@ func (sess *Session) applyTargetCheck(id RemoteIdentity) error {
 	}
 	// A mismatch is usually a stale NetID but also what a routed setup looks like (behind a gateway
 	// the wanted NetID is not the responder's); nothing separates them, so the default warns.
-	const hint = "usually a wrong or stale target NetID; legitimate when this host is a router and the target sits behind it"
 	if sess.targetCheck == TargetCheckError {
-		return newError(CodeTargetNetIDMismatch, "NewSession", fmt.Errorf("configured %s, %s (%s, TwinCAT %s) reports %s: %s",
-			sess.target.NetIDString(), sess.ip, id.HostName, id.Version(), id.AMS.NetIDString(), hint))
+		return newError(CodeTargetNetIDMismatch, "NewSession", fmt.Errorf("configured %s, %s (%s, TwinCAT %s) reports %s",
+			sess.target.NetIDString(), sess.ip, id.HostName, id.Version(), id.AMS.NetIDString()))
 	}
-	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeTargetNetIDMismatch, nil, "host", sess.ip, "configured", sess.target.NetIDString(), "reported", id.AMS.NetIDString(), "hostName", id.HostName, "twinCAT", id.Version(), "hint", hint)
+	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeTargetNetIDMismatch, nil, "host", sess.ip, "configured", sess.target.NetIDString(), "reported", id.AMS.NetIDString(), "hostName", id.HostName, "twinCAT", id.Version())
 	return nil
 }
 
@@ -521,7 +520,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 				if ok {
 					udpIP := udpAddr.IP.To4()
 					if udpIP != nil && !ip.Equal(udpIP) {
-						logCode(ctx, sess.logger, slog.LevelWarn, CodeRouteSourceIPMismatch, nil, "tcpIP", ip.String(), "udpIP", udpIP.String(), "hint", "set WithHostIP() to the IP the PLC can reach")
+						logCode(ctx, sess.logger, slog.LevelWarn, CodeRouteSourceIPMismatch, nil, "tcpIP", ip.String(), "udpIP", udpIP.String())
 					}
 				}
 			}
@@ -558,7 +557,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 		if err := sess.startPeerListener(); err != nil {
 			// Warn: a port conflict an operator must resolve (usually a local TwinCAT router
 			// owning 48898); it must not be swallowed.
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "host", sess.ip, "hint", "pass WithAmsPeerListen(port) to use a different port, or WithoutAmsPeerFallback() to opt out")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "host", sess.ip)
 		} else {
 			sess.logger.Info("device is known to answer on its own connection; listening before probing", "host", sess.ip)
 		}
@@ -617,7 +616,7 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 					// state poll and the gates on the symbol calls carry it from here.
 					haveVersion = false
 				} else if rescued, ferr := sess.tryPeerFallback(ctx); rescued {
-					logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "host", sess.ip, "step", "probe")
+					logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "host", sess.ip)
 					haveVersion = false
 				} else {
 					if ferr != nil {
@@ -643,13 +642,11 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 		case isTransportClosed(err):
 			// Link died mid-connect: reporting success hands back a dead session. The code of the
 			// RETURNED error carries the addressing hint, chosen by whether any frame ever arrived.
-			hint := resetAfterConnectHint(sess.sourceAddr(), sess.target)
 			verdict := CodeRouteNotServed
 			if c := sess.client.Load(); c != nil && c.wasEstablished() {
-				hint = establishedDropHint()
 				verdict = CodeTCPDroppedEstablished
 			}
-			return newError(verdict, "Connect", fmt.Errorf("%s (%s): %w", sess.ip, hint, err))
+			return newError(verdict, "Connect", err)
 		case isUnservedError(err):
 			// Second opinion before condemning the link: ReadState is universally supported, so
 			// silence on it too means the device is not talking to us.
@@ -691,7 +688,7 @@ func (sess *Session) connectSettle(ctx context.Context) {
 	if state, serr := sess.readRuntimeState(ctx, true); serr != nil {
 		sess.logger.Debug("could not read the runtime state from the system service at connect", "error", serr)
 	} else if state != ADSStateRun {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state), "detail", "in CONFIG the runtime port does not exist, so those calls cannot succeed", "step", "connected")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state))
 	}
 }
 
@@ -1011,7 +1008,7 @@ func (sess *Session) awaitRouteActive(ctx context.Context, deadline time.Time) (
 		stateCancel()
 		if serr == nil && state != ADSStateRun {
 			sess.route.routeProbeFailures.Store(0)
-			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state), "probeAttempts", attempt, "step", "route active")
+			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state), "probeAttempts", attempt)
 			// CodeRuntimeNotRunning, not (0, nil): the route is proven but no version was read, and a
 			// fake 0 disables online-change detection and skips the liveness block.
 			return 0, newError(CodeRuntimeNotRunning, "", fmt.Errorf("route is served; ADS state %d", uint16(state)))
@@ -1289,9 +1286,9 @@ func (sess *Session) releasePLCResources(wasDisconnected bool) {
 	released, err := sess.client.Load().releaseHandles(sess.currentLifecycleCtx(), symHandles)
 	switch {
 	case err != nil:
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, err, "released", released, "remaining", len(symHandles)-released, "step", "Close: cleanup stopped")
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionCloseReleaseCut, err, "released", released, "remaining", len(symHandles)-released)
 	case released < len(symHandles):
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, nil, "released", released, "refused", len(symHandles)-released, "step", "Close: refused")
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleasePartial, nil, "released", released, "refused", len(symHandles)-released)
 	default:
 		sess.logger.Debug("releasePLCResources: symbol handles released", "released", released)
 	}
@@ -1690,9 +1687,7 @@ func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why err
 			return false, err
 		}
 		if _, err := sess.client.Load().GetSymbolVersion(ctx); err == nil {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "attempts", attempt, "listenPort", sess.peerListenPortOrDefault(), "detail", "the device treats its route to this host as a peer route. "+
-				"Its route table most likely holds more than one entry for this source NetID; "+
-				"a client that cannot accept the inbound connection sees every request time out", "step", "fallback")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "attempts", attempt, "listenPort", sess.peerListenPortOrDefault())
 			rememberPeerRouteHost(sess.peerRouteCacheKey())
 			return true, nil
 		}
@@ -1919,7 +1914,7 @@ func (sess *Session) loadSymbols(ctx context.Context) error {
 	// Read and store symbol version
 	version, err := c.GetSymbolVersion(ctx)
 	if err != nil {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "step", "symbol load")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err)
 	} else {
 		sess.cache.lock.Lock()
 		sess.cache.symbolVersion = version

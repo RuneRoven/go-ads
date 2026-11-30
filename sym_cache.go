@@ -160,7 +160,7 @@ func (s *symbol) warnInferenceOnce(args ...any) {
 		return
 	}
 	s.inferenceWarned = true
-	logCode(context.Background(), s.log(), slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, args...)
+	logCode(context.Background(), s.log(), slog.LevelWarn, CodeSymbolBaseTypeInferred, nil, args...)
 }
 
 // logOr returns lg, or the package default when it is nil (test fixtures, or a parse that
@@ -310,7 +310,7 @@ func (sess *Session) warnUnresolvedBaseType(symbolName string) {
 	sym.baseTypeWarned = true
 	sess.cache.lock.Unlock()
 
-	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, "step", "unresolved", "symbol", symbolName, "dataType", dataType, "size", length, "detail", "4- and 8-byte widths are ambiguous (DINT/REAL, LINT/LREAL share them), so they cannot be inferred from size", "hint", "call LoadSymbols (or LoadDataTypes) to load the datatype table; without it this symbol's value is delivered as an unconverted string")
+	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, "symbol", symbolName, "dataType", dataType, "size", length)
 }
 
 // GetJSON serializes the cached value: nested JSON walked from the children
@@ -400,7 +400,7 @@ func collectSubtree(s *symbol, conn *Session, out *[]SymbolView) {
 
 func collectSubtreeDepth(s *symbol, conn *Session, out *[]SymbolView, depth int) {
 	if depth >= collectSubtreeMaxDepth {
-		logCode(context.Background(), connLogger(conn), slog.LevelError, CodeSymbolTypeCycle, nil, "symbol", s.FullName, "max_depth", collectSubtreeMaxDepth, "step", "collectSubtree")
+		logCode(context.Background(), connLogger(conn), slog.LevelError, CodeSymbolTypeCycle, nil, "symbol", s.FullName, "max_depth", collectSubtreeMaxDepth)
 		return
 	}
 	for _, c := range s.Children {
@@ -527,7 +527,7 @@ func (data *SymbolUploadDataType) addOffset(parent *symbol, datatypes map[string
 func (data *SymbolUploadDataType) addOffsetDepth(parent *symbol, datatypes map[string]SymbolUploadDataType, group uint32, depth int, lg *slog.Logger) (children map[string]*symbol) {
 	children = map[string]*symbol{}
 	if depth >= addOffsetMaxDepth {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolTypeCycle, nil, "parent", parent.FullName, "datatype", data.DataType, "max_depth", addOffsetMaxDepth, "step", "addOffset")
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolTypeCycle, nil, "parent", parent.FullName, "datatype", data.DataType, "max_depth", addOffsetMaxDepth)
 		return
 	}
 
@@ -706,19 +706,19 @@ func makeArrayChildren(levels []datatypeArrayInfo, dt string, size uint32, lg *s
 		// The lower bound is a DINT on the wire: ARRAY[-9..9] arrives as 0xFFFFFFF7.
 		lbounds[d] = int64(int32(level.LBound))
 		if lbounds[d]+int64(level.Elements)-1 > math.MaxInt32 {
-			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "lbound", lbounds[d], "elements", level.Elements, "datatype", dt, "step", "LBound+Elements overflows DINT")
+			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "lbound", lbounds[d], "elements", level.Elements, "datatype", dt)
 			return
 		}
 		total *= uint64(level.Elements)
 		if total > maxArrayElements {
-			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "declared_elements", total, "cap", maxArrayElements, "datatype", dt, "step", "Elements over cap")
+			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "declared_elements", total, "cap", maxArrayElements, "datatype", dt)
 			return
 		}
 	}
 
 	elemSize := size / uint32(total)
 	if size%uint32(total) != 0 {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "size", size, "elements", total, "datatype", dt, "step", "uneven element size")
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayUneven, nil, "size", size, "elements", total, "datatype", dt)
 	}
 	idx := slices.Clone(lbounds)
 	parts := make([]string, len(idx))
@@ -779,7 +779,7 @@ func (s *symbol) parseTree() (rData interface{}) {
 		case s.DataType == "BOOL":
 			v, err := strconv.ParseBool(s.Value)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "value", s.Value, "step", "BOOL; defaulting to false")
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "value", s.Value, "type", "BOOL")
 			}
 			rData = v
 		case isInSet(s.DataType, stringsList):
@@ -787,19 +787,19 @@ func (s *symbol) parseTree() (rData interface{}) {
 		case isInSet(s.DataType, signedIntTypes):
 			v, err := strconv.ParseInt(s.Value, 10, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "step", "signed integer; defaulting to 0")
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "signed")
 			}
 			rData = v
 		case isInSet(s.DataType, unsignedIntTypes):
 			v, err := strconv.ParseUint(s.Value, 10, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "step", "unsigned integer; defaulting to 0")
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "unsigned")
 			}
 			rData = v
 		case isInSet(s.DataType, floatTypes):
 			v, err := strconv.ParseFloat(s.Value, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "step", "float; defaulting to 0")
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "float")
 			}
 			rData = v
 		default:
@@ -807,7 +807,7 @@ func (s *symbol) parseTree() (rData interface{}) {
 			// float64 via ParseFloat.
 			v, err := strconv.ParseFloat(s.Value, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "step", "numeric; defaulting to 0")
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "numeric")
 			}
 			rData = v
 		}

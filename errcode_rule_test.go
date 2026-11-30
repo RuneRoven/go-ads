@@ -189,3 +189,72 @@ func isAttrCall(e ast.Expr) bool {
 	}
 	return strings.HasPrefix(selectorName(call.Fun), "slog.")
 }
+
+// Log attributes are data: a literal value is one token, never a sentence, and
+// no attribute names a context; a different situation gets its own code.
+func TestLogAttrs_AreDataNotText(t *testing.T) {
+	banned := map[string]bool{"step": true, "risk": true, "detail": true, "hint": true}
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			for _, v := range logAttrPairs(n) {
+				key, _ := stringConst(v[0])
+				val, lit := stringConst(v[1])
+				switch {
+				case banned[key]:
+					t.Errorf("%s: attribute %q: give the situation its own code", fset.Position(n.Pos()), key)
+				case lit && strings.ContainsAny(val, " ;:"):
+					t.Errorf("%s: attribute %s=%q is text; put it in the catalog", fset.Position(n.Pos()), key, val)
+				default:
+				}
+			}
+			return true
+		})
+	}
+}
+
+// logAttrPairs returns the key-value pairs of a logCode call or an actLog literal.
+func logAttrPairs(n ast.Node) [][2]ast.Expr {
+	var args []ast.Expr
+	switch v := n.(type) {
+	case *ast.CallExpr:
+		if id, ok := v.Fun.(*ast.Ident); ok && id.Name == "logCode" && len(v.Args) > 5 {
+			args = v.Args[5:]
+		}
+	case *ast.CompositeLit:
+		if id, ok := v.Type.(*ast.Ident); ok && id.Name == "actLog" {
+			for _, e := range v.Elts {
+				kv, ok := e.(*ast.KeyValueExpr)
+				if !ok {
+					continue
+				}
+				if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "Attrs" {
+					if cl, ok := kv.Value.(*ast.CompositeLit); ok {
+						args = cl.Elts
+					}
+				}
+			}
+		}
+	default:
+	}
+	var out [][2]ast.Expr
+	for i := 0; i+1 < len(args); i++ {
+		if isAttrCall(args[i]) {
+			continue
+		}
+		out = append(out, [2]ast.Expr{args[i], args[i+1]})
+		i++
+	}
+	return out
+}

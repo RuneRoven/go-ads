@@ -192,7 +192,7 @@ func errorsDoc() string {
 	b.WriteString("| config | the user: wrong configuration, such as a NetID, port or symbol name |\n")
 	b.WriteString("| plc | the PLC owner: overloaded, not in RUN, or misconfigured on its side |\n")
 	b.WriteString("| bug | the library authors |\n\n")
-	b.WriteString("| Code | Category | Meaning | Also matches |\n|---|---|---|---|\n")
+	b.WriteString("| Code | Category | Meaning | Hint | Also matches |\n|---|---|---|---|---|\n")
 	codes := make([]string, 0, len(catalog))
 	for c := range catalog {
 		codes = append(codes, string(c))
@@ -209,7 +209,7 @@ func errorsDoc() string {
 		for _, s := range def.sentinels {
 			also = append(also, "`"+names[s]+"`")
 		}
-		fmt.Fprintf(&b, "| `%s` | %s | %s | %s |\n", c, cat, def.doc, strings.Join(also, ", "))
+		fmt.Fprintf(&b, "| `%s` | %s | %s | %s | %s |\n", c, cat, def.doc, def.hint, strings.Join(also, ", "))
 	}
 	return b.String()
 }

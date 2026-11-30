@@ -249,7 +249,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 	}
 	if fallbacks > 0 {
 		logCode(ctx, sess.logger, sess.gate.once(0, "inContextFallback", slog.LevelWarn), CodeNotifInContextFallback, nil,
-			"symbols", fallbacks, "first", firstFallback, "taskCycles", sess.taskCycles(ctx), "step", "no task context and no task at CycleTime")
+			"symbols", fallbacks, "first", firstFallback, "taskCycles", sess.taskCycles(ctx))
 	}
 	if len(requests) == 0 {
 		return nil
@@ -276,7 +276,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 	onItem := func(i int, r SumNotificationResult) {
 		sess.subscribeProgress(tok)
 		if i < 0 || i >= len(todo) {
-			logCode(ctx, sess.logger, slog.LevelError, CodeInternalInvariant, nil, "index", i, "items", len(todo), "step", "notification batch index out of range")
+			logCode(ctx, sess.logger, slog.LevelError, CodeInternalInvariant, nil, "index", i, "items", len(todo))
 			return
 		}
 		p := todo[i]
@@ -343,7 +343,7 @@ func (t *refusalTally) log(ctx context.Context, logger *slog.Logger) {
 		parts = append(parts, fmt.Sprintf("0x%04X=%d", uint32(rc), t.byCode[rc]))
 	}
 	logCode(ctx, logger, t.level, CodeNotifAddRefused, t.code,
-		"refused", t.count, "by_code", strings.Join(parts, " "), "first", t.first, "step", "batch")
+		"refused", t.count, "by_code", strings.Join(parts, " "), "first", t.first)
 }
 
 // closeSubsGrace bounds how long Close waits for the subs table to release.

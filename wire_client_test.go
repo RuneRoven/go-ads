@@ -599,7 +599,7 @@ func TestHandleReceive_TooShort(t *testing.T) {
 	// Less than 32 bytes — should return early
 	conn.client.Load().handleReceive(ctx, []byte{1, 2, 3, 4, 5})
 
-	if logs.findByAttr("step", "header too short") == nil {
+	if logs.findByAttr("code", string(CodeFrameMalformed)) == nil {
 		t.Error("short packet did not hit the length guard; it fell through to header decode")
 	}
 	if len(conn.client.Load().tx.activeRequests) != 0 {

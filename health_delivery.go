@@ -105,6 +105,6 @@ func (sess *Session) checkDeliveryRates(prev map[*symbolRate]uint64, window time
 			worst = s
 		}
 	}
-	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifDeliverySlow, nil, "affectedSubscriptions", len(slow), "symbol", worst.name, "expectedEvery", worst.expect, "arrivedEvery", worst.actual.Round(time.Millisecond), "window", window, "detail", "too many notifications or too short cycle times for this PLC; raise the cycle times, subscribe to structs or arrays instead of single members, or use fewer subscriptions")
+	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifDeliverySlow, nil, "affectedSubscriptions", len(slow), "symbol", worst.name, "expectedEvery", worst.expect, "arrivedEvery", worst.actual.Round(time.Millisecond), "window", window)
 	return next
 }

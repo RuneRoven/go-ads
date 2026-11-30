@@ -69,7 +69,7 @@ var eventCodes = map[EventKind]Code{
 	EventRepeatCollapse:       CodeNotifRecoveryFlapping,
 	EventRuntimeLeftRun:       CodeRuntimeNotRunning,
 	EventSymbolsReloaded:      CodeSymbolReloadFailed,
-	EventSubscriptionsDormant: CodeSymbolNotFound,
+	EventSubscriptionsDormant: CodeNotifSubscriptionDormant,
 }
 
 // Event reports a change in a session's state; see WithOnEvent. Only the

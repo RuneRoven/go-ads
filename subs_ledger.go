@@ -169,9 +169,9 @@ func (m *subsLedger) item(it subsItem) []action {
 	}
 	r.status = subDormant
 	return append(out, actLog{
-		Level: slog.LevelError, Code: CodeSymbolNotFound, Err: it.Err,
-		Attrs: []any{"step", "retries refused; stays requested", "symbol", r.cfg.SymbolName, "attempts", r.failures},
-	}, actEmit{Event: Event{Kind: EventSubscriptionsDormant, Count: 1, Err: newError(CodeSymbolNotFound, "", it.Err)}})
+		Level: slog.LevelError, Code: CodeNotifSubscriptionDormant, Err: it.Err,
+		Attrs: []any{"symbol", r.cfg.SymbolName, "attempts", r.failures},
+	}, actEmit{Event: Event{Kind: EventSubscriptionsDormant, Count: 1, Err: newError(CodeNotifSubscriptionDormant, "", it.Err)}})
 }
 
 // heldUntilClose says once that an entry never bound stays requested: with no
@@ -182,8 +182,8 @@ func (m *subsLedger) heldUntilClose(r *requestedSub) []action {
 	}
 	r.saidHeld = true
 	return []action{actLog{
-		Level: slog.LevelError, Code: CodeNotifAddRefused, Err: r.err,
-		Attrs: []any{"step", "accepted but not bound; retried until Close", "symbol", r.cfg.SymbolName},
+		Level: slog.LevelError, Code: CodeNotifAddUnbound, Err: r.err,
+		Attrs: []any{"symbol", r.cfg.SymbolName},
 	}}
 }
 
@@ -264,7 +264,7 @@ func (m *subsLedger) deleteDone(ev subsEvent) []action {
 	out := m.oweUnreached(ev.Unreached)
 	out = append(out, actLog{
 		Level: slog.LevelInfo, Code: CodeNotifHandlesReleased,
-		Attrs: []any{"step", "delete pass", "deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(ev.Unreached)},
+		Attrs: []any{"deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(ev.Unreached)},
 	})
 	if t.clientGone > 0 {
 		out = append(out, actEmit{Event: Event{
@@ -308,8 +308,8 @@ func (m *subsLedger) oweUnreached(hs []uint32) []action {
 		return nil
 	}
 	return []action{actLog{
-		Level: slog.LevelWarn, Code: CodeNotifReleaseFailed,
-		Attrs: []any{"step", "gave up on an earlier connection's handles; orphan path deletes them", "handles", dropped},
+		Level: slog.LevelWarn, Code: CodeNotifOwedGivenUp,
+		Attrs: []any{"handles", dropped},
 	}}
 }
 
@@ -566,8 +566,8 @@ func (m *subsLedger) released(ev subsEvent) []action {
 	m.tally.clientGone += t.clientGone
 	out := m.oweUnreached(unreached)
 	return append(out, actLog{
-		Level: slog.LevelInfo, Code: CodeNotifHandlesReleased,
-		Attrs: []any{"step", "lost connection", "deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(unreached)},
+		Level: slog.LevelInfo, Code: CodeNotifOwedReleased,
+		Attrs: []any{"deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(unreached)},
 	})
 }
 

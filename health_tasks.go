@@ -176,7 +176,7 @@ func (sess *Session) checkTasks(prev map[int]taskStat) map[int]taskStat {
 			if sess.warnOncePerConnection("taskExceed:" + s.Name) {
 				level = slog.LevelWarn
 			}
-			logCode(ctx, sess.logger, level, CodeRuntimeTaskOverrun, nil, "task", s.Name, "overruns", overruns, "total", s.Exceeded, "cycleTime", s.CycleTime, "detail", "the task did not finish within its cycle; on the PLC's first task this also delays notifications")
+			logCode(ctx, sess.logger, level, CodeRuntimeTaskOverrun, nil, "task", s.Name, "overruns", overruns, "total", s.Exceeded, "cycleTime", s.CycleTime)
 		}
 		if measured && load > taskLoadWarn {
 			level := slog.LevelDebug

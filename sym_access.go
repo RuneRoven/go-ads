@@ -286,7 +286,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			break
 		}
 		if result.Error != ReturnCodeNoErrors {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeReadItemFailed, result.Error, "symbol", infos[i].name, "step", "batch")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeReadItemFailed, result.Error, "symbol", infos[i].name)
 			failed = append(failed, BatchItemError{Symbol: infos[i].name, Error: result.Error})
 			continue
 		}
@@ -294,7 +294,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		// SumRead; parse and Value must hit the live entry or ReadFromSymbol returns "".
 		live := sess.cache.symbols[symbolKey(infos[i].name)]
 		if live == nil {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "symbol", infos[i].name, "step", "batch read")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "symbol", infos[i].name)
 			failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeSymbolCacheStranded, "", nil)})
 			continue
 		}

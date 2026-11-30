@@ -85,8 +85,7 @@ func (sess *Session) routerBudget(ctx context.Context, reqs []SumNotificationReq
 	maxMem, avail, unanswered, err := c.routerMemoryAnswered(ctx)
 	if unanswered {
 		logCode(ctx, sess.logger, slog.LevelError, CodeRouterUnresponsive, nil,
-			"subscriptions", len(reqs), "requestTimeout", c.requestTimeout,
-			"detail", "an overloaded PLC stops answering requests shortly before it drops every subscription; subscribe again once it answers", "step", "not subscribing")
+			"subscriptions", len(reqs), "requestTimeout", c.requestTimeout)
 		return 0, newError(CodeRouterUnresponsive, "", nil)
 	}
 	if err != nil || maxMem == 0 {
@@ -107,12 +106,11 @@ func (sess *Session) routerBudget(ctx context.Context, reqs []SumNotificationReq
 	}
 	if keep < len(reqs) {
 		logCode(ctx, sess.logger, slog.LevelError, CodeRouterMemoryLow, nil,
-			"sent", keep, "refused", len(reqs)-keep, "routerMem", maxMem, "free", avail, "reserve", reserve,
-			"detail", "on TwinCAT 2 a full router stopped the whole runtime in tests and only a power cycle recovered it; subscribe fewer symbols, or structs and arrays instead of their members, or poll", "state", "below reserve; not subscribing all")
+			"sent", keep, "refused", len(reqs)-keep, "routerMem", maxMem, "free", avail, "reserve", reserve)
 	}
 	if left := int64(avail) - need; keep > 0 && left < int64(maxMem)/4 {
-		logCode(ctx, sess.logger, sess.gate.once(0, "routerLow", slog.LevelWarn), CodeRouterMemoryLow, nil,
-			"routerMem", maxMem, "freeAfter", left, "state", "under a quarter free after subscribe")
+		logCode(ctx, sess.logger, sess.gate.once(0, "routerLow", slog.LevelWarn), CodeRouterMemoryQuarter, nil,
+			"routerMem", maxMem, "freeAfter", left)
 	}
 	if keep < len(reqs) {
 		return keep, newError(CodeRouterMemoryLow, "", nil)
@@ -154,17 +152,16 @@ func (sess *Session) watchRouter(ctx context.Context, w *routerWatch) {
 	}
 	reserve := routerReserve(maxMem)
 	fell := int64(slices.Max(w.free)) - int64(avail)
-	detail := "a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll"
 	switch {
 	case int64(avail) < reserve:
-		logCode(ctx, sess.logger, level("routerWatchFull", slog.LevelError), CodeRouterMemoryLow, nil,
-			"routerMem", maxMem, "free", avail, "reserve", reserve, "detail", detail, "state", "nearly full")
+		logCode(ctx, sess.logger, level("routerWatchFull", slog.LevelError), CodeRouterMemoryNearlyFull, nil,
+			"routerMem", maxMem, "free", avail, "reserve", reserve)
 	case avail < maxMem/routerLowDiv:
-		logCode(ctx, sess.logger, level("routerWatchLow", slog.LevelWarn), CodeRouterMemoryLow, nil,
-			"routerMem", maxMem, "free", avail, "detail", detail, "state", "under a quarter free")
+		logCode(ctx, sess.logger, level("routerWatchLow", slog.LevelWarn), CodeRouterMemoryQuarter, nil,
+			"routerMem", maxMem, "free", avail)
 	case fell > int64(maxMem)/4:
-		logCode(ctx, sess.logger, level("routerWatchFalling", slog.LevelWarn), CodeRouterMemoryLow, nil,
-			"routerMem", maxMem, "free", avail, "fellWithinMinute", fell, "detail", detail, "state", "falling fast")
+		logCode(ctx, sess.logger, level("routerWatchFalling", slog.LevelWarn), CodeRouterMemoryFalling, nil,
+			"routerMem", maxMem, "free", avail, "fellWithinMinute", fell)
 	default:
 	}
 }

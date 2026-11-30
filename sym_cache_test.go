@@ -648,7 +648,7 @@ func TestMakeArrayChildren_WarnsOnUnevenSize(t *testing.T) {
 	var buf bytes.Buffer
 	lg := slog.New(slog.NewTextHandler(&buf, nil))
 	makeArrayChildren([]datatypeArrayInfo{{LBound: 0, Elements: 3}}, "INT", 7, lg)
-	if !strings.Contains(buf.String(), "uneven element size") {
+	if !strings.Contains(buf.String(), "code="+string(CodeSymbolArrayUneven)) {
 		t.Errorf("no warning for 7 bytes over 3 elements; log: %q", buf.String())
 	}
 }
@@ -1165,7 +1165,7 @@ func TestBaseTypeName_StructMemberWithTableLoaded(t *testing.T) {
 		})
 	}
 
-	if n := logs.countByAttr("step", "unresolved"); n != 0 {
+	if n := logs.countByAttr("code", string(CodeSymbolBaseTypeUnresolved)); n != 0 {
 		t.Errorf("warned %d times with the datatype table loaded; the hint asks for the option that is already on", n)
 	}
 }
@@ -1184,7 +1184,7 @@ func TestBaseTypeName_DeclaredParseableType(t *testing.T) {
 	if got := view.BaseTypeName(); got != "DT" {
 		t.Errorf("BaseTypeName = %q, want %q", got, "DT")
 	}
-	if n := logs.countByAttr("step", "unresolved"); n != 0 {
+	if n := logs.countByAttr("code", string(CodeSymbolBaseTypeUnresolved)); n != 0 {
 		t.Errorf("warned %d times about a type the parser resolves by name", n)
 	}
 }

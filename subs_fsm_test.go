@@ -316,7 +316,7 @@ func TestSubs_FirstAddPermanentFailureStaysRequested(t *testing.T) {
 	}
 	if !slices.ContainsFunc(r.acts, func(a action) bool {
 		l, ok := a.(actLog)
-		return ok && l.Code == CodeNotifAddRefused
+		return ok && l.Code == CodeNotifAddUnbound
 	}) {
 		t.Error("a never-bound entry was not logged at Error")
 	}
@@ -808,7 +808,7 @@ func TestRecovery_LossLogsErrorEveryCollapse(t *testing.T) {
 	for range 3 + 1 + 6 + 1 { // a window, the poll's tick; the second backed off to 6 ticks
 		r.tick(beatSnapshot{Beats: 0})
 	}
-	silent := r.logsOf(CodeNotifHeartbeatSilent)
+	silent := append(r.logsOf(CodeNotifHeartbeatSilent), r.logsOf(CodeNotifDroppedAfterRestore)...)
 	if len(silent) != 2 || silent[0].Level != slog.LevelError || silent[1].Level != slog.LevelError {
 		t.Errorf("silence records %+v, want two at Error", silent)
 	}
@@ -922,7 +922,9 @@ func TestRecovery_StallWithQuietBeatIsSilence(t *testing.T) {
 	r.restore(1)
 	r.add("MAIN.a")
 	beats := uint64(1)
-	silences := func() int { return len(r.logsOf(CodeNotifHeartbeatSilent)) }
+	silences := func() int {
+		return len(r.logsOf(CodeNotifHeartbeatSilent)) + len(r.logsOf(CodeNotifDroppedAfterRestore))
+	}
 	for i := 0; i < 100 && silences() == 0; i++ {
 		r.tick(beatSnapshot{Beats: beats}) // client dropped: re-added after the silence
 	}

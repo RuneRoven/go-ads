@@ -100,7 +100,7 @@ func (sess *Session) watchOnlineChanges(ctx context.Context) {
 		return
 	}
 	w.absent.Store(true)
-	logCode(ctx, sess.logger, sess.gate.once(0, "onlineChangeCounterMissing", slog.LevelWarn), CodeCapabilityNoOnlineChangeCounter, nil, "checkedEvery", sess.onlineChangeRecheck, "detail", "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download")
+	logCode(ctx, sess.logger, sess.gate.once(0, "onlineChangeCounterMissing", slog.LevelWarn), CodeCapabilityNoOnlineChangeCounter, nil, "checkedEvery", sess.onlineChangeRecheck)
 	w.recheck.Do(func() {
 		if sess.onlineChangeRecheck > 0 {
 			sess.goViaShell(sess.recheckSymbolsPeriodically)
@@ -224,7 +224,7 @@ const onlineChangeSettle = time.Second
 func (sess *Session) checkOnlineChange(ctx context.Context, mode checkMode, snap *staleSnapshot) error {
 	switch mode {
 	case checkFull:
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, nil, "step", "online-change check kept failing; reloading all")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCheckFailedReload, nil)
 		return sess.reloadSymbolsAndResubscribe(ctx)
 	case checkPeriodic:
 		return sess.checkPass(ctx, "periodic", false)
@@ -252,7 +252,7 @@ func (sess *Session) checkPass(ctx context.Context, pass string, useTable bool) 
 	}
 	if pass == "periodic" {
 		if len(changed) > 0 {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolStaleDetected, nil, "changed", changed, "step", "changed without an online-change signal; re-subscribed")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolChangedUnsignalled, nil, "changed", changed)
 		}
 		return nil
 	}
@@ -582,7 +582,7 @@ func (sess *Session) resubscribeChanged(ctx context.Context, changed []symbolInU
 		}
 		k := symbolKey(u.name)
 		if removed[k] {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolNotFound, nil, "symbol", u.name, "step", "removed by an online change; stays requested")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolRemovedByOnlineChange, nil, "symbol", u.name)
 		}
 		keys = append(keys, subKey(k))
 	}

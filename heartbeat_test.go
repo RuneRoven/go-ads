@@ -843,7 +843,7 @@ func TestHeartbeat_ConfigPausesSubscriptions(t *testing.T) {
 	for _, r := range logs.recordsByLevel(slog.LevelError) {
 		t.Errorf("Error logged while the runtime was known to be in CONFIG: %q", r.Message)
 	}
-	if n := logs.countByAttr("step", "subscriptions wait"); n != 1 {
+	if n := logs.countByAttr("code", string(CodeNotifPausedNotRunning)); n != 1 {
 		t.Errorf("%d pause messages during one CONFIG phase, want 1", n)
 	}
 }
@@ -1389,15 +1389,7 @@ func TestHeartbeat_EveryRepeatCollapseIsAnError(t *testing.T) {
 
 	// No beat ever arrives: every restore is lost again at once.
 	deadline := time.Now().Add(5 * time.Second)
-	collapses := func() int { // a silence report with retry: dropped again soon after a restore
-		n := 0
-		for _, r := range logs.all() {
-			if _, retry := r.Attrs["retry"]; retry && r.Attrs["code"] == string(CodeNotifHeartbeatSilent) {
-				n++
-			}
-		}
-		return n
-	}
+	collapses := func() int { return logs.countByAttr("code", string(CodeNotifDroppedAfterRestore)) }
 	for time.Now().Before(deadline) && collapses() < 2 {
 		time.Sleep(50 * time.Millisecond)
 	}
