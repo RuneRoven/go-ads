@@ -191,66 +191,11 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 	if err := sess.requireClient(); err != nil {
 		return err
 	}
-	type pending struct {
-		cfg  NotificationConfig
-		key  subKey
-		item resolvedItem
+	batch, err := sess.prepareAdds(ctx, configs, post)
+	if err != nil {
+		return err
 	}
-	names := make([]string, len(configs))
-	for i, c := range configs {
-		names[i] = c.SymbolName
-	}
-	sess.prefetchHandles(ctx, names)
-	var todo []pending
-	var requests []SumNotificationRequest
-	var checks []notifRequest
-	var fallbacks int
-	var firstFallback string
-	for _, cfg := range configs {
-		key := subKey(symbolKey(cfg.SymbolName))
-		sym, err := sess.getSymbol(ctx, cfg.SymbolName)
-		if err != nil && !isDeviceVerdict(err) && ctx.Err() == nil {
-			// A timeout says nothing about the symbol: ask once more.
-			sym, err = sess.getSymbol(ctx, cfg.SymbolName)
-			if isUnservedError(err) {
-				return newError(CodeNotifAddTransportFailed, "", fmt.Errorf("the PLC answers no symbol lookup (%v)", err)) //nolint:errorlint // not a timeout to retry on
-			}
-		}
-		if err != nil {
-			sess.logger.Debug("error getting symbol for batch notification", "error", err, "symbol", cfg.SymbolName)
-			post(key, 0, coded(CodeNotifAddRefused, "", fmt.Errorf("resolve symbol %q: %w", cfg.SymbolName, err)), resolvedItem{})
-			continue
-		}
-		// A reload zeroes handles under the cache lock; read them the same way.
-		sess.cache.lock.Lock()
-		handle, length, ctxMask := sym.Handle, sym.Length, sym.ContextMask
-		sess.cache.lock.Unlock()
-		if handle == 0 {
-			post(key, 0, newError(CodeSymbolCacheStranded, "", fmt.Errorf("symbol %q", cfg.SymbolName)), resolvedItem{})
-			continue
-		}
-		mode, cycleField, ctxNo := sess.inContextField(ctx, cfg.TransmissionMode, ctxMask, cfg.CycleTime)
-		if mode != cfg.TransmissionMode {
-			if fallbacks == 0 {
-				firstFallback = cfg.SymbolName
-			}
-			fallbacks++
-			sess.logger.Debug(inContextFallbackMsg, "symbol", cfg.SymbolName, "requested", cfg.TransmissionMode.String(),
-				"using", mode.String(), "cycleTime", cfg.CycleTime)
-		}
-		sess.noteInContextTask(ctx, cfg.SymbolName, ctxMask, mode, ctxNo)
-		req := notifRequest{mode: mode, cycle: cfg.CycleTime, maxDelay: cfg.MaxDelay, ctxMask: ctxNo, name: cfg.SymbolName}
-		checks = append(checks, req)
-		todo = append(todo, pending{cfg: cfg, key: key, item: resolvedItem{sym: sym, expected: sess.expectedInterval(req)}})
-		requests = append(requests, SumNotificationRequest{
-			Group: uint32(GroupSymbolValueByHandle), Offset: handle, Length: length,
-			TransmissionMode: mode, MaxDelay: cfg.MaxDelay, CycleTime: cycleField,
-		})
-	}
-	if fallbacks > 0 {
-		logCode(ctx, sess.logger, sess.gate.once(0, "inContextFallback", slog.LevelWarn), CodeNotifInContextFallback, nil,
-			"symbols", fallbacks, "first", firstFallback, "taskCycles", sess.taskCycles(ctx))
-	}
+	todo, requests, checks := batch.todo, batch.requests, batch.checks
 	if len(requests) == 0 {
 		return nil
 	}
@@ -313,6 +258,99 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 		}
 	}
 	return nil
+}
+
+// pendingAdd is one resolved config of an add batch.
+type pendingAdd struct {
+	cfg  NotificationConfig
+	key  subKey
+	item resolvedItem
+}
+
+// addBatch is an add batch ready to send: items, requests and cycle checks in step.
+type addBatch struct {
+	todo     []pendingAdd
+	requests []SumNotificationRequest
+	checks   []notifRequest
+}
+
+// prepareAdds resolves each config into a request, posting the ones that fail;
+// an error means the PLC answers no lookup and nothing was attempted.
+func (sess *Session) prepareAdds(ctx context.Context, configs []NotificationConfig, post func(key subKey, h uint32, err error, item resolvedItem)) (addBatch, error) {
+	names := make([]string, len(configs))
+	for i, c := range configs {
+		names[i] = c.SymbolName
+	}
+	sess.prefetchHandles(ctx, names)
+	var batch addBatch
+	var fallbacks int
+	var firstFallback string
+	for _, cfg := range configs {
+		key := subKey(symbolKey(cfg.SymbolName))
+		t, abort, err := sess.resolveAdd(ctx, cfg.SymbolName)
+		if abort {
+			return addBatch{}, newError(CodeNotifAddTransportFailed, "", fmt.Errorf("the PLC answers no symbol lookup (%v)", err)) //nolint:errorlint // not a timeout to retry on
+		}
+		if err != nil {
+			post(key, 0, err, resolvedItem{})
+			continue
+		}
+		sym, handle, length, ctxMask := t.sym, t.handle, t.length, t.ctxMask
+		mode, cycleField, ctxNo := sess.inContextField(ctx, cfg.TransmissionMode, ctxMask, cfg.CycleTime)
+		if mode != cfg.TransmissionMode {
+			if fallbacks == 0 {
+				firstFallback = cfg.SymbolName
+			}
+			fallbacks++
+			sess.logger.Debug(inContextFallbackMsg, "symbol", cfg.SymbolName, "requested", cfg.TransmissionMode.String(),
+				"using", mode.String(), "cycleTime", cfg.CycleTime)
+		}
+		sess.noteInContextTask(ctx, cfg.SymbolName, ctxMask, mode, ctxNo)
+		req := notifRequest{mode: mode, cycle: cfg.CycleTime, maxDelay: cfg.MaxDelay, ctxMask: ctxNo, name: cfg.SymbolName}
+		batch.checks = append(batch.checks, req)
+		batch.todo = append(batch.todo, pendingAdd{cfg: cfg, key: key, item: resolvedItem{sym: sym, expected: sess.expectedInterval(req)}})
+		batch.requests = append(batch.requests, SumNotificationRequest{
+			Group: uint32(GroupSymbolValueByHandle), Offset: handle, Length: length,
+			TransmissionMode: mode, MaxDelay: cfg.MaxDelay, CycleTime: cycleField,
+		})
+	}
+	if fallbacks > 0 {
+		logCode(ctx, sess.logger, sess.gate.once(0, "inContextFallback", slog.LevelWarn), CodeNotifInContextFallback, nil,
+			"symbols", fallbacks, "first", firstFallback, "taskCycles", sess.taskCycles(ctx))
+	}
+	return batch, nil
+}
+
+// addTarget is a symbol's add fields, read under the cache lock.
+type addTarget struct {
+	sym            *symbol
+	handle, length uint32
+	ctxMask        uint8
+}
+
+// resolveAdd looks up one symbol for an add, asking twice when the first lookup
+// is unanswered; abort means the second went unanswered too.
+func (sess *Session) resolveAdd(ctx context.Context, name string) (addTarget, bool, error) {
+	sym, err := sess.getSymbol(ctx, name)
+	if err != nil && !isDeviceVerdict(err) && ctx.Err() == nil {
+		// A timeout says nothing about the symbol: ask once more.
+		sym, err = sess.getSymbol(ctx, name)
+		if isUnservedError(err) {
+			return addTarget{}, true, err
+		}
+	}
+	if err != nil {
+		sess.logger.Debug("error getting symbol for batch notification", "error", err, "symbol", name)
+		return addTarget{}, false, coded(CodeNotifAddRefused, "", fmt.Errorf("resolve symbol %q: %w", name, err))
+	}
+	// A reload zeroes handles under the cache lock; read them the same way.
+	sess.cache.lock.Lock()
+	handle, length, ctxMask := sym.Handle, sym.Length, sym.ContextMask
+	sess.cache.lock.Unlock()
+	if handle == 0 {
+		return addTarget{}, false, newError(CodeSymbolCacheStranded, "", fmt.Errorf("symbol %q", name))
+	}
+	return addTarget{sym: sym, handle: handle, length: length, ctxMask: ctxMask}, false, nil
 }
 
 // refusalTally sums one chunk's refused items for a single log line.

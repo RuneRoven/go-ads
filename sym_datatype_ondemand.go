@@ -125,39 +125,10 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) error {
 	c := sess.client.Load()
 	for depth := 0; len(queue) > 0 && depth < typeFetchMaxDepth; depth++ {
 		found, missing, err := c.dataTypesByName(ctx, queue)
-		sess.cache.lock.Lock()
-		if sess.epoch() != gen {
-			// A reload ran meanwhile; these answers may describe the old program.
-			sess.cache.lock.Unlock()
-			return nil
+		next, current := sess.mergeTypes(gen, found, missing)
+		if !current {
+			return nil // a reload ran meanwhile; these answers may describe the old program
 		}
-		if len(found) > 0 {
-			// Readers keep the map past the lock (writeToNode): replace it, never edit it.
-			dts := make(map[string]SymbolUploadDataType, len(sess.cache.datatypes)+len(found))
-			maps.Copy(dts, sess.cache.datatypes)
-			maps.Copy(dts, found)
-			sess.cache.datatypes = dts
-		}
-		if sess.cache.missingTypes == nil {
-			sess.cache.missingTypes = map[string]bool{}
-		}
-		for _, name := range missing {
-			sess.cache.missingTypes[name] = true
-		}
-		var next []string
-		seen := map[string]bool{}
-		for _, dt := range found {
-			if isEnumDataType(&dt) {
-				continue // enum constants are not members
-			}
-			for _, child := range dt.Children {
-				if sess.typeUnknownLocked(child.DataType) && !seen[child.DataType] {
-					seen[child.DataType] = true
-					next = append(next, child.DataType)
-				}
-			}
-		}
-		sess.cache.lock.Unlock()
 		if err != nil {
 			return coded(CodeSymbolLoadFailed, "LoadDataTypes", err)
 		}
@@ -178,6 +149,43 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) error {
 		}
 	}
 	return nil
+}
+
+// mergeTypes adds one round's answers to the cache and lists the member types
+// still unknown; not current means a reload replaced the cache meanwhile.
+func (sess *Session) mergeTypes(gen uint64, found map[string]SymbolUploadDataType, missing []string) ([]string, bool) {
+	sess.cache.lock.Lock()
+	defer sess.cache.lock.Unlock()
+	if sess.epoch() != gen {
+		return nil, false
+	}
+	if len(found) > 0 {
+		// Readers keep the map past the lock (writeToNode): replace it, never edit it.
+		dts := make(map[string]SymbolUploadDataType, len(sess.cache.datatypes)+len(found))
+		maps.Copy(dts, sess.cache.datatypes)
+		maps.Copy(dts, found)
+		sess.cache.datatypes = dts
+	}
+	if sess.cache.missingTypes == nil {
+		sess.cache.missingTypes = map[string]bool{}
+	}
+	for _, name := range missing {
+		sess.cache.missingTypes[name] = true
+	}
+	var next []string
+	seen := map[string]bool{}
+	for _, dt := range found {
+		if isEnumDataType(&dt) {
+			continue // enum constants are not members
+		}
+		for _, child := range dt.Children {
+			if sess.typeUnknownLocked(child.DataType) && !seen[child.DataType] {
+				seen[child.DataType] = true
+				next = append(next, child.DataType)
+			}
+		}
+	}
+	return next, true
 }
 
 // unknownTypesLocked lists the distinct types of syms that are neither

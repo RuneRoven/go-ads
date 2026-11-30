@@ -100,30 +100,9 @@ func identifyRemoteRaw(ctx context.Context, logger *slog.Logger, localIP net.IP,
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return RemoteIdentity{}, fmt.Errorf("identify %s: %w", host, ctxErr)
 	}
-
-	// ctx-aware resolver: net.ResolveUDPAddr ignores ctx and could block past the
-	// caller's deadline.
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	conn, err := dialIdentify(ctx, localIP, host, port)
 	if err != nil {
-		return RemoteIdentity{}, fmt.Errorf("identify %s: resolve: %w", host, err)
-	}
-	var addr *net.UDPAddr
-	for _, ip := range ips {
-		if v4 := ip.IP.To4(); v4 != nil {
-			addr = &net.UDPAddr{IP: v4, Port: port}
-			break
-		}
-	}
-	if addr == nil {
-		return RemoteIdentity{}, fmt.Errorf("identify %s: no IPv4 address (the AMS router protocol is IPv4-only)", host)
-	}
-	var laddr *net.UDPAddr
-	if localIP != nil {
-		laddr = &net.UDPAddr{IP: localIP}
-	}
-	conn, err := net.DialUDP("udp4", laddr, addr)
-	if err != nil {
-		return RemoteIdentity{}, fmt.Errorf("identify %s: dial UDP: %w", host, err)
+		return RemoteIdentity{}, err
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -164,39 +143,86 @@ func identifyRemoteRaw(ctx context.Context, logger *slog.Logger, localIP net.IP,
 		if err := conn.SetReadDeadline(time.Now().Add(window)); err != nil {
 			return RemoteIdentity{}, fmt.Errorf("identify %s: set read deadline: %w", host, err)
 		}
-		for {
-			n, err := conn.Read(respBuf)
-			if err != nil {
-				lastErr = err
-				break // window expired: retransmit
-			}
-			if n == len(respBuf) {
-				return RemoteIdentity{}, fmt.Errorf("identify %s: response of %d bytes filled the read buffer", host, n)
-			}
-			if !identifyResponseIsOurs(respBuf[:n], invokeID) {
-				logger.Debug("identify: ignoring unrelated datagram on port 48899",
-					"host", host, "bytes", n)
-				continue
-			}
-			id, err := parseIdentifyResponse(respBuf[:n], invokeID)
-			if err != nil {
-				// Ours by cookie/invokeID/service but undecodable: a real fault,
-				// not a stray, so do not keep waiting on it.
-				return RemoteIdentity{}, fmt.Errorf("identify %s: %w", host, err)
-			}
-			if attempt > 1 {
-				logger.Debug("identify succeeded after a retransmit", "host", host, "attempt", attempt)
-			}
-			logger.Debug("identified remote",
-				"host", host, "netID", id.AMS.NetIDString(),
-				"hostName", id.HostName, "twinCAT", id.Version())
-			return id, nil
+		got, err := readIdentifyAnswer(conn, respBuf, invokeID, host, logger)
+		if err != nil {
+			return RemoteIdentity{}, err
 		}
+		if !got.ok {
+			lastErr = got.readErr // window expired: retransmit
+			continue
+		}
+		if attempt > 1 {
+			logger.Debug("identify succeeded after a retransmit", "host", host, "attempt", attempt)
+		}
+		logger.Debug("identified remote",
+			"host", host, "netID", got.id.AMS.NetIDString(),
+			"hostName", got.id.HostName, "twinCAT", got.id.Version())
+		return got.id, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no response within %v", identifyTimeout)
 	}
 	return RemoteIdentity{}, fmt.Errorf("identify %s: no answer after %d attempts: %w", host, identifyAttempts, lastErr)
+}
+
+// dialIdentify resolves host to IPv4 with ctx (net.ResolveUDPAddr ignores it)
+// and opens the UDP socket, from localIP when given.
+func dialIdentify(ctx context.Context, localIP net.IP, host string, port int) (*net.UDPConn, error) {
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("identify %s: resolve: %w", host, err)
+	}
+	var addr *net.UDPAddr
+	for _, ip := range ips {
+		if v4 := ip.IP.To4(); v4 != nil {
+			addr = &net.UDPAddr{IP: v4, Port: port}
+			break
+		}
+	}
+	if addr == nil {
+		return nil, fmt.Errorf("identify %s: no IPv4 address (the AMS router protocol is IPv4-only)", host)
+	}
+	var laddr *net.UDPAddr
+	if localIP != nil {
+		laddr = &net.UDPAddr{IP: localIP}
+	}
+	conn, err := net.DialUDP("udp4", laddr, addr)
+	if err != nil {
+		return nil, fmt.Errorf("identify %s: dial UDP: %w", host, err)
+	}
+	return conn, nil
+}
+
+// identifyRead is one read window's outcome: the answer, or the read error
+// that ended the window.
+type identifyRead struct {
+	id      RemoteIdentity
+	ok      bool
+	readErr error
+}
+
+// readIdentifyAnswer reads until our answer or the read deadline, skipping
+// datagrams that are someone else's.
+func readIdentifyAnswer(conn net.Conn, buf []byte, invokeID uint32, host string, logger *slog.Logger) (identifyRead, error) {
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return identifyRead{readErr: err}, nil //nolint:nilerr // a read error ends the window, not the identify
+		}
+		if n == len(buf) {
+			return identifyRead{}, fmt.Errorf("identify %s: response of %d bytes filled the read buffer", host, n)
+		}
+		if !identifyResponseIsOurs(buf[:n], invokeID) {
+			logger.Debug("identify: ignoring unrelated datagram on port 48899", "host", host, "bytes", n)
+			continue
+		}
+		id, err := parseIdentifyResponse(buf[:n], invokeID)
+		if err != nil {
+			// Ours by cookie/invokeID/service but undecodable: a real fault, not a stray.
+			return identifyRead{}, fmt.Errorf("identify %s: %w", host, err)
+		}
+		return identifyRead{id: id, ok: true}, nil
+	}
 }
 
 // identifyResponseIsOurs checks only the identifying header fields; anything else on this

@@ -253,17 +253,8 @@ func (v SymbolView) BaseTypeName() string {
 	if name := adsTypeToString(v.BaseType); name != "" {
 		return name
 	}
-	if v.conn != nil {
-		v.conn.cache.lock.Lock()
-		dts := v.conn.cache.datatypes
-		v.conn.cache.lock.Unlock()
-		if dts != nil {
-			if dt, ok := dts[v.DataType]; ok {
-				if name := dt.DataType; name != "" {
-					return name
-				}
-			}
-		}
+	if name := v.cachedTypeName(); name != "" {
+		return name
 	}
 	if inferred := inferBaseType(v.Length, v.BaseType); inferred != "" {
 		return inferred
@@ -272,6 +263,17 @@ func (v SymbolView) BaseTypeName() string {
 	// have declined that upload, and this getter has no context for I/O.
 	v.warnUnresolvedBaseType(context.Background())
 	return ""
+}
+
+// cachedTypeName is the base name the cached datatype table gives, if any.
+func (v SymbolView) cachedTypeName() string {
+	if v.conn == nil {
+		return ""
+	}
+	v.conn.cache.lock.Lock()
+	dts := v.conn.cache.datatypes
+	v.conn.cache.lock.Unlock()
+	return dts[v.DataType].DataType
 }
 
 // warnUnresolvedBaseType reports an unresolvable base type once per symbol.
@@ -774,52 +776,45 @@ var (
 // parseTree returns a JSON-marshallable interface for the symbol subtree.
 // Internal API — public access via SymbolView.GetJSON.
 func (s *symbol) parseTree(ctx context.Context) interface{} {
-	var rData interface{}
 	if len(s.Children) == 0 {
-		switch {
-		case s.DataType == "BOOL":
-			v, err := strconv.ParseBool(s.Value)
-			if err != nil {
-				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "value", s.Value, "type", "BOOL")
-			}
-			rData = v
-		case isInSet(s.DataType, stringsList):
-			rData = s.Value
-		case isInSet(s.DataType, signedIntTypes):
-			v, err := strconv.ParseInt(s.Value, 10, 64)
-			if err != nil {
-				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "signed")
-			}
-			rData = v
-		case isInSet(s.DataType, unsignedIntTypes):
-			v, err := strconv.ParseUint(s.Value, 10, 64)
-			if err != nil {
-				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "unsigned")
-			}
-			rData = v
-		case isInSet(s.DataType, floatTypes):
-			v, err := strconv.ParseFloat(s.Value, 64)
-			if err != nil {
-				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "float")
-			}
-			rData = v
-		default:
-			// Unknown/user-defined scalar (enum alias, TIME-derived, pointer, REFERENCE TO): fall back to
-			// float64 via ParseFloat.
-			v, err := strconv.ParseFloat(s.Value, 64)
-			if err != nil {
-				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "numeric")
-			}
-			rData = v
-		}
-	} else {
-		localMap := make(map[string]interface{})
-		for _, child := range s.Children {
-			localMap[jsonKey(child.Name)] = child.parseTree(ctx)
-		}
-		rData = localMap
+		return s.scalarJSON(ctx)
 	}
-	return rData
+	localMap := make(map[string]interface{})
+	for _, child := range s.Children {
+		localMap[jsonKey(child.Name)] = child.parseTree(ctx)
+	}
+	return localMap
+}
+
+// scalarJSON is a leaf's value as a JSON scalar; one that does not convert is
+// logged and given its type's zero value.
+func (s *symbol) scalarJSON(ctx context.Context) interface{} {
+	var v interface{}
+	var err error
+	kind := "numeric"
+	switch {
+	case s.DataType == "BOOL":
+		v, err = strconv.ParseBool(s.Value)
+		kind = "BOOL"
+	case isInSet(s.DataType, stringsList):
+		return s.Value
+	case isInSet(s.DataType, signedIntTypes):
+		v, err = strconv.ParseInt(s.Value, 10, 64)
+		kind = "signed"
+	case isInSet(s.DataType, unsignedIntTypes):
+		v, err = strconv.ParseUint(s.Value, 10, 64)
+		kind = "unsigned"
+	case isInSet(s.DataType, floatTypes):
+		v, err = strconv.ParseFloat(s.Value, 64)
+		kind = "float"
+	default:
+		// Unknown/user-defined scalar (enum alias, TIME-derived, pointer, REFERENCE TO): float64.
+		v, err = strconv.ParseFloat(s.Value, 64)
+	}
+	if err != nil {
+		logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", kind)
+	}
+	return v
 }
 
 // jsonKey is a member's key in the JSON value: array indices keep literal quotes.

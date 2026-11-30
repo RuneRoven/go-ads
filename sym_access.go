@@ -169,46 +169,12 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 	if len(names) == 0 {
 		return nil, nil //nolint:nilnil // public contract: an empty request has a nil result
 	}
-
 	gen := sess.epoch()
-
-	// Resolve symbols and build SumRead requests
-	type symbolInfo struct {
-		name   string
-		symbol *symbol
-	}
-	var infos []symbolInfo
-	var requests []SumReadRequest
-	// failed collects every symbol that yields no value (resolve, per-item PLC code, cache swap,
-	// parse) into one *BatchError so a dropped name is never silent.
-	var failed []BatchItemError
-
-	sess.prefetchHandles(ctx, names)
-	for _, name := range names {
-		symbol, err := sess.getSymbol(ctx, name)
-		if err != nil {
-			sess.logger.Debug("error getting symbol for batch read", "error", err, "symbol", name)
-			failed = append(failed, BatchItemError{
-				Symbol:  name,
-				Skipped: newError(CodeSymbolNotFound, "", err),
-			})
-			continue
-		}
-		// Snapshot Handle under cache.lock: autoReload's zeroOldSymbolHandles writes it there. Length is
-		// write-once at construction.
-		sess.cache.lock.Lock()
-		group, offset := symbolSumAddress(symbol)
-		length := symbol.Length
-		sess.cache.lock.Unlock()
-		infos = append(infos, symbolInfo{name: name, symbol: symbol})
-		requests = append(requests, SumReadRequest{Group: group, Offset: offset, Length: length})
-	}
-
+	infos, requests, failed := sess.resolveBatchRead(ctx, names)
 	if len(requests) == 0 {
 		// Every name failed to resolve; the all-failed contract must not depend on where the items died.
 		return nil, newBatchError("read", len(names), 0, failed)
 	}
-
 	// The online-change counter rides along as one extra item, so a change the
 	// watch has not reported yet cannot slip into these values.
 	counter := sess.onlineChange.symHandle.Load()
@@ -229,98 +195,150 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		}
 		return nil, coded(CodeRequestRefused, "ReadMultipleSymbols", err)
 	}
-	if len(results) == len(requests) {
-		v := results[len(results)-1]
-		results = results[:len(results)-1]
-		if v.Error == ReturnCodeNoErrors && len(v.Data) == 1 {
-			if known, changed := sess.symbolVersionSeen(v.Data[0]); changed {
-				logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolVersionChanged, nil, "via", "read", "old", known, "new", v.Data[0])
-				sess.handleStaleDetection(ctx, ReturnCodeDeviceSymbolVersionInvalid)
-				if sess.versionStrategy == SymbolVersionAutoReload && retriesLeft > 0 {
-					// These values may come from handles the download gave to other
-					// variables: wait for the reload and read again.
-					if err := sess.awaitReload(ctx); err != nil {
-						return nil, err
-					}
-					return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft-1)
-				}
-			}
-		}
+	results, again, err := sess.takeBatchGuards(ctx, results, len(requests), len(infos), counter != 0, retriesLeft)
+	if err != nil {
+		return nil, err
 	}
-	if counter != 0 && len(results) == len(infos)+1 {
-		c := results[len(infos)]
-		results = results[:len(infos)]
-		if c.Error == ReturnCodeNoErrors && uint32(len(c.Data)) >= counterSize &&
-			sess.countSeen(ctx, counterValue(c.Data, counterSize), time.Now()) {
-			// Read before the check: wait for it and read again, once.
-			if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
-				return nil, err
-			}
-			if retriesLeft == 0 {
-				return nil, newError(CodeReadChangedDuringRead, "ReadMultipleSymbols", nil)
-			}
-			return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft-1)
-		}
+	if again {
+		return sess.readMultipleSymbolsRetry(ctx, names, retriesLeft-1)
 	}
-
 	// R-CACHE-009: fire online-change detection once per batch for the first stale per-item code
 	// (R-SES-011 "once per detection").
 	for _, r := range results {
-		if r.Error == ReturnCodeNoErrors {
-			continue
-		}
-		if stale, _ := detectStaleCache(r.Error); stale {
+		if stale, _ := detectStaleCache(r.Error); r.Error != ReturnCodeNoErrors && stale {
 			sess.handleStaleDetection(ctx, r.Error)
 			break
 		}
 	}
+	values, failed := sess.collectBatchRead(ctx, results, infos, failed)
+	return values, newBatchError("read", len(names), len(values), failed)
+}
 
+// batchReadItem is one resolved name of a batch read.
+type batchReadItem struct {
+	name   string
+	symbol *symbol
+}
+
+// resolveBatchRead resolves names into SumRead requests. failed collects every
+// name without a value, so a dropped name is never silent.
+func (sess *Session) resolveBatchRead(ctx context.Context, names []string) ([]batchReadItem, []SumReadRequest, []BatchItemError) {
+	var infos []batchReadItem
+	var requests []SumReadRequest
+	var failed []BatchItemError
+	sess.prefetchHandles(ctx, names)
+	for _, name := range names {
+		symbol, err := sess.getSymbol(ctx, name)
+		if err != nil {
+			sess.logger.Debug("error getting symbol for batch read", "error", err, "symbol", name)
+			failed = append(failed, BatchItemError{Symbol: name, Skipped: newError(CodeSymbolNotFound, "", err)})
+			continue
+		}
+		// Snapshot Handle under cache.lock: autoReload's zeroOldSymbolHandles writes it there. Length is
+		// write-once at construction.
+		sess.cache.lock.Lock()
+		group, offset := symbolSumAddress(symbol)
+		length := symbol.Length
+		sess.cache.lock.Unlock()
+		infos = append(infos, batchReadItem{name: name, symbol: symbol})
+		requests = append(requests, SumReadRequest{Group: group, Offset: offset, Length: length})
+	}
+	return infos, requests, failed
+}
+
+// takeBatchGuards strips the symbol-version and counter items off a batch
+// read's results; again means the values may be stale and the read repeats.
+func (sess *Session) takeBatchGuards(ctx context.Context, results []SumReadResult, requested int, items int, withCounter bool, retriesLeft int) ([]SumReadResult, bool, error) {
+	if len(results) == requested {
+		v := results[len(results)-1]
+		results = results[:len(results)-1]
+		again, err := sess.versionGuard(ctx, v, retriesLeft)
+		if again || err != nil {
+			return nil, again, err
+		}
+	}
+	if !withCounter || len(results) != items+1 {
+		return results, false, nil
+	}
+	c := results[items]
+	results = results[:items]
+	counterSize := sess.onlineChange.size.Load()
+	if !itemOK(c) || uint32(len(c.Data)) < counterSize ||
+		!sess.countSeen(ctx, counterValue(c.Data, counterSize), time.Now()) {
+		return results, false, nil
+	}
+	// Read before the check: wait for it and read again, once.
+	if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
+		return nil, false, err
+	}
+	if retriesLeft == 0 {
+		return nil, false, newError(CodeReadChangedDuringRead, "ReadMultipleSymbols", nil)
+	}
+	return nil, true, nil
+}
+
+// itemOK reports whether the PLC answered an item without a return code.
+func itemOK(r SumReadResult) bool { return r.Error == ReturnCodeNoErrors }
+
+// versionGuard reports a changed symbol version seen on a read; under
+// AutoReload the values may come from reassigned handles, so it says read again.
+func (sess *Session) versionGuard(ctx context.Context, v SumReadResult, retriesLeft int) (bool, error) {
+	if !itemOK(v) || len(v.Data) != 1 {
+		return false, nil
+	}
+	known, changed := sess.symbolVersionSeen(v.Data[0])
+	if !changed {
+		return false, nil
+	}
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolVersionChanged, nil, "via", "read", "old", known, "new", v.Data[0])
+	sess.handleStaleDetection(ctx, ReturnCodeDeviceSymbolVersionInvalid)
+	if sess.versionStrategy != SymbolVersionAutoReload || retriesLeft == 0 {
+		return false, nil
+	}
+	if err := sess.awaitReload(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// collectBatchRead parses each result into the live cache entry; a result
+// without a value, and a name without a result, goes to failed.
+func (sess *Session) collectBatchRead(ctx context.Context, results []SumReadResult, infos []batchReadItem, failed []BatchItemError) (map[string]string, []BatchItemError) {
 	values := make(map[string]string, len(results))
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
-
-	for i, result := range results {
-		if i >= len(infos) {
-			// More results than requests: the response cannot be attributed to
-			// symbols, so stop rather than guess.
-			break
-		}
+	// More results than requests cannot be attributed to symbols: stop rather than guess.
+	for i, result := range results[:min(len(results), len(infos))] {
+		name := infos[i].name
 		if result.Error != ReturnCodeNoErrors {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeReadItemFailed, result.Error, "symbol", infos[i].name)
-			failed = append(failed, BatchItemError{Symbol: infos[i].name, Error: result.Error})
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeReadItemFailed, result.Error, "symbol", name)
+			failed = append(failed, BatchItemError{Symbol: name, Error: result.Error})
 			continue
 		}
 		// Re-resolve via cache.symbols: infos[i].symbol may be stranded by a cache swap during the
 		// SumRead; parse and Value must hit the live entry or ReadFromSymbol returns "".
-		live := sess.cache.symbols[symbolKey(infos[i].name)]
+		live := sess.cache.symbols[symbolKey(name)]
 		if live == nil {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "symbol", infos[i].name)
-			failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeSymbolCacheStranded, "", nil)})
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "symbol", name)
+			failed = append(failed, BatchItemError{Symbol: name, Skipped: newError(CodeSymbolCacheStranded, "", nil)})
 			continue
 		}
 		value, err := live.parse(ctx, result.Data, 0, sess.cache.datatypes)
 		if err != nil {
-			sess.logger.Debug("error parsing symbol in batch read", "error", err, "symbol", infos[i].name)
-			failed = append(failed, BatchItemError{
-				Symbol:  infos[i].name,
-				Skipped: newError(CodeValueUnparsable, "", err),
-			})
+			sess.logger.Debug("error parsing symbol in batch read", "error", err, "symbol", name)
+			failed = append(failed, BatchItemError{Symbol: name, Skipped: newError(CodeValueUnparsable, "", err)})
 			continue
 		}
-		now := time.Now()
-		live.LastUpdateTime = now
+		live.LastUpdateTime = time.Now()
 		live.Value = value
-		values[infos[i].name] = value
+		values[name] = value
 	}
-
-	// Fewer results than requests: the tail has no verdict at all, which is
-	// still a dropped name from the caller's side.
+	// Fewer results than requests: the tail has no verdict, still a dropped name for the caller.
 	for i := len(results); i < len(infos); i++ {
 		logCode(ctx, sess.logger, slog.LevelWarn, CodeReadNoResult, nil, "symbol", infos[i].name)
 		failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeReadNoResult, "", nil)})
 	}
-
-	return values, newBatchError("read", len(names), len(values), failed)
+	return values, failed
 }
 
 // WriteMultipleSymbols writes several symbols in one round-trip into a name to code map. NoErrors

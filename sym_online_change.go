@@ -337,6 +337,62 @@ func (sess *Session) checkSymbols(ctx context.Context, useTable bool) ([]string,
 	return sess.checkSymbolsInUse(ctx, inUse, oldTypes, fullTable && useTable)
 }
 
+// recheck is what the PLC says now about the symbols in use and their types.
+type recheck struct {
+	fresh   map[string]*symbol
+	removed map[string]bool
+	types   map[string]SymbolUploadDataType
+}
+
+// recheckByTable downloads the whole table; afterwards the cache already
+// describes the new program, and only subscriptions need attention.
+func (sess *Session) recheckByTable(ctx context.Context, names []string) (recheck, error) {
+	if err := sess.LoadSymbols(ctx); err != nil {
+		return recheck{}, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
+	}
+	fresh := make(map[string]*symbol, len(names))
+	removed := map[string]bool{}
+	sess.cache.lock.Lock()
+	defer sess.cache.lock.Unlock()
+	for _, n := range names {
+		if s := sess.cache.symbols[symbolKey(n)]; s != nil {
+			fresh[symbolKey(n)] = s
+		} else {
+			removed[symbolKey(n)] = true
+		}
+	}
+	return recheck{fresh: fresh, removed: removed, types: sess.cache.datatypes}, nil
+}
+
+// recheckByName asks the PLC for each name and each old type again.
+func (sess *Session) recheckByName(ctx context.Context, names []string, oldTypes map[string]SymbolUploadDataType) (recheck, error) {
+	results, err := sess.client.Load().infoByName(ctx, names)
+	if err != nil {
+		return recheck{}, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
+	}
+	fresh := make(map[string]*symbol, len(names))
+	removed := map[string]bool{}
+	for i, r := range results {
+		switch {
+		case r.err == nil:
+			fresh[symbolKey(names[i])] = r.sym
+		case errors.Is(r.err, ReturnCodeDeviceSymbolNoFound):
+			removed[symbolKey(names[i])] = true
+		default:
+			return recheck{}, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", fmt.Errorf("re-reading %s: %w", names[i], r.err))
+		}
+	}
+	typeNames := make([]string, 0, len(oldTypes))
+	for n := range oldTypes {
+		typeNames = append(typeNames, n)
+	}
+	found, _, err := sess.client.Load().dataTypesByName(ctx, typeNames)
+	if err != nil {
+		return recheck{}, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
+	}
+	return recheck{fresh: fresh, removed: removed, types: found}, nil
+}
+
 // checkSymbolsInUse is checkSymbols over a list taken earlier, for a caller
 // that must drop the handles before the PLC can be asked.
 func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse, oldTypes map[string]SymbolUploadDataType, fullTable bool) ([]string, error) {
@@ -348,50 +404,17 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 		names[i] = u.name
 	}
 
-	fresh := make(map[string]*symbol, len(inUse))
-	var freshTypes map[string]SymbolUploadDataType
-	removed := map[string]bool{}
+	var now recheck
+	var err error
 	if fullTable {
-		// The table download is one bulk transfer; afterwards the cache already
-		// describes the new program, and only subscriptions need attention.
-		if err := sess.LoadSymbols(ctx); err != nil {
-			return nil, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
-		}
-		sess.cache.lock.Lock()
-		for _, n := range names {
-			if s := sess.cache.symbols[symbolKey(n)]; s != nil {
-				fresh[symbolKey(n)] = s
-			} else {
-				removed[symbolKey(n)] = true
-			}
-		}
-		freshTypes = sess.cache.datatypes
-		sess.cache.lock.Unlock()
+		now, err = sess.recheckByTable(ctx, names)
 	} else {
-		results, err := sess.client.Load().infoByName(ctx, names)
-		if err != nil {
-			return nil, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
-		}
-		for i, r := range results {
-			switch {
-			case r.err == nil:
-				fresh[symbolKey(names[i])] = r.sym
-			case errors.Is(r.err, ReturnCodeDeviceSymbolNoFound):
-				removed[symbolKey(names[i])] = true
-			default:
-				return nil, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", fmt.Errorf("re-reading %s: %w", names[i], r.err))
-			}
-		}
-		typeNames := make([]string, 0, len(oldTypes))
-		for n := range oldTypes {
-			typeNames = append(typeNames, n)
-		}
-		found, _, err := sess.client.Load().dataTypesByName(ctx, typeNames)
-		if err != nil {
-			return nil, coded(CodeSymbolLoadFailed, "checkSymbolsInUse", err)
-		}
-		freshTypes = found
+		now, err = sess.recheckByName(ctx, names, oldTypes)
 	}
+	if err != nil {
+		return nil, err
+	}
+	fresh, removed, freshTypes := now.fresh, now.removed, now.types
 
 	changedTypes := map[string]bool{}
 	for n, dt := range oldTypes {

@@ -301,6 +301,39 @@ func symbolLookupError(name string, err error) error {
 	return newError(CodeSymbolNotFound, "", fmt.Errorf("symbol %q: %w", name, err))
 }
 
+// attachHandle gets the PLC handle for a cached symbol that has none, unless a
+// reload replaced the entry or another goroutine got there first.
+func (sess *Session) attachHandle(ctx context.Context, symbolName string, localSymbol *symbol) error {
+	if err := sess.requireClient(); err != nil {
+		return err
+	}
+	// Network I/O must happen outside the lock to avoid deadlock
+	// with handleNotification which also acquires cache.lock.
+	handle, err := sess.client.Load().GetHandleByName(ctx, symbolName)
+	if err != nil {
+		return err
+	}
+	sess.cache.lock.Lock()
+	// Re-check: a reload can swap sess.cache.symbols mid-flight, stranding localSymbol;
+	// writing the handle there would leak it and leave the live entry with Handle=0.
+	currentEntry, stillInMap := sess.cache.symbols[symbolKey(symbolName)]
+	swapped := !stillInMap || currentEntry != localSymbol
+	switch {
+	case swapped:
+		sess.cache.lock.Unlock()
+		sess.releaseSymbolHandle(ctx, symbolName, handle)
+		return newError(CodeSymbolCacheStranded, "", fmt.Errorf("cache reloaded while getting the handle of %q; retry", symbolName))
+	case localSymbol.Handle != 0:
+		// Another goroutine set the handle while we were waiting — release ours.
+		sess.cache.lock.Unlock()
+		sess.releaseSymbolHandle(ctx, symbolName, handle)
+	default:
+		localSymbol.Handle = handle
+		sess.cache.lock.Unlock()
+	}
+	return nil
+}
+
 // getSymbol returns the internal *symbol, acquiring its handle if it has none.
 // External callers use GetSymbol.
 func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol, error) {
@@ -311,32 +344,8 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 
 	if ok {
 		if needHandle {
-			if err := sess.requireClient(); err != nil {
+			if err := sess.attachHandle(ctx, symbolName, localSymbol); err != nil {
 				return nil, err
-			}
-			// Network I/O must happen outside the lock to avoid deadlock
-			// with handleNotification which also acquires cache.lock.
-			handle, err := sess.client.Load().GetHandleByName(ctx, symbolName)
-			if err != nil {
-				return nil, err
-			}
-			sess.cache.lock.Lock()
-			// Re-check: a reload can swap sess.cache.symbols mid-flight, stranding localSymbol;
-			// writing the handle there would leak it and leave the live entry with Handle=0.
-			currentEntry, stillInMap := sess.cache.symbols[symbolKey(symbolName)]
-			swapped := !stillInMap || currentEntry != localSymbol
-			switch {
-			case swapped:
-				sess.cache.lock.Unlock()
-				sess.releaseSymbolHandle(ctx, symbolName, handle)
-				return nil, newError(CodeSymbolCacheStranded, "", fmt.Errorf("cache reloaded while getting the handle of %q; retry", symbolName))
-			case localSymbol.Handle != 0:
-				// Another goroutine set the handle while we were waiting — release ours.
-				sess.cache.lock.Unlock()
-				sess.releaseSymbolHandle(ctx, symbolName, handle)
-			default:
-				localSymbol.Handle = handle
-				sess.cache.lock.Unlock()
 			}
 		}
 		sess.logSymbolGot(ctx, localSymbol)

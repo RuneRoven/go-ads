@@ -83,45 +83,61 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 		return
 	}
 	sess.warnOverloadingCombinations(ctx, reqs, first)
-	var slow, repeat, ignored, unbuffered []notifRequest
+	sess.reportCycles(ctx, classifyCycles(reqs, first, task), first, task)
+}
+
+// cycleFindings are the requests each cycle check flags.
+type cycleFindings struct {
+	slow, repeat, ignored, unbuffered []notifRequest
+}
+
+// classifyCycles sorts requests by the check they fail: below the first task,
+// oversampling the writer, ignored in context, or unbuffered on a fast task.
+func classifyCycles(reqs []notifRequest, first plcTask, task func(int) plcTask) cycleFindings {
+	var f cycleFindings
 	for _, r := range reqs {
 		if first.cycle < subMsTask && dropsWithoutMaxDelay(r) {
-			unbuffered = append(unbuffered, r)
+			f.unbuffered = append(f.unbuffered, r)
 		}
 		switch {
 		case isStandardMode(r.mode) && r.cycle > 0 && r.cycle < first.cycle:
-			slow = append(slow, r)
+			f.slow = append(f.slow, r)
 		case isInContextMode(r.mode) && r.ctxMask != 0:
 			if owner := task(int(r.ctxMask) + 1); owner.cycle > 0 && r.cycle > owner.cycle {
-				ignored = append(ignored, r)
+				f.ignored = append(f.ignored, r)
 			}
 		default:
 		}
 		if r.mode == TransModeServerCycle && r.ctxMask != 0 {
 			sampled := max(r.cycle, first.cycle)
 			if owner := task(int(r.ctxMask) + 1); owner.cycle > 0 && sampled < owner.cycle {
-				repeat = append(repeat, r)
+				f.repeat = append(f.repeat, r)
 			}
 		}
 	}
-	if len(slow) > 0 && sess.warnOncePerConnection("slow") {
-		r := fastest(slow)
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleBelowFirstTask, nil, "requested", r.cycle, "firstTask", first.name, "firstTaskCycle", first.cycle, "symbol", r.name, "affectedSubscriptions", len(slow))
+	return f
+}
+
+// reportCycles warns once per connection for each check that flagged a request.
+func (sess *Session) reportCycles(ctx context.Context, f cycleFindings, first plcTask, task func(int) plcTask) {
+	if len(f.slow) > 0 && sess.warnOncePerConnection("slow") {
+		r := fastest(f.slow)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleBelowFirstTask, nil, "requested", r.cycle, "firstTask", first.name, "firstTaskCycle", first.cycle, "symbol", r.name, "affectedSubscriptions", len(f.slow))
 	}
-	if len(repeat) > 0 && sess.warnOncePerConnection("repeat") {
-		r := fastest(repeat)
+	if len(f.repeat) > 0 && sess.warnOncePerConnection("repeat") {
+		r := fastest(f.repeat)
 		owner := task(int(r.ctxMask) + 1)
 		sampled := max(r.cycle, first.cycle)
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleOversampled, nil, "requested", r.cycle, "sampledEvery", sampled, "writtenBy", owner.name, "writtenEvery", owner.cycle, "samplesPerValue", fmt.Sprintf("%.0f", float64(owner.cycle)/float64(sampled)), "symbol", r.name, "affectedSubscriptions", len(repeat))
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleOversampled, nil, "requested", r.cycle, "sampledEvery", sampled, "writtenBy", owner.name, "writtenEvery", owner.cycle, "samplesPerValue", fmt.Sprintf("%.0f", float64(owner.cycle)/float64(sampled)), "symbol", r.name, "affectedSubscriptions", len(f.repeat))
 	}
-	if len(unbuffered) > 0 && sess.warnOncePerConnection("unbuffered") {
-		r := unbuffered[0]
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifRiskFastFirstTask, nil, "firstTask", first.name, "firstTaskCycle", first.cycle, "cycleTime", r.cycle, "symbol", r.name, "affectedSubscriptions", len(unbuffered))
+	if len(f.unbuffered) > 0 && sess.warnOncePerConnection("unbuffered") {
+		r := f.unbuffered[0]
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifRiskFastFirstTask, nil, "firstTask", first.name, "firstTaskCycle", first.cycle, "cycleTime", r.cycle, "symbol", r.name, "affectedSubscriptions", len(f.unbuffered))
 	}
-	if len(ignored) > 0 && sess.warnOncePerConnection("ignored") {
-		r := ignored[0]
+	if len(f.ignored) > 0 && sess.warnOncePerConnection("ignored") {
+		r := f.ignored[0]
 		owner := task(int(r.ctxMask) + 1)
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleIgnoredInContext, nil, "requested", r.cycle, "deliveredEvery", owner.cycle, "owningTask", owner.name, "symbol", r.name, "affectedSubscriptions", len(ignored))
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleIgnoredInContext, nil, "requested", r.cycle, "deliveredEvery", owner.cycle, "owningTask", owner.name, "symbol", r.name, "affectedSubscriptions", len(f.ignored))
 	}
 }
 

@@ -83,18 +83,9 @@ func addRemoteRouteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP
 	if port <= 0 {
 		port = routePort
 	}
-	addr, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", remoteHost, port))
+	conn, err := dialRoute(localIP, remoteHost, port)
 	if err != nil {
-		return fmt.Errorf("failed to resolve remote host: %w", err)
-	}
-
-	var laddr *net.UDPAddr
-	if localIP != nil {
-		laddr = &net.UDPAddr{IP: localIP}
-	}
-	conn, err := net.DialUDP("udp4", laddr, addr)
-	if err != nil {
-		return fmt.Errorf("failed to dial UDP: %w", err)
+		return err
 	}
 	defer func() { _ = conn.Close() }()
 
@@ -105,8 +96,6 @@ func addRemoteRouteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP
 		return fmt.Errorf("generate invokeID: %w", randErr)
 	}
 	invokeID := binary.LittleEndian.Uint32(invokeIDBuf[:])
-
-	// Build the route request packet
 	packet := buildRoutePacket(localNetID, routeName, computerName, username, password, invokeID)
 
 	// Retransmit like identify: one dropped UDP datagram must not abort Connect.
@@ -129,43 +118,78 @@ func addRemoteRouteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP
 		if err := conn.SetReadDeadline(time.Now().Add(window)); err != nil {
 			return fmt.Errorf("failed to set read deadline: %w", err)
 		}
-		for {
-			n, rerr := conn.Read(respBuf)
-			if rerr != nil {
-				lastErr = rerr
-				if !errors.Is(rerr, os.ErrDeadlineExceeded) {
-					// Not a timeout: ICMP port-unreachable surfaces as an immediate error;
-					// retransmitting would burn all attempts and misreport it as a timeout.
-					return fmt.Errorf("route registration: %w", rerr)
-				}
-				break // window expired: retransmit
-			}
-			if n == len(respBuf) {
-				return fmt.Errorf("route response of %d bytes filled the read buffer", n)
-			}
-			if !routeResponseIsOurs(respBuf[:n], invokeID) {
-				// Not our answer (e.g. a late duplicate): keep reading inside the window.
-				logger.Debug("route registration: ignoring a datagram that is not our answer",
-					"bytes", n)
-				continue
-			}
-			perr := parseRouteResponse(ctx, logger, respBuf[:n], invokeID)
-			if perr == nil {
-				if attempt > 1 {
-					logCode(ctx, logger, slog.LevelInfo, CodeRouteRegistered, nil, "attempts", attempt)
-				}
-				return nil
-			}
+		got, err := readRouteAnswer(ctx, conn, respBuf, invokeID, logger)
+		if err != nil {
 			// Ours and refused: no retransmit, it cannot change the verdict and
 			// would resend the password.
-			return perr
+			return err
 		}
+		if !got.answered {
+			lastErr = got.readErr // window expired: retransmit
+			continue
+		}
+		if attempt > 1 {
+			logCode(ctx, logger, slog.LevelInfo, CodeRouteRegistered, nil, "attempts", attempt)
+		}
+		return nil
 	}
 	if lastErr == nil {
 		return fmt.Errorf("no answer in %v over %d attempts", routeRegisterTotalBudget, routeRegisterAttempts)
 	}
 	return fmt.Errorf("no usable answer in %v over %d attempts: %w",
 		routeRegisterTotalBudget, routeRegisterAttempts, lastErr)
+}
+
+// dialRoute opens the UDP socket to the PLC's router, from localIP when given.
+func dialRoute(localIP net.IP, remoteHost string, port int) (*net.UDPConn, error) {
+	addr, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", remoteHost, port))
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve remote host: %w", err)
+	}
+	var laddr *net.UDPAddr
+	if localIP != nil {
+		laddr = &net.UDPAddr{IP: localIP}
+	}
+	conn, err := net.DialUDP("udp4", laddr, addr)
+	if err != nil {
+		return nil, fmt.Errorf("failed to dial UDP: %w", err)
+	}
+	return conn, nil
+}
+
+// routeRead is one read window's outcome: answered, or the read error that
+// ended the window.
+type routeRead struct {
+	answered bool
+	readErr  error
+}
+
+// readRouteAnswer reads until our answer or the read deadline, skipping
+// datagrams that are not ours. The error is a refusal or a fault.
+func readRouteAnswer(ctx context.Context, conn net.Conn, buf []byte, invokeID uint32, logger *slog.Logger) (routeRead, error) {
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
+				// Not a timeout: ICMP port-unreachable surfaces as an immediate error;
+				// retransmitting would burn all attempts and misreport it as a timeout.
+				return routeRead{}, fmt.Errorf("route registration: %w", err)
+			}
+			return routeRead{readErr: err}, nil
+		}
+		if n == len(buf) {
+			return routeRead{}, fmt.Errorf("route response of %d bytes filled the read buffer", n)
+		}
+		if !routeResponseIsOurs(buf[:n], invokeID) {
+			// Not our answer (e.g. a late duplicate): keep reading inside the window.
+			logger.Debug("route registration: ignoring a datagram that is not our answer", "bytes", n)
+			continue
+		}
+		if err := parseRouteResponse(ctx, logger, buf[:n], invokeID); err != nil {
+			return routeRead{}, err
+		}
+		return routeRead{answered: true}, nil
+	}
 }
 
 const (

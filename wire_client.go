@@ -499,62 +499,10 @@ func (c *Client) closePeerConns() {
 // primary connection fires a drop; losing an inbound one does not (the PLC re-dials).
 func (c *Client) readFrames(conn net.Conn, primary bool) {
 	reader := bufio.NewReader(conn)
-	const maxAMSPacket = 4 * 1024 * 1024
-	var hdrBytes [6]byte
-	for {
-		select {
-		case <-c.ctx.Done():
-			return
-		default:
-		}
-		if _, err := io.ReadFull(reader, hdrBytes[:]); err != nil {
-			select {
-			case <-c.ctx.Done():
-				return
-			default:
-			}
-			if !primary {
-				c.logger.Debug("inbound PLC connection closed", "error", err)
-				return
-			}
-			c.logDropVerdict(err)
-			c.callOnDrop()
-			return
-		}
-		var tcpHeader amsTCPHeader
-		if err := binary.Read(bytes.NewReader(hdrBytes[:]), binary.LittleEndian, &tcpHeader); err != nil {
-			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameStreamCorrupt, err, "primary", primary)
-			if primary {
-				c.callOnDrop()
-			}
-			return
-		}
-		if tcpHeader.Length > maxAMSPacket {
-			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameStreamCorrupt, nil,
-				"length", tcpHeader.Length, "primary", primary)
-			if primary {
-				c.callOnDrop()
-			}
-			return
-		}
-		data := make([]byte, tcpHeader.Length)
-		select {
-		case <-c.ctx.Done():
-			return
-		default:
-		}
-		if _, err := io.ReadFull(reader, data); err != nil {
-			select {
-			case <-c.ctx.Done():
-				return
-			default:
-			}
-			if !primary {
-				c.logger.Debug("inbound PLC connection failed mid-frame", "error", err)
-				return
-			}
-			logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err)
-			c.callOnDrop()
+	hdr := make([]byte, 6)
+	for !c.closing() {
+		data, system, ok := c.readFrame(reader, hdr, primary)
+		if !ok {
 			return
 		}
 		// A full frame arrived; counted here, the only decode loop for both sockets.
@@ -563,32 +511,93 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 		} else {
 			c.framesPeer.Add(1)
 		}
-		switch {
-		case tcpHeader.System > 0:
-			select {
-			case c.tx.systemResponse <- data:
-			case <-c.ctx.Done():
-				return
-			}
-		case c.tx.notifQueue != nil && isNotificationFrame(data):
-			select {
-			case c.tx.notifQueue <- data:
-			case <-c.ctx.Done():
-				return
-			default:
-				c.queueOverflow(CodeQueueNotifOverflow,
-					"queue_size", notifQueueSize)
-			}
-		default:
-			select {
-			case c.tx.recvQueue <- data:
-			case <-c.ctx.Done():
-				return
-			default:
-				c.queueOverflow(CodeQueueRecvOverflow,
-					"queue_size", recvQueueSize, "workers", recvWorkerCount)
-			}
+		if !c.routeFrame(data, system) {
+			return
 		}
+	}
+}
+
+// maxAMSPacket bounds a frame's declared length; more means the stream is corrupt.
+const maxAMSPacket = 4 * 1024 * 1024
+
+// readFrame reads one AMS/TCP frame (hdr is scratch); system marks a router answer.
+// Not ok ends the connection's reader, after a drop for the primary one.
+func (c *Client) readFrame(reader *bufio.Reader, hdr []byte, primary bool) ([]byte, bool, bool) {
+	if _, err := io.ReadFull(reader, hdr); err != nil {
+		switch {
+		case c.closing():
+		case !primary:
+			c.logger.Debug("inbound PLC connection closed", "error", err)
+		default:
+			c.logDropVerdict(err)
+			c.callOnDrop()
+		}
+		return nil, false, false
+	}
+	var tcpHeader amsTCPHeader
+	err := binary.Read(bytes.NewReader(hdr), binary.LittleEndian, &tcpHeader)
+	if err != nil || tcpHeader.Length > maxAMSPacket {
+		logCode(c.ctx, c.logger, slog.LevelError, CodeFrameStreamCorrupt, err, "length", tcpHeader.Length, "primary", primary)
+		if primary {
+			c.callOnDrop()
+		}
+		return nil, false, false
+	}
+	data := make([]byte, tcpHeader.Length)
+	if c.closing() {
+		return nil, false, false
+	}
+	if _, err := io.ReadFull(reader, data); err != nil {
+		switch {
+		case c.closing():
+		case !primary:
+			c.logger.Debug("inbound PLC connection failed mid-frame", "error", err)
+		default:
+			logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err)
+			c.callOnDrop()
+		}
+		return nil, false, false
+	}
+	return data, tcpHeader.System > 0, true
+}
+
+// routeFrame queues a frame for its worker; a full notification or receive
+// queue drops it with a report. False means the Client is closing.
+func (c *Client) routeFrame(data []byte, system bool) bool {
+	switch {
+	case system:
+		select {
+		case c.tx.systemResponse <- data:
+		case <-c.ctx.Done():
+			return false
+		}
+	case c.tx.notifQueue != nil && isNotificationFrame(data):
+		select {
+		case c.tx.notifQueue <- data:
+		case <-c.ctx.Done():
+			return false
+		default:
+			c.queueOverflow(CodeQueueNotifOverflow, "queue_size", notifQueueSize)
+		}
+	default:
+		select {
+		case c.tx.recvQueue <- data:
+		case <-c.ctx.Done():
+			return false
+		default:
+			c.queueOverflow(CodeQueueRecvOverflow, "queue_size", recvQueueSize, "workers", recvWorkerCount)
+		}
+	}
+	return true
+}
+
+// closing reports whether the Client is being torn down.
+func (c *Client) closing() bool {
+	select {
+	case <-c.ctx.Done():
+		return true
+	default:
+		return false
 	}
 }
 

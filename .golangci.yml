@@ -69,9 +69,6 @@ linters:
     # Renames 250 exported ReturnCode* error values and 3 error types to the
     # ErrXxx / XxxError form: every caller that names one stops compiling.
     - errname
-    # Splitting the functions over the limit is the next step.
-    - gocognit
-    - nestif
 
   exclusions:
     presets:
@@ -79,6 +76,9 @@ linters:
       - common-false-positives
     rules:
       - linters: [errcheck, forbidigo, wrapcheck]
+        path: _test\.go$
+      # A test reads top to bottom as one scenario; splitting it hides the story.
+      - linters: [gocognit, nestif]
         path: _test\.go$
       # Tests call Close and helpers without a ctx on purpose.
       - linters: [contextcheck]

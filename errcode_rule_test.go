@@ -35,8 +35,12 @@ var detailFuncs = map[string]Code{
 	"decodeNotification":    CodeNotifDecodeFailed,
 	"identifyRemoteRaw":     CodeTargetDiscoveryFailed, // codes every return in its wrapper
 	"parseIdentifyResponse": CodeTargetDiscoveryFailed,
+	"dialIdentify":          CodeTargetDiscoveryFailed,
+	"readIdentifyAnswer":    CodeTargetDiscoveryFailed,
 	"addRemoteRouteFrom":    CodeRouteRegisterFailed, // codes every return in its wrapper
 	"parseRouteResponse":    CodeRouteRegisterFailed,
+	"dialRoute":             CodeRouteRegisterFailed,
+	"readRouteAnswer":       CodeRouteRegisterFailed,
 }
 
 func bareErrors(t *testing.T) []string {

@@ -453,8 +453,6 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 			return lerr
 		}
 	}
-
-	var err error
 	if local {
 		// Keep a caller-supplied NetID: a usermode runtime on this host has its own
 		// NetID behind the local router, distinct from the system's 127.0.0.1.1.1.
@@ -481,61 +479,76 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	// Aggressive keepalive (Idle 3s, Interval 2s, Count 5) declares a dead connection after ~13s,
 	// so cable unplugs trigger reconnect; TCP-level, so slow notification data is unaffected.
 	configureKeepAlive(tcpConn)
-	// Log TCP socket (transport-level only — ADS route validation happens on first ADS command)
 	logCode(ctx, sess.logger, slog.LevelInfo, CodeTCPConnected, nil, "local", tcpConn.LocalAddr().String(),
 		"remote", tcpConn.RemoteAddr().String())
-
-	// Auto-derive source AMS NetID from local IP if source NetID is all zeros.
-	sess.sourceMu.Lock()
-	if sess.source.NetID == [6]byte{} {
-		localAddr, ok := tcpConn.LocalAddr().(*net.TCPAddr)
-		if !ok {
-			sess.sourceMu.Unlock()
-			_ = tcpConn.Close() // nothing else holds it yet
-			return newError(CodeInternalInvariant, "", fmt.Errorf("local address type %T", tcpConn.LocalAddr()))
-		}
-		ip := localAddr.IP.To4()
-		if ip != nil {
-			// With callbackIP (WithHostIP) set, derive the source NetID from it so AMS headers match
-			// the PLC's registered route; on multi-homed hosts the TCP source IP can differ.
-			if sess.callbackIP != "" {
-				if cbIP := net.ParseIP(sess.callbackIP).To4(); cbIP != nil {
-					ip = cbIP
-				}
-			}
-			sess.source.NetID = [6]byte{ip[0], ip[1], ip[2], ip[3], 1, 1}
-			logCode(ctx, sess.logger, slog.LevelInfo, CodeSourceNetIDDerived, nil, "netid", sess.source.NetIDString())
-		}
-
-		// NAT/Docker detection: compare TCP and UDP source IPs
-		if sess.callbackIP == "" && ip != nil {
-			dialer := net.Dialer{Timeout: 2 * time.Second}
-			udpConn, udpErr := dialer.DialContext(ctx, "udp4", net.JoinHostPort(sess.ip, strconv.Itoa(sess.effectiveRouterPort())))
-			if udpErr == nil {
-				udpAddr, ok := udpConn.LocalAddr().(*net.UDPAddr)
-				_ = udpConn.Close() // only its local address was wanted
-				if ok {
-					udpIP := udpAddr.IP.To4()
-					if udpIP != nil && !ip.Equal(udpIP) {
-						logCode(ctx, sess.logger, slog.LevelWarn, CodeRouteSourceIPMismatch, nil, "tcpIP", ip.String(), "udpIP", udpIP.String())
-					}
-				}
-			}
-		}
+	if err := sess.deriveSource(ctx, tcpConn); err != nil {
+		_ = tcpConn.Close() // nothing else holds it yet
+		return err
 	}
-	sess.sourceMu.Unlock()
+	sess.logAddressing(ctx)
+	sess.publishWiredClient(tcpConn)
+	sess.bindKnownPeer(ctx)
+	if local {
+		return sess.localHandshake(ctx)
+	}
+	return nil
+}
 
-	// Snapshot for the three log lines below, taken under the lock guarding the field
-	// (see sourceAddr): a rival Reconnect's localHandshake may be writing it.
-	sourceAddr := sess.sourceAddr()
+// deriveSource sets an all-zero source NetID from the local IP (or WithHostIP's)
+// and warns when TCP and UDP leave from different IPs (NAT, Docker, VPN).
+func (sess *Session) deriveSource(ctx context.Context, tcpConn net.Conn) error {
+	sess.sourceMu.Lock()
+	defer sess.sourceMu.Unlock()
+	if sess.source.NetID != [6]byte{} {
+		return nil
+	}
+	localAddr, ok := tcpConn.LocalAddr().(*net.TCPAddr)
+	if !ok {
+		return newError(CodeInternalInvariant, "", fmt.Errorf("local address type %T", tcpConn.LocalAddr()))
+	}
+	ip := localAddr.IP.To4()
+	if ip == nil {
+		return nil
+	}
+	// With callbackIP (WithHostIP) set, derive the source NetID from it so AMS headers match
+	// the PLC's registered route; on multi-homed hosts the TCP source IP can differ.
+	if cbIP := net.ParseIP(sess.callbackIP).To4(); cbIP != nil {
+		ip = cbIP
+	}
+	sess.source.NetID = [6]byte{ip[0], ip[1], ip[2], ip[3], 1, 1}
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSourceNetIDDerived, nil, "netid", sess.source.NetIDString())
+	if sess.callbackIP == "" {
+		sess.checkSourceIPs(ctx, ip)
+	}
+	return nil
+}
+
+// checkSourceIPs warns when the UDP route answers would leave from another IP
+// than the TCP connection, which the PLC's route then does not match.
+func (sess *Session) checkSourceIPs(ctx context.Context, tcpIP net.IP) {
+	dialer := net.Dialer{Timeout: 2 * time.Second}
+	udpConn, err := dialer.DialContext(ctx, "udp4", net.JoinHostPort(sess.ip, strconv.Itoa(sess.effectiveRouterPort())))
+	if err != nil {
+		return
+	}
+	udpAddr, ok := udpConn.LocalAddr().(*net.UDPAddr)
+	_ = udpConn.Close() // only its local address was wanted
+	if !ok {
+		return
+	}
+	if udpIP := udpAddr.IP.To4(); udpIP != nil && !tcpIP.Equal(udpIP) {
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeRouteSourceIPMismatch, nil, "tcpIP", tcpIP.String(), "udpIP", udpIP.String())
+	}
+}
+
+// logAddressing logs the AMS addresses the session uses, which may differ from
+// the TCP ones. In a container the PLC routes to the post-NAT UDP source IP.
+func (sess *Session) logAddressing(ctx context.Context) {
+	sourceAddr := sess.sourceAddr() // under its lock: a rival localHandshake may write it
 	sourceIP := sourceAddr.NetID
-	// Log container detection — auto-derived NetID works in containers because
-	// the PLC stores the UDP source IP (post-NAT) for routes, not the computerName tag.
 	if sess.callbackIP == "" && isRunningInContainer() {
 		logCode(ctx, sess.logger, slog.LevelInfo, CodeSourceContainerNetID, nil, "netidIP", fmt.Sprintf("%d.%d.%d.%d", sourceIP[0], sourceIP[1], sourceIP[2], sourceIP[3]))
 	}
-
-	// Log ADS-level addressing (what matters for AMS routing, may differ from TCP)
 	routeHostIP := sess.callbackIP
 	if routeHostIP == "" {
 		routeHostIP = fmt.Sprintf("%d.%d.%d.%d (from NetID, PLC will use UDP source IP)", sourceIP[0], sourceIP[1], sourceIP[2], sourceIP[3])
@@ -543,120 +556,42 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	logCode(ctx, sess.logger, slog.LevelInfo, CodeSessionAddressing, nil, "sourceNetID", sourceAddr.NetIDString(),
 		"routeHostIP", routeHostIP,
 		"target", sess.target.String())
+}
 
-	sess.publishWiredClient(tcpConn)
-	// For a device known to answer on a connection it opens, bind before probing: otherwise every
-	// session pays the probe timeout and activation budget (~18s vs ~18ms) and registers needlessly.
-	if !sess.peerFallbackDisabled && isKnownPeerRouteHost(sess.peerRouteCacheKey()) {
-		if err := sess.startPeerListener(); err != nil { //nolint:contextcheck // the peer listener outlives this call; it ends with the session
-			// Warn: a port conflict an operator must resolve (usually a local TwinCAT router
-			// owning 48898); it must not be swallowed.
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "host", sess.ip)
-		} else {
-			logCode(ctx, sess.logger, slog.LevelInfo, CodeRoutePeerListenFirst, nil, "host", sess.ip)
-		}
+// bindKnownPeer listens before probing a device known to answer on its own
+// connection; otherwise each session pays ~18 s of probe and activation.
+func (sess *Session) bindKnownPeer(ctx context.Context) {
+	if sess.peerFallbackDisabled || !isKnownPeerRouteHost(sess.peerRouteCacheKey()) {
+		return
 	}
-	if local {
-		if err := sess.localHandshake(ctx); err != nil {
-			return err
-		}
+	if err := sess.startPeerListener(); err != nil { //nolint:contextcheck // the peer listener outlives this call; it ends with the session
+		// Warn: a port conflict an operator must resolve (usually a local TwinCAT router
+		// owning 48898); it must not be swallowed.
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "host", sess.ip)
+		return
 	}
-	return nil
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeRoutePeerListenFirst, nil, "host", sess.ip)
 }
 
 // connectRoute probes the route, registers it if missing and reads the symbol
 // version, falling back to the peer route (see WithAmsPeerListen).
 func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error {
-	var err error
 	// A successful route-activation probe already carries the symbol version, so
 	// track whether we have one and skip the duplicate read further down.
-	var (
-		symbolVersion uint8
-		haveVersion   bool
-	)
-	// Probe first, register only if the route is missing. The probe is an ADS command, so workers
-	// must run; after registering, TCP is rebuilt (the PLC may drop connections from unknown NetIDs).
+	var symbolVersion uint8
+	haveVersion := false
 	if !sess.route.shouldSkip() {
-		if resume.Phase != routePhaseActivate {
-			registered, rerr := sess.ensureRouteOnConnect(ctx, resume)
-			if _, redial := asRouteRedial(rerr); redial {
-				return rerr // the conn table dials; the step resumes on the new connection
-			}
-			if rerr != nil {
-				// WithRoute is explicit: swallowing this leaves later commands failing with TargetNotFound
-				// on a "successful" connection. The table closes the published Client.
-				return coded(CodeRouteRegisterFailed, "Connect", rerr)
-			}
-			if registered {
-				// The PLC may reset connections from a NetID it did not know: a fresh one, then wait.
-				sess.lifecycle.reconnectAttempts.Add(1)
-				sess.logger.Debug("route registered; reconnecting before waiting for it to be served")
-				return &routeRedial{Phase: routePhaseActivate, Since: time.Now(), Free: true, Err: errRouteRegistered}
-			}
-		}
-		if resume.Phase == routePhaseActivate {
-			// Do not report success until the PLC serves the new route, or Connect works but the
-			// session times out.
-			var probedVersion uint8
-			probedVersion, err = sess.awaitRouteActive(ctx, resume.Deadline)
-			if _, redial := asRouteRedial(err); redial {
-				return err
-			}
-			if err != nil {
-				// A device answering on a connection IT opens cannot pass this probe however healthy
-				// the route is (replies go to the other socket); try the fallback before condemning it.
-				if errors.Is(err, CodeRuntimeNotRunning) {
-					// The route works; the runtime does not. Come up and wait — the
-					// state poll and the gates on the symbol calls carry it from here.
-					haveVersion = false
-				} else if rescued, ferr := sess.tryPeerFallback(ctx); rescued {
-					logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "host", sess.ip)
-					haveVersion = false
-				} else {
-					if ferr != nil {
-						err = errors.Join(err, ferr)
-					}
-					return coded(CodeRouteRegisterFailed, "Connect", err)
-				}
-			} else {
-				// The ordinary probe worked: no inbound listener needed (forgetPeerRouteHostIfUnused).
-				// Seed the cache from the winning GetSymbolVersion rather than repeating it.
-				haveVersion, symbolVersion = true, probedVersion
-			}
+		var err error
+		symbolVersion, haveVersion, err = sess.routeOnConnect(ctx, resume)
+		if err != nil {
+			return err
 		}
 	}
-
-	// Read the symbol version for change detection. Failure is tolerated (TC2 can refuse it
-	// while alive); total SILENCE is not. Outside the route branch, so pre-registered routes count.
 	if !haveVersion {
-		symbolVersion, err = sess.client.Load().GetSymbolVersion(ctx)
-		haveVersion = err == nil
-		switch {
-		case err == nil:
-		case isTransportClosed(err):
-			// Link died mid-connect: reporting success hands back a dead session. The code of the
-			// RETURNED error carries the addressing hint, chosen by whether any frame ever arrived.
-			verdict := CodeRouteNotServed
-			if c := sess.client.Load(); c != nil && c.wasEstablished() {
-				verdict = CodeTCPDroppedEstablished
-			}
-			return newError(verdict, "Connect", err)
-		case isUnservedError(err):
-			// Second opinion before condemning the link: ReadState is universally supported, so
-			// silence on it too means the device is not talking to us.
-			if _, serr := sess.client.Load().ReadState(ctx); isUnservedError(serr) {
-				// Total silence. Before giving up: the device may be answering on a
-				// connection it opens to us rather than on ours.
-				rescued, ferr := sess.tryPeerFallback(ctx)
-				if rescued {
-					haveVersion = false // the probe above never got a value
-					break
-				}
-				return errors.Join(newError(CodeRouteSilent, "Connect", err), ferr)
-			}
-			sess.logger.Debug("could not read symbol version during connect, but the PLC is answering", "error", err)
-		default:
-			sess.logger.Debug("could not read symbol version during connect", "error", err)
+		var err error
+		symbolVersion, haveVersion, err = sess.versionOnConnect(ctx)
+		if err != nil {
+			return err
 		}
 	}
 	if haveVersion {
@@ -668,6 +603,85 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 	// runtime in CONFIG; the poll lets the symbol calls say so.
 	sess.startRuntimeStateWatch() //nolint:contextcheck // the shell goroutine outlives this call; it ends with the session
 	return nil
+}
+
+// routeOnConnect probes first and registers only a missing route; after that
+// the PLC may drop the connection, so a fresh one waits for the route.
+func (sess *Session) routeOnConnect(ctx context.Context, resume routeResume) (uint8, bool, error) {
+	if resume.Phase != routePhaseActivate {
+		registered, err := sess.ensureRouteOnConnect(ctx, resume)
+		if _, redial := asRouteRedial(err); redial {
+			return 0, false, err // the conn table dials; the step resumes on the new connection
+		}
+		if err != nil {
+			// WithRoute is explicit: swallowing this leaves later commands failing with TargetNotFound
+			// on a "successful" connection. The table closes the published Client.
+			return 0, false, coded(CodeRouteRegisterFailed, "Connect", err)
+		}
+		if !registered {
+			return 0, false, nil
+		}
+		sess.lifecycle.reconnectAttempts.Add(1)
+		sess.logger.Debug("route registered; reconnecting before waiting for it to be served")
+		return 0, false, &routeRedial{Phase: routePhaseActivate, Since: time.Now(), Free: true, Err: errRouteRegistered}
+	}
+	// Do not report success until the PLC serves the new route, or Connect works but the
+	// session times out.
+	version, err := sess.awaitRouteActive(ctx, resume.Deadline)
+	if _, redial := asRouteRedial(err); redial {
+		return 0, false, err
+	}
+	if err == nil {
+		// The ordinary probe worked: no inbound listener needed (forgetPeerRouteHostIfUnused).
+		return version, true, nil
+	}
+	if errors.Is(err, CodeRuntimeNotRunning) {
+		// The route works; the runtime does not. The state poll and the symbol-call gates carry on.
+		return 0, false, nil
+	}
+	// A device answering on a connection IT opens cannot pass this probe however healthy
+	// the route is (replies go to the other socket); try the fallback before condemning it.
+	rescued, ferr := sess.tryPeerFallback(ctx)
+	if rescued {
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "host", sess.ip)
+		return 0, false, nil
+	}
+	if ferr != nil {
+		err = errors.Join(err, ferr)
+	}
+	return 0, false, coded(CodeRouteRegisterFailed, "Connect", err)
+}
+
+// versionOnConnect reads the symbol version for change detection. A refusal is
+// tolerated (TC2 can refuse it while alive); total silence is not.
+func (sess *Session) versionOnConnect(ctx context.Context) (uint8, bool, error) {
+	version, err := sess.client.Load().GetSymbolVersion(ctx)
+	switch {
+	case err == nil:
+		return version, true, nil
+	case isTransportClosed(err):
+		// Link died mid-connect: reporting success hands back a dead session. The code of the
+		// RETURNED error carries the addressing hint, chosen by whether any frame ever arrived.
+		verdict := CodeRouteNotServed
+		if c := sess.client.Load(); c != nil && c.wasEstablished() {
+			verdict = CodeTCPDroppedEstablished
+		}
+		return 0, false, newError(verdict, "Connect", err)
+	case isUnservedError(err):
+		// Second opinion before condemning the link: ReadState is universally supported, so
+		// silence on it too means the device is not talking to us.
+		if _, serr := sess.client.Load().ReadState(ctx); isUnservedError(serr) {
+			// Total silence; the device may answer on a connection it opens to us.
+			if rescued, ferr := sess.tryPeerFallback(ctx); !rescued {
+				return 0, false, errors.Join(newError(CodeRouteSilent, "Connect", err), ferr)
+			}
+			return 0, false, nil
+		}
+		sess.logger.Debug("could not read symbol version during connect, but the PLC is answering", "error", err)
+	default:
+		sess.logger.Debug("could not read symbol version during connect", "error", err)
+	}
+	return 0, false, nil
 }
 
 // connectSettle reads the runtime state once before Connect returns, so the
@@ -730,7 +744,6 @@ func (sess *Session) awaitRouterAwake(ctx context.Context) error {
 // ensureRouteOnConnect probes and registers a missing route; true means the caller reconnects.
 // A transport probe failure redials instead of registering: a slot conflict looks like no route.
 func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResume) (bool, error) {
-	var err error
 	if sess.isClosed() {
 		return false, errSessionClosed
 	}
@@ -761,40 +774,11 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 			return false, &routeRedial{Phase: routePhaseProbe, Since: time.Now(), Err: probeErr}
 		}
 	} else {
-		// Force mode → always register
-		if sess.route.forceRouteRegistration {
-			sess.logger.Debug("registering route (force mode)")
-			err = sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password))
-			if err == nil {
-				sess.route.markRegistered()
-			}
-			return err == nil, err
+		first, err := sess.firstRouteProbe(ctx)
+		if first.decided || err != nil {
+			return first.registered, err
 		}
-
-		_, probeErr = sess.probeRouteVersion(ctx)
-		if probeErr == nil {
-			logCode(ctx, sess.logger, slog.LevelInfo, CodeRouteExists, nil)
-			sess.route.routeProbeFailures.Store(0)
-			return false, nil
-		}
-		if sess.isClosed() {
-			return false, newError(CodeSessionClosed, "ensureRouteOnConnect", nil)
-		}
-
-		// A dead transport looks exactly like a missing route, and registering on it
-		// evicts sibling TCPs (Beckhoff #49): redial and probe again first.
-		if isTransportDead(probeErr) {
-			// A deaf router cannot answer a probe OR a registration, so registering is
-			// pointless; report it as retryable instead.
-			if awakeErr := sess.awaitRouterAwake(ctx); awakeErr != nil {
-				return false, awakeErr
-			}
-			// The router is alive, so the route is intact and only the TCP path fails: re-probe
-			// for the grace on fresh connections instead of re-registering.
-			sess.logger.Debug("route probe failed at transport layer; retrying rather than registering a route the PLC may already hold",
-				"error", probeErr, "delay", routeProbeRetryDelay, "grace", routeProbeGrace)
-			return false, &routeRedial{Phase: routePhaseProbe, Since: time.Now(), Err: probeErr}
-		}
+		probeErr = first.probeErr
 	}
 
 	// Definite probe failure → register, unless this session did so recently.
@@ -805,14 +789,52 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 		return false, nil
 	}
 	sess.logger.Debug("route probe failed, registering route", "error", probeErr)
-	err = sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password))
-	if err == nil {
-		sess.route.markRegistered()
-	}
-	if err != nil {
+	if err := sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password)); err != nil {
 		return false, err
 	}
+	sess.route.markRegistered()
 	return true, nil
+}
+
+// firstProbe is firstRouteProbe's verdict: decided (forced registration, route
+// present, deaf router, redial), or not with the probe's failure.
+type firstProbe struct {
+	decided, registered bool
+	probeErr            error
+}
+
+// firstRouteProbe is the first probe on a connection.
+func (sess *Session) firstRouteProbe(ctx context.Context) (firstProbe, error) {
+	if sess.route.forceRouteRegistration {
+		sess.logger.Debug("registering route (force mode)")
+		err := sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password))
+		if err == nil {
+			sess.route.markRegistered()
+		}
+		return firstProbe{decided: true, registered: err == nil}, err
+	}
+	_, probeErr := sess.probeRouteVersion(ctx)
+	if probeErr == nil {
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeRouteExists, nil)
+		sess.route.routeProbeFailures.Store(0)
+		return firstProbe{decided: true}, nil
+	}
+	if sess.isClosed() {
+		return firstProbe{decided: true}, newError(CodeSessionClosed, "ensureRouteOnConnect", nil)
+	}
+	if !isTransportDead(probeErr) {
+		return firstProbe{probeErr: probeErr}, nil
+	}
+	// A dead transport looks exactly like a missing route, and registering on it evicts sibling
+	// TCPs (Beckhoff #49). A deaf router answers neither, so wait for it first.
+	if awakeErr := sess.awaitRouterAwake(ctx); awakeErr != nil {
+		return firstProbe{decided: true}, awakeErr
+	}
+	// The router is alive, so the route is intact and only the TCP path fails: re-probe
+	// for the grace on fresh connections instead of re-registering.
+	sess.logger.Debug("route probe failed at transport layer; retrying rather than registering a route the PLC may already hold",
+		"error", probeErr, "delay", routeProbeRetryDelay, "grace", routeProbeGrace)
+	return firstProbe{decided: true}, &routeRedial{Phase: routePhaseProbe, Since: time.Now(), Err: probeErr}
 }
 
 // Route activation: the router acks AddRoute before it serves it, dropping requests silently
@@ -1527,35 +1549,7 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 		}
 
 	case hasOnDemand:
-		// Re-resolve only previously loaded symbols (missing ones skipped unless WithStrictReconnect).
-		// Snapshot the set before wiping cache.symbols; keep onDemandSymbols or a retry loses names.
-		sess.cache.lock.Lock()
-		oldSymbols := make(map[string]bool, len(sess.cache.onDemandSymbols))
-		for k, v := range sess.cache.onDemandSymbols {
-			oldSymbols[k] = v
-		}
-		zeroOldSymbolHandles(sess.cache.symbols)
-		sess.cache.symbols = make(map[string]*symbol)
-		sess.bumpEpoch()
-		sess.cache.lock.Unlock()
-
-		names := make([]string, 0, len(oldSymbols))
-		for name := range oldSymbols {
-			names = append(names, name)
-		}
-		sess.prefetchHandles(ctx, names)
-		for name := range oldSymbols {
-			if _, err := sess.getSymbol(ctx, name); err != nil {
-				if sess.lifecycle.strictReconnect {
-					sess.lifecycle.strictReconnectFailures++
-					if sess.lifecycle.strictReconnectMaxAttempts == 0 || sess.lifecycle.strictReconnectFailures > sess.lifecycle.strictReconnectMaxAttempts {
-						return newError(CodeSymbolGoneAfterReconnect, "WithStrictReconnect", fmt.Errorf("symbol %q, %d failures: %w", name, sess.lifecycle.strictReconnectFailures, err))
-					}
-					return newError(CodeSymbolGoneAfterReconnect, "WithStrictReconnect", fmt.Errorf("symbol %q, attempt %d/%d: %w", name, sess.lifecycle.strictReconnectFailures, sess.lifecycle.strictReconnectMaxAttempts, err))
-				}
-				logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "symbol", name)
-			}
-		}
+		return sess.reloadOnDemand(ctx)
 
 	default:
 		// No symbols were loaded — read symbol version for future use
@@ -1569,6 +1563,39 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 		}
 	}
 
+	return nil
+}
+
+// reloadOnDemand re-resolves the symbols resolved on demand before; a missing
+// one is skipped unless WithStrictReconnect. The name set survives a retry.
+func (sess *Session) reloadOnDemand(ctx context.Context) error {
+	sess.cache.lock.Lock()
+	names := make([]string, 0, len(sess.cache.onDemandSymbols))
+	for name := range sess.cache.onDemandSymbols {
+		names = append(names, name)
+	}
+	zeroOldSymbolHandles(sess.cache.symbols)
+	sess.cache.symbols = make(map[string]*symbol)
+	sess.bumpEpoch()
+	sess.cache.lock.Unlock()
+
+	sess.prefetchHandles(ctx, names)
+	for _, name := range names {
+		_, err := sess.getSymbol(ctx, name)
+		if err == nil {
+			continue
+		}
+		if !sess.lifecycle.strictReconnect {
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "symbol", name)
+			continue
+		}
+		lc := sess.lifecycle
+		lc.strictReconnectFailures++
+		if lc.strictReconnectMaxAttempts == 0 || lc.strictReconnectFailures > lc.strictReconnectMaxAttempts {
+			return newError(CodeSymbolGoneAfterReconnect, "WithStrictReconnect", fmt.Errorf("symbol %q, %d failures: %w", name, lc.strictReconnectFailures, err))
+		}
+		return newError(CodeSymbolGoneAfterReconnect, "WithStrictReconnect", fmt.Errorf("symbol %q, attempt %d/%d: %w", name, lc.strictReconnectFailures, lc.strictReconnectMaxAttempts, err))
+	}
 	return nil
 }
 
