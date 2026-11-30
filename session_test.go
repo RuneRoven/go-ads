@@ -891,11 +891,20 @@ func TestReadFromSymbol_SymbolNotFoundReResolvesTheCachedHandle(t *testing.T) {
 	sess.cache.lock.Unlock()
 
 	ctx := context.Background()
-	if _, err := sess.ReadFromSymbol(ctx, "MAIN.a"); err == nil {
-		t.Fatal("read against the stale handle succeeded; the stub was supposed to refuse it with 0x710")
-	}
+	// The first read fails with 0x710, or, when the reload wins the race, its
+	// stale-handle retry already reads through the re-resolved handle.
+	first, firstErr := sess.ReadFromSymbol(ctx, "MAIN.a")
 	if got := staleReads.Load(); got != 1 {
 		t.Fatalf("reads against the stale handle = %d, want 1", got)
+	}
+	if firstErr == nil {
+		if first != "7" {
+			t.Errorf("value after retry = %q, want %q", first, "7")
+		}
+		if n := handleLookups.Load(); n != 1 {
+			t.Errorf("GetHandleByName calls = %d, want 1", n)
+		}
+		return
 	}
 
 	// The invalidation is asynchronous (handleStaleDetection spawns the reload), so
