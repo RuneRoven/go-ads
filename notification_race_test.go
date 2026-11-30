@@ -41,8 +41,8 @@ func intSample(v uint16) []byte {
 // ageOpenSubscribe backdates an open subscribe's start by age (negative), standing in for an
 // RPC that has been in flight for a long time without waiting for one.
 func ageOpenSubscribe(sess *Session, tok subscribeToken, age time.Duration) {
-	sess.notifications.openMu.Lock()
-	defer sess.notifications.openMu.Unlock()
+	sess.notifications.earlyMu.Lock()
+	defer sess.notifications.earlyMu.Unlock()
 	sess.notifications.openSubscribes[tok] = monoAt(age)
 }
 
@@ -580,7 +580,7 @@ func TestSubscribeRace_ConnectionDropsMidBatchAtScale(t *testing.T) {
 
 // TestSubscribeFallback_AMSRouterErrorAbortsBatch: the router stays up but refuses every request
 // (TwinCAT in CONFIG: port 851 gone, AMS ErrorCode 0x06). That must not be recorded as a per-item
-// PLC verdict (Skipped == nil means Error carries the PLC return code, cmd_sum.go); it must surface
+// PLC verdict (Skipped == nil means Error carries the PLC return code, wire_cmd_sum.go); it must surface
 // as ErrNotificationTransportFailure, the retry signal.
 func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	srv := startScriptableServer(t)
@@ -660,66 +660,6 @@ func TestSubscribeFallback_AMSRouterErrorAbortsBatch(t *testing.T) {
 	}
 	if n := openSubscribeCount(sess); n != 0 {
 		t.Errorf("open subscribes = %d, want 0", n)
-	}
-}
-
-// TestOrphanDeleteAbortReason covers the reaper's last-moment guards directly. Holding the
-// subscribe window open and asserting no Delete would pass for the wrong reason: dispatch takes
-// the buffer branch and never reaches the reaper.
-func TestOrphanDeleteAbortReason(t *testing.T) {
-	tests := []struct {
-		name       string
-		setup      func(sess *Session)
-		wantAbort  bool
-		wantReason string
-	}{
-		{
-			name:      "unknown handle, nothing in flight",
-			setup:     func(*Session) {},
-			wantAbort: false,
-		},
-		{
-			name: "handle reappeared in activeNotifications",
-			setup: func(sess *Session) {
-				sess.notifications.lock.Lock()
-				sess.notifications.activeNotifications[0x4242] = activeNotification{Sym: &symbol{FullName: "MAIN.x"}}
-				sess.notifications.lock.Unlock()
-			},
-			wantAbort:  true,
-			wantReason: "reappeared",
-		},
-		{
-			name: "a subscribe is in flight",
-			setup: func(sess *Session) {
-				sess.beginSubscribe()
-			},
-			wantAbort:  true,
-			wantReason: "in flight",
-		},
-		{
-			name: "a wedged subscribe does not disable the reaper",
-			setup: func(sess *Session) {
-				tok := sess.beginSubscribe()
-				mgr := sess.notifications
-				mgr.openMu.Lock()
-				mgr.openSubscribes[tok] = monoAt(-subscribeRaceMaxOpen - time.Second)
-				mgr.openMu.Unlock()
-			},
-			wantAbort: false,
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			sess := newNotifTestSession()
-			tt.setup(sess)
-			reason, abort := sess.orphanDeleteAbortReason(0x4242)
-			if abort != tt.wantAbort {
-				t.Fatalf("abort = %v, want %v (reason %q)", abort, tt.wantAbort, reason)
-			}
-			if tt.wantReason != "" && !strings.Contains(reason, tt.wantReason) {
-				t.Errorf("reason = %q, want it to mention %q", reason, tt.wantReason)
-			}
-		})
 	}
 }
 
@@ -1308,7 +1248,7 @@ func TestSubscribeFallback_FirstSampleBeforeBindIsDelivered(t *testing.T) {
 
 // openSubscribeCount is how many subscribes have opened and not yet closed.
 func openSubscribeCount(sess *Session) int {
-	sess.notifications.openMu.Lock()
-	defer sess.notifications.openMu.Unlock()
+	sess.notifications.earlyMu.Lock()
+	defer sess.notifications.earlyMu.Unlock()
 	return len(sess.notifications.openSubscribes)
 }

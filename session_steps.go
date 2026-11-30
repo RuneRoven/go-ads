@@ -37,8 +37,6 @@ func (s *sessSteps) dial(ctx context.Context, gen uint64, first bool, redial boo
 	if first {
 		return sess.connectDial(ctx, gen)
 	}
-	// The subs table owes the handles; this only empties the dispatch map.
-	sess.takeNotificationHandles()
 	sess.lifecycle.reconnectAttempts.Add(1)
 	sess.dialGen.Store(gen)
 	if err := sess.dialAndStart(); err != nil {
@@ -61,30 +59,7 @@ func (s *sessSteps) route(ctx context.Context, heal bool, first bool, resume rou
 	if heal && !sess.route.shouldSkip() {
 		sess.route.allowHealingRegistration()
 	}
-	if err := sess.ensureRoute(ctx, resume); err != nil {
-		return err
-	}
-	s.releaseOwed(ctx)
-	return nil
-}
-
-// releaseOwed deletes what the subs table owes before the reload, so a reload
-// that keeps failing leaks nothing; the table settles the answers.
-func (s *sessSteps) releaseOwed(ctx context.Context) {
-	sess := s.sess
-	sh := sess.sh.Load()
-	if sh == nil {
-		return
-	}
-	var owed []uint32
-	sh.postWait(shellMsg{do: func(sh *shell) { owed = sh.subs.owedHandles() }})
-	if len(owed) == 0 {
-		return
-	}
-	sess.logger.Info("reconnect: releasing the lost connection's notification handles", "handles", len(owed))
-	ev := subsEvent{Kind: subsKindReleased}
-	ev.Codes, ev.Unreached = sess.deleteOnPLC(ctx, owed)
-	sh.postWait(shellMsg{subs: &ev})
+	return sess.ensureRoute(ctx, resume)
 }
 
 func (s *sessSteps) reload(ctx context.Context, first bool) error {
@@ -101,8 +76,8 @@ func (s *sessSteps) reload(ctx context.Context, first bool) error {
 	return sess.reloadSymbols(ctx)
 }
 
-func (s *sessSteps) check(ctx context.Context, mode checkMode) error {
-	return s.sess.checkOnlineChange(ctx, mode)
+func (s *sessSteps) check(ctx context.Context, mode checkMode, snap *staleSnapshot) error {
+	return s.sess.checkOnlineChange(ctx, mode, snap)
 }
 
 // closeClient tears the connection down and keeps what it held for release
@@ -118,8 +93,14 @@ func (s *sessSteps) closeClient(first bool) {
 		c.tx.disconnected.Store(true) // requests fail fast from here on
 	}
 	sess.stopRuntimeStateWatch()
-	sess.takeNotificationHandles() // the subs table owes the handles
-	sess.tearDownAndReset()
+	if c := sess.client.Load(); c != nil {
+		// The local port before the Close: it lines a drop up with a capture.
+		localPort := c.localPort()
+		_ = c.Close() // releases blocked requests, adopted sockets and the workers
+		if localPort != 0 {
+			sess.logger.Info("closed the TCP connection for a session reset", "localPort", localPort)
+		}
+	}
 }
 
 func (s *sessSteps) servedNone() bool {

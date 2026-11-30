@@ -2,7 +2,6 @@ package ads
 
 import (
 	"context"
-	"errors"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -18,6 +17,8 @@ type activeNotification struct {
 	order *handleOrder
 	// rate counts this subscription's samples across re-subscribes.
 	rate *symbolRate
+	// stale flags the next sample with this reason, once (R-NOT-017).
+	stale Reason
 }
 
 // handleOrder makes the stamp check and the send for one handle a single step,
@@ -41,15 +42,15 @@ type notificationManager struct {
 	// subscribeRaceWindow tail after the last commit. openSubscribes says what is in flight.
 	lastSubscribeNs atomic.Int64
 
+	// earlyMu guards the in-flight subscribes and the samples parked for them, so
+	// "last one closed, drop the leftovers" is one step. Apart from lock for dispatch speed.
+	earlyMu sync.Mutex
 	// In-flight subscribes, each with the time it began or last finished an Add, so each is bounded
-	// by its own progress. Lock order: openMu then earlyMu, never reverse.
-	openMu             sync.Mutex
+	// by its own progress.
 	openSubscribes     map[subscribeToken]int64
 	nextSubscribeToken uint64
-
 	// earlySamples: newest sample per handle that arrived before its activeNotifications insert, so a
-	// static symbol's only sample is not lost. earlyMu is apart from lock to keep dispatch fast.
-	earlyMu      sync.Mutex
+	// static symbol's only sample is not lost.
 	earlySamples map[uint32]earlySample
 	// earlyBytes is the content held in earlySamples; the handle cap alone does not bound memory,
 	// as samples are network-sized (struct/array symbols run to tens of KB).
@@ -66,11 +67,10 @@ type notificationManager struct {
 	firstBeatHandle atomic.Uint32
 	firstBeatBeats  atomic.Uint64
 
-	// orphanDelete throttles unknown-handle Deletes so a leaked, still-firing subscription does not
-	// spam the PLC. orphanMu is apart from notifications.lock to keep dispatch fast.
+	// orphanSeen is when each unknown handle was last reported to the subs table.
+	// orphanMu is apart from notifications.lock to keep dispatch fast.
 	orphanMu   sync.Mutex
 	orphanSeen map[uint32]time.Time
-	orphanSem  chan struct{} // bounded concurrency: cap = orphanDeleteMaxConcurrency
 }
 
 // subscribeToken identifies one in-flight subscribe: beginSubscribe returns it, endSubscribe
@@ -86,24 +86,6 @@ type earlySample struct {
 
 // orphanReportInterval bounds how often the orphan sample/delete lines appear.
 const orphanReportInterval = 30 * time.Second
-
-// Reasons a batch subscribe skipped an entry (SumNotificationResult.Skipped), wrapped with the
-// symbol name; branch with errors.Is. Stranded/transport are retryable, duplicate/mismatch are not.
-var (
-	// ErrNotificationDuplicate — the symbol already has an active notification.
-	ErrNotificationDuplicate = errors.New("symbol already subscribed")
-	// ErrNotificationChannelMismatch — all notifications on one connection must
-	// share a single updateReceiver channel.
-	ErrNotificationChannelMismatch = errors.New("all notifications on a connection must use the same updateReceiver channel")
-	// ErrNotificationSymbolVanished — the symbol left the cache between resolve
-	// and commit (online change, or a concurrent LoadSymbols).
-	ErrNotificationSymbolVanished = errors.New("symbol removed from cache during subscribe")
-	// ErrNotificationStrandedByReload — the cache was reloaded mid-batch, so this registration is
-	// gone. Retryable: re-subscribe.
-	ErrNotificationStrandedByReload = errors.New("symbol cache reloaded during batch subscribe")
-	// ErrNotificationTransportFailure — the batch could not be sent.
-	ErrNotificationTransportFailure = errors.New("batch transport failure")
-)
 
 // StaleInfo says why an Update's value may predate an online change. Reason is
 // one of the Reason* constants; Code is the same cause as an error code.

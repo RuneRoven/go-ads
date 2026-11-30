@@ -13,7 +13,7 @@ type connSteps interface {
 	dial(ctx context.Context, gen uint64, first bool, redial bool) error
 	route(ctx context.Context, heal bool, first bool, resume routeResume) error
 	reload(ctx context.Context, first bool) error
-	check(ctx context.Context, mode checkMode) error
+	check(ctx context.Context, mode checkMode, snap *staleSnapshot) error
 	closeClient(first bool)
 	servedNone() bool // the current connection carried no frame
 }
@@ -52,7 +52,7 @@ func (sh *shell) stepConn(ev connEvent) {
 		sh.sess.endOnlineChangeCheck()
 	}
 	if (left || ev.Kind == connKindStale && sh.conn.state() != connChecking) && !sh.conn.staleOwed {
-		sh.sess.forgetStaleSnapshot()
+		sh.staleSnap = nil
 		sh.sess.reloadInProgress.Store(false)
 	}
 }
@@ -84,8 +84,12 @@ func (sh *shell) runConn(a action) {
 			return ev
 		})
 	case actCheck:
+		if a.Mode == checkStale && sh.staleSnap == nil {
+			sh.staleSnap = sess.newStaleSnapshot(sh.requestedNames()) // kept for retries until the check ends
+		}
+		snap := sh.staleSnap
 		sh.connWork(a.Gen, func(ctx context.Context) connEvent {
-			ev := sh.stepResult(sh.steps.check(ctx, a.Mode), true)
+			ev := sh.stepResult(sh.steps.check(ctx, a.Mode, snap), true)
 			ev.NotRunning = errors.Is(ev.Err, errReloadParked)
 			return ev
 		})
@@ -129,7 +133,7 @@ func (sh *shell) runConn(a action) {
 	case actLog:
 		level := a.Level
 		if a.Code == CodeSessionReconnectFailed {
-			level = sess.reconnectLog.level(time.Now()) // Warn, then Error while it lasts
+			level = sh.reconnectLog.level(time.Now()) // Warn, then Error while it lasts
 		}
 		logCode(context.Background(), sess.logger, level, a.Code, a.Err, a.Msg, a.Attrs...)
 	case actEmit:
@@ -196,16 +200,14 @@ func (sh *shell) closeConn(first bool) {
 func (sh *shell) connPublished(state SessionState) {
 	sess := sh.sess
 	l := sess.lifecycle
-	l.reconnectMu.Lock()
 	switch {
-	case state == SessionStateReconnecting && l.reconnectDone == nil:
-		l.reconnectDone = make(chan struct{})
-	case state != SessionStateReconnecting && l.reconnectDone != nil:
-		close(l.reconnectDone)
-		l.reconnectDone = nil
+	case state == SessionStateReconnecting && sh.reconnectDone == nil:
+		sh.reconnectDone = make(chan struct{})
+	case state != SessionStateReconnecting && sh.reconnectDone != nil:
+		close(sh.reconnectDone)
+		sh.reconnectDone = nil
 	default:
 	}
-	l.reconnectMu.Unlock()
 	if state != SessionStateConnected || !sh.connDialed {
 		return
 	}
@@ -217,10 +219,10 @@ func (sh *shell) connPublished(state SessionState) {
 		// Only a Connect that worked may overwrite what an earlier one learned.
 		sess.forgetPeerRouteHostIfUnused()
 	} else {
-		sess.reconnectLog.reset()
+		sh.reconnectLog.reset()
 		sess.logger.Info("reconnect successful", "attempts", sh.conn.tookAttempts, "flapCount", sh.conn.flap)
 	}
-	sess.startDiagnostics()
+	sh.startDiagnostics()
 	sh.watchCounter()
 	// A drop during Connect was left to its steps; one they did not meet is
 	// reported now.
@@ -251,7 +253,7 @@ func (sh *shell) connWork(gen uint64, fn func(ctx context.Context) connEvent) {
 	ctx, cancel := context.WithCancel(context.Background())
 	sh.connCancel = cancel
 	teardown := sh.teardown
-	started := sh.sess.trackGoroutineOn(&sh.sess.wg, func() {
+	sh.spawn(func() {
 		defer cancel()
 		if teardown != nil {
 			<-teardown
@@ -260,9 +262,6 @@ func (sh *shell) connWork(gen uint64, fn func(ctx context.Context) connEvent) {
 		ev.Gen = gen
 		sh.postAsync(shellMsg{conn: &ev})
 	})
-	if !started {
-		cancel() // the session is closing; the step budget ends the step
-	}
 }
 
 func (sh *shell) stopConnWorker() {

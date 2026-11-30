@@ -33,6 +33,7 @@ var (
 	svCancel      = once("Cancel")
 	svClose       = once("Close")
 	svReleased    = once("Released")
+	svRelease     = once("Cmd_Release")
 	svUnknown     = once("Unknown_Event") // no state expects it: reported
 
 	svPassCheck   = once("Pass_Check")   // an op made work possible: start a pass if there is any
@@ -47,7 +48,7 @@ var (
 	subsEventValues = []ctlValue{
 		svRestore, svSuspend, svAdd, svDelete, svItem, svItemLate, svChunkDone, svChunkLate,
 		svDeleteDone, svDeleteLate, svBeatDone, svBeatLate, svTick, svBackoffOver,
-		svChanged, svPause, svResume, svOrphan, svCancel, svClose, svReleased,
+		svChanged, svPause, svResume, svOrphan, svCancel, svClose, svReleased, svRelease,
 	}
 	subsOutcomeValues = []ctlValue{svPassCheck, svRestoreDone, svRetryDue, svNotifStale, svCloseAsked}
 	subsReceives      = slices.Concat(subsEventValues, subsOutcomeValues)
@@ -175,6 +176,7 @@ var (
 	})
 	soClosedAlready = subsDo("closed already", subsReply(nil))
 	soReleased      = subsDo("settle owed", func(m *subsMachine) []action { return m.released(m.ev) })
+	soRelease       = subsDo("release owed", func(m *subsMachine) []action { return m.releaseOwed() })
 	soRetry         = subsDo("retry", func(m *subsMachine) []action {
 		m.emit(svRetryDue)
 		return nil
@@ -278,13 +280,14 @@ func subsIdle(self subsState) ctlState[subsState] {
 			{either(when(svBeatDone), when(svBeatLate)), do(soBeatLate, soAskPass)},
 			subsCancelRow,
 			{when(svItemLate), do(soReclaim, soAskPass)},
+			{when(svReleased), do(soReleased, soAskPass)},
 		},
 		Next: slices.Concat(subsLeaveLive, []transition[subsState]{
 			{when(svPause), subsPaused},
 			{when(svPassCheck, svWorkWanted), subsReconciling},
 		}),
 		Ignore: slices.Concat(svIgnoreResults, []ctlValue{
-			svSuspend, svResume, svBackoffOver, svReleased, svPassCheck, svRestoreDone, svRetryDue,
+			svSuspend, svResume, svBackoffOver, svRelease, svPassCheck, svRestoreDone, svRetryDue,
 			svNotifStale,
 		}),
 	}
@@ -320,6 +323,7 @@ var subsTable = ctlTable[subsState]{
 			{when(svChanged), do(soChanged)},
 			{when(svClose), do(soCloseOffline)},
 			{when(svReleased), do(soReleased)},
+			{when(svRelease), do(soRelease)},
 			{when(svItemLate), do(soOweLate)},
 			subsBeatDone,
 			subsCancelRow,
@@ -351,6 +355,7 @@ var subsTable = ctlTable[subsState]{
 			{when(svTick), do(soMergeBeat)},
 			{when(svChanged), do(soChanged, soPlanPass)},
 			{when(svOrphan), do(soOrphan)},
+			{when(svReleased), do(soReleased)},
 			{when(svClose), do(soClose)},
 			subsCancelRow,
 		},
@@ -361,7 +366,7 @@ var subsTable = ctlTable[subsState]{
 		}),
 		Ignore: []ctlValue{
 			svRestore, svItemLate, svChunkLate, svDeleteLate, svBackoffOver, svResume,
-			svReleased, svPassCheck, svRestoreDone, svRetryDue, svNotifStale,
+			svRelease, svPassCheck, svRestoreDone, svRetryDue, svNotifStale,
 		},
 	},
 	subsPaused: {
@@ -373,6 +378,7 @@ var subsTable = ctlTable[subsState]{
 			{when(svTick), do(soRearmBeat)},
 			{when(svChanged), do(soChanged)},
 			{when(svResume), do(soResume, soAskPass)},
+			{when(svReleased), do(soReleased)},
 			{when(svClose), do(soClose)},
 			subsBeatDone,
 			subsCancelRow,
@@ -381,7 +387,7 @@ var subsTable = ctlTable[subsState]{
 			{when(svPassCheck), subsReconciling}, // only Resume asks
 		}),
 		Ignore: slices.Concat(svIgnoreResults, []ctlValue{
-			svRestore, svBackoffOver, svPause, svOrphan, svReleased, svRestoreDone,
+			svRestore, svBackoffOver, svPause, svOrphan, svRelease, svRestoreDone,
 			svRetryDue, svNotifStale,
 		}),
 	},
@@ -395,13 +401,14 @@ var subsTable = ctlTable[subsState]{
 			{when(svDeleteDone), do(soClosingDelete)},
 			{when(svBeatDone), do(soClosingBeat)},
 			{when(svBeatLate), do(soClosingBeatLate)},
+			{when(svReleased), do(soReleased)},
 			{when(svClose), do(soCloseWait)},
 			subsCancelRow,
 		},
 		Next: []transition[subsState]{{when(svHoldsNone), subsClosed}},
 		Ignore: []ctlValue{
 			svRestore, svSuspend, svItemLate, svChunkLate, svDeleteLate, svTick,
-			svBackoffOver, svChanged, svPause, svResume, svOrphan, svReleased, svPassCheck,
+			svBackoffOver, svChanged, svPause, svResume, svOrphan, svRelease, svPassCheck,
 			svRestoreDone, svRetryDue, svNotifStale, svCloseAsked,
 		},
 	},
@@ -427,7 +434,7 @@ var (
 		subsKindDeleteDone: svDeleteDone, subsKindBeatDone: svBeatDone, subsKindBeat: svTick,
 		subsKindBackoff: svBackoffOver, subsKindChanged: svChanged, subsKindPause: svPause,
 		subsKindResume: svResume, subsKindOrphan: svOrphan, subsKindCancel: svCancel,
-		subsKindClose: svClose, subsKindReleased: svReleased,
+		subsKindClose: svClose, subsKindReleased: svReleased, subsKindRelease: svRelease,
 	}
 	subsLate = map[ctlValue]ctlValue{
 		svItem: svItemLate, svChunkDone: svChunkLate, svDeleteDone: svDeleteLate, svBeatDone: svBeatLate,
@@ -461,7 +468,7 @@ func (m *subsMachine) handle(now time.Time, ev subsEvent) []action {
 	m.now, m.ev, m.out = now, ev, nil
 	m.in[m.subsValue(ev)] = true
 	m.refresh()
-	if err := m.ctl.settle(m.in, m.run); err != nil {
+	if err := m.ctl.Settle(m.in, m.run); err != nil {
 		m.out = append(m.out, actLogUnexpected{Reason: err.Error()})
 	}
 	return m.out

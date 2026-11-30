@@ -122,7 +122,7 @@ func TestRedialBackoff(t *testing.T) {
 }
 
 // activationTestSession builds a session really dialed via dialAndStart, so its Client comes from
-// publishWiredClient. newWiredTestSession cannot redial: tearDownAndReset waits on its workers.
+// publishWiredClient. newWiredTestSession cannot redial: closeClient waits on its workers.
 func activationTestSession(t *testing.T, srv *scriptableServer, budget time.Duration) *Session {
 	t.Helper()
 	sess := newDialableTestSession(t, srv.host, srv.port, 0)
@@ -188,6 +188,8 @@ func TestRouteStep_NeverDials(t *testing.T) {
 	sess := activationTestSession(t, srv, 3*time.Second)
 	sess.route.markRegistered() // straight to waiting for activation
 	srv.dropConnAlways(CommandIDRead)
+	// The dial returns at the handshake; the server may count that accept a moment later.
+	waitUntil(t, time.Second, "the setup accept", func() bool { return srv.accepts() >= 1 })
 	before := srv.accepts()
 
 	err := (&sessSteps{sess: sess}).route(context.Background(), false, false, routeResume{})

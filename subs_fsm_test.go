@@ -105,7 +105,11 @@ func (r *subsRig) run(acts []action) {
 				r.plc.deletes = append(r.plc.deletes, h)
 				codes[h] = r.plc.deleteC
 			}
-			r.queue = append(r.queue, subsEvent{Kind: subsKindDeleteDone, Gen: a.Gen, Codes: codes})
+			kind := subsKindDeleteDone
+			if a.Release {
+				kind = subsKindReleased
+			}
+			r.queue = append(r.queue, subsEvent{Kind: kind, Gen: a.Gen, Codes: codes})
 		case actAddBeat:
 			done := subsEvent{Kind: subsKindBeatDone, Gen: a.Gen, Err: r.plc.beatErr, First: a.First}
 			if done.Err == nil {
@@ -227,7 +231,7 @@ var (
 )
 
 func TestSubsTableHasNoHoles(t *testing.T) {
-	if holes := subsTable.check(subsReceives); len(holes) > 0 {
+	if holes := subsTable.Check(subsReceives); len(holes) > 0 {
 		t.Errorf("subs table holes: %v", holes)
 	}
 }
@@ -510,11 +514,12 @@ func TestPass_OwedDeletedBeforeFirstAdd(t *testing.T) {
 	}
 }
 
-// R-RECON-018: owed deletes the conn worker sent early are not sent again; an
+// R-RECON-018: owed deletes the release sent early are not sent again; an
 // unreached one stays owed and costs a try.
 func TestPass_EarlyReleaseSettlesOwed(t *testing.T) {
 	r := newSubsRig(t, HeartbeatRecoveryImmediate)
 	r.m.owed = []owedHandle{{handle: 1}, {handle: 2}, {handle: 3, tries: owedTries - 1}}
+	r.m.handle(r.now, subsEvent{Kind: subsKindRelease}) // answered below
 	r.step(subsEvent{Kind: subsKindReleased, Codes: map[uint32]ReturnCode{1: ReturnCodeNoErrors}, Unreached: []uint32{2, 3}})
 	if want := []owedHandle{{handle: 2, tries: 1}}; !slices.Equal(r.m.owed, want) {
 		t.Errorf("owed after the early release = %v, want %v (3 is out of tries)", r.m.owed, want)
@@ -1321,5 +1326,52 @@ func TestRecovery_OldDroppedReAddsAll(t *testing.T) {
 	}
 	if r.m.canary == 0 || r.m.canary == canary || !slices.Contains(r.plc.deletes, canary) {
 		t.Errorf("first beat %d -> %d, deletes %v; want a new one and the old deleted", canary, r.m.canary, r.plc.deletes)
+	}
+}
+
+// While suspended, a release deletes what the lost connection holds; the
+// answers settle the owed list.
+func TestSubs_ReleaseDeletesOwedWhileSuspended(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	r.step(subsEvent{Kind: subsKindSuspend})
+	owed := r.m.owedHandles()
+	if len(owed) == 0 {
+		t.Fatal("suspend left nothing owed")
+	}
+	r.step(subsEvent{Kind: subsKindRelease})
+	for _, h := range owed {
+		if !slices.Contains(r.plc.deletes, h) {
+			t.Errorf("owed handle %d not deleted by the release", h)
+		}
+	}
+	if left := r.m.owedHandles(); len(left) != 0 || r.s != subsSuspended {
+		t.Errorf("after the release: owed %v, state %v; want none, Suspended", left, r.s)
+	}
+}
+
+// A restore while the release still runs leaves its handles to it: the pass
+// deletes nothing twice, and the late answer still settles them.
+func TestSubs_RestoreDuringReleaseDeletesEachOnce(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	r.step(subsEvent{Kind: subsKindSuspend})
+	owed := r.m.owedHandles()
+	r.m.handle(r.now, subsEvent{Kind: subsKindRelease}) // its answer comes later
+	r.restore(2)
+	for _, h := range owed {
+		if slices.Contains(r.plc.deletes, h) {
+			t.Errorf("the pass deleted handle %d the release is deleting", h)
+		}
+	}
+	codes := map[uint32]ReturnCode{}
+	for _, h := range owed {
+		codes[h] = ReturnCodeNoErrors
+	}
+	r.step(subsEvent{Kind: subsKindReleased, Codes: codes})
+	if r.m.holdsAny() && len(r.m.releasing) > 0 {
+		t.Errorf("the late answer left %d handles releasing", len(r.m.releasing))
 	}
 }

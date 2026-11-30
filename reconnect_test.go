@@ -9,123 +9,54 @@ import (
 )
 
 // reconnect_test.go — reconnect FSM tests: R-RECON-002 (single-flight triggerReconnect),
-// R-RECON-008 (Close during dial), R-RECON-009 (reconnect goroutine exits via reconnectDone).
+// R-RECON-008 (Close during a reconnect), R-RECON-009 (waiters unblock when it ends).
 
-// newReconnectTestSession returns a synthetic Session with autoReconnect off, so triggerReconnect
-// launches no Reconnect. FSM stays Constructed; the caller drives it to Connected first.
-func newReconnectTestSession() *Session {
-	return &Session{
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
-		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
-		logger:        getDefaultLogger(),
-		lifecycle: &sessionLifecycle{
-			closedCh:      make(chan struct{}),
-			autoReconnect: false,
-		},
-	}
+// waitForReconnectReturns runs waitForReconnect and reports when it returns.
+func waitForReconnectReturns(sess *Session) chan struct{} {
+	done := make(chan struct{})
+	go func() { sess.waitForReconnect(); close(done) }()
+	return done
 }
 
-// TestReconnect_GoroutineExitsViaReconnectDone launches an abbreviated reconnect-shaped goroutine
-// that closes lifecycle.reconnectDone on exit and asserts waiters unblock. The full path needs
-// a live transport; this pins the close-on-exit contract production gets from defer close().
-// Validates: R-RECON-009 (reconnect goroutine exits via reconnectDone).
+// A read waiting out a reconnect is released when the reconnect ends.
+// Validates: R-RECON-009 (waiters unblock when the reconnect ends).
 func TestReconnect_GoroutineExitsViaReconnectDone(t *testing.T) {
-	sess := newReconnectTestSession()
-	sess.lifecycle.state.set(SessionStateConnecting)
-	sess.lifecycle.state.set(SessionStateConnected)
-
-	// Simulate the production Reconnect entry: create reconnectDone,
-	// run a "reconnect" body that returns, then close on defer.
-	sess.lifecycle.reconnectMu.Lock()
-	sess.lifecycle.reconnectDone = make(chan struct{})
-	ch := sess.lifecycle.reconnectDone
-	sess.lifecycle.reconnectMu.Unlock()
-
-	go func() {
-		defer func() {
-			sess.lifecycle.reconnectMu.Lock()
-			if sess.lifecycle.reconnectDone != nil {
-				close(sess.lifecycle.reconnectDone)
-				sess.lifecycle.reconnectDone = nil
-			}
-			sess.lifecycle.reconnectMu.Unlock()
-		}()
-		// Body: simulate quick reconnect-failed-and-bail.
-		time.Sleep(10 * time.Millisecond)
-	}()
-
-	// waitForReconnect uses the same channel; assert it unblocks.
-	done := make(chan struct{})
-	go func() {
-		sess.waitForReconnect()
-		close(done)
-	}()
-
+	sess := newDialableTestSession(t, "127.0.0.1", 1, 0)
+	t.Cleanup(func() { _ = sess.Close() })
+	sh := sess.startShell()
+	sh.postWait(shellMsg{do: func(sh *shell) { sh.connPublished(SessionStateReconnecting) }})
+	done := waitForReconnectReturns(sess)
 	select {
 	case <-done:
-		// success — channel closed and waiter unblocked.
-	case <-time.After(2 * time.Second):
-		t.Fatal("waitForReconnect did not unblock — reconnectDone never closed")
+		t.Fatal("waitForReconnect returned while the session reconnects")
+	case <-time.After(50 * time.Millisecond):
 	}
-
-	// Sanity: the channel returned BEFORE the reconnect started is
-	// closed (close(ch) is the same channel waiters block on).
+	sh.postWait(shellMsg{do: func(sh *shell) { sh.connPublished(SessionStateDisconnected) }})
 	select {
-	case <-ch:
-		// expected — closed.
-	default:
-		t.Error("captured reconnectDone channel did not close")
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForReconnect did not return when the reconnect ended")
 	}
 }
 
-// TestReconnect_CloseDuringDial_NoWaitGroupMisuse races Close against a failed-dial Reconnect.
-// A drives Disconnected -> Reconnecting, allocates reconnectDone without adding to waitGroup,
-// then closes it; B does the Close-equivalent and must observe it. Race-clean, no panic = pass.
-// Validates: R-RECON-008 (Close during dial — race-detector clean).
+// Close releases a read waiting out a reconnect.
+// Validates: R-RECON-008 (Close during a reconnect).
 func TestReconnect_CloseDuringDial_NoWaitGroupMisuse(t *testing.T) {
-	sess := newReconnectTestSession()
-	sess.lifecycle.state.set(SessionStateConnecting)
-	sess.lifecycle.state.set(SessionStateConnected)
-
-	// Allocate the reconnectDone channel as triggerReconnect would.
-	sess.lifecycle.reconnectMu.Lock()
-	sess.lifecycle.reconnectDone = make(chan struct{})
-	sess.lifecycle.reconnectMu.Unlock()
-
-	// Goroutine A: simulated reconnect attempt that fails-fast and exits.
-	go func() {
-		// Brief delay so Close has a chance to enter the wait.
-		time.Sleep(20 * time.Millisecond)
-		sess.lifecycle.reconnectMu.Lock()
-		if sess.lifecycle.reconnectDone != nil {
-			close(sess.lifecycle.reconnectDone)
-			sess.lifecycle.reconnectDone = nil
-		}
-		sess.lifecycle.reconnectMu.Unlock()
-	}()
-
-	// Goroutine B: Close-equivalent (transition to Closed, wait on reconnectDone); real Close() walks
-	// the cache and calls Client methods that need a live transport.
-	sess.lifecycle.state.set(SessionStateClosed)
-	close(sess.lifecycle.closedCh)
-	sess.lifecycle.reconnectMu.Lock()
-	ch := sess.lifecycle.reconnectDone
-	sess.lifecycle.reconnectMu.Unlock()
-	if ch != nil {
-		select {
-		case <-ch:
-			// success — reconnect goroutine exited cleanly.
-		case <-time.After(2 * time.Second):
-			t.Fatal("Close during reconnect: reconnectDone never closed")
-		}
+	sess := newDialableTestSession(t, "127.0.0.1", 1, 0)
+	sh := sess.startShell()
+	sh.postWait(shellMsg{do: func(sh *shell) { sh.connPublished(SessionStateReconnecting) }})
+	done := waitForReconnectReturns(sess)
+	_ = sess.Close()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not release a read waiting out the reconnect")
 	}
-	// Wait the waitGroup — should be a no-op since we never Add'd.
-	sess.lifecycle.waitGroup.Wait()
 }
 
 // TestReconnectExhaustsMaxAttemptsTransitionsToClosed verifies that exhausting maxReconnectAttempts
 // moves the FSM to Closed instead of leaving it stuck in Reconnecting. A synthetic Session with an
-// unreachable ip/port makes dialAndStart fail at once, with tearDownAndReset's fields initialized.
+// unreachable ip/port makes dialAndStart fail at once, with closeClient's fields initialized.
 // Validates: max-attempts exhaustion → FSM Closed (not stuck Reconnecting).
 func TestReconnectExhaustsMaxAttemptsTransitionsToClosed(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -133,7 +64,7 @@ func TestReconnectExhaustsMaxAttemptsTransitionsToClosed(t *testing.T) {
 	sess := &Session{
 		ip:            "127.0.0.1",
 		port:          1, // port 1 is always refused on loopback — instant TCP RST
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
 		lifecycle: &sessionLifecycle{
@@ -190,7 +121,7 @@ func TestReconnectExhaustConcurrentClose_NoPanic(t *testing.T) {
 		sess := &Session{
 			ip:            "127.0.0.1",
 			port:          1, // refused on loopback
-			notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+			notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time)},
 			cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 			logger:        getDefaultLogger(),
 			lifecycle: &sessionLifecycle{
@@ -259,7 +190,7 @@ func TestReconnect_WipesActiveNotificationsBeforeRetryLoop(t *testing.T) {
 	sess := &Session{
 		ip:            "127.0.0.1",
 		port:          1, // refused on loopback — Reconnect exhausts attempts
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
 		lifecycle: &sessionLifecycle{

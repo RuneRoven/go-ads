@@ -424,7 +424,7 @@ func TestPeerRoute_AdoptionAfterTeardownIsRefused(t *testing.T) {
 	var ne net.Error
 	if errors.As(rerr, &ne) && ne.Timeout() {
 		t.Error("the refused connection was left open (read timed out instead of seeing EOF): " +
-			"its reader is still blocked in io.ReadFull, which is what hangs tearDownAndReset's wait")
+			"its reader is still blocked in io.ReadFull, which is what hangs closeClient's wait")
 	}
 }
 

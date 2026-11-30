@@ -7,8 +7,6 @@ import (
 	"log/slog"
 	"math"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -667,7 +665,8 @@ func TestNotification_ListenerPathTriggersIgnoreMarksOtherHandles(t *testing.T) 
 
 // Validates: consumeStaleFlag idempotency.
 func TestSession_ConsumeStaleFlag_IdempotentSecondCallEmpty(t *testing.T) {
-	sess := &Session{}
+	sess := newNotifTestSession()
+	sess.notifications.activeNotifications[99] = activeNotification{Sym: &symbol{FullName: "a"}}
 	sess.markSymbolStale(99, ReasonSymbolNotFound)
 	r, ok := sess.consumeStaleFlag(99)
 	if !ok || r != ReasonSymbolNotFound {
@@ -681,218 +680,55 @@ func TestSession_ConsumeStaleFlag_IdempotentSecondCallEmpty(t *testing.T) {
 
 // --- Fix 1 (orphan-Delete on unknown handle) ---
 
-// TestOrphanDelete_FiresOnUnknownHandleOutsideRaceWindow verifies that an
-// unknown-handle notification arriving past the first-sample-race window
-// schedules an async DeleteDeviceNotification on the PLC, so PLC handle
-// table slots leaked by prior processes don't accumulate.
-func TestOrphanDelete_FiresOnUnknownHandleOutsideRaceWindow(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	var deleted atomic.Int32
-	var seenHandle atomic.Uint32
-	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
-		deleted.Add(1)
-		seenHandle.Store(h)
-		return ReturnCodeNoErrors
-	})
-
-	sess, c := newWiredTestSession(t, srv)
-	c.SetNotificationHandler(sess.handleNotification)
-	// Push lastSubscribeNs far into the past so the race-window guard
-	// passes and the default (Warn + orphan-Delete) branch fires.
-	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
-
-	pkt := buildNotificationPacket(0xDEADBEEF, 0, []byte{0x01, 0x02})
-	if err := sess.drivePacket(sess.lifecycle.ctx, pkt); err != nil {
-		t.Fatalf("drivePacket: %v", err)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for deleted.Load() == 0 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := deleted.Load(); got != 1 {
-		t.Fatalf("Delete RPC calls = %d, want 1", got)
-	}
-	if h := seenHandle.Load(); h != 0xDEADBEEF {
-		t.Errorf("deleted handle = 0x%X, want 0xDEADBEEF", h)
-	}
+// orphanReported reports whether dispatch handed h to the subs table.
+func orphanReported(sess *Session, h uint32) bool {
+	sess.notifications.orphanMu.Lock()
+	defer sess.notifications.orphanMu.Unlock()
+	_, ok := sess.notifications.orphanSeen[h]
+	return ok
 }
 
-// TestOrphanDelete_ThrottledOnRepeatedHandle: same orphan handle arriving
-// at high rate must trigger Delete only once within the 60s throttle window.
-func TestOrphanDelete_ThrottledOnRepeatedHandle(t *testing.T) {
+// An unknown handle past the first-sample window is reported, each handle on its own.
+func TestOrphanReport_UnknownHandlesAreReported(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-
-	var deleted atomic.Int32
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		deleted.Add(1)
-		return ReturnCodeNoErrors
-	})
-
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
 	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
-
-	for i := 0; i < 10; i++ {
-		pkt := buildNotificationPacket(0xCAFE, 0, []byte{0xAA})
-		_ = sess.drivePacket(sess.lifecycle.ctx, pkt)
-	}
-
-	// Wait for any in-flight Delete to settle.
-	time.Sleep(300 * time.Millisecond)
-	if got := deleted.Load(); got != 1 {
-		t.Errorf("Delete RPC calls = %d, want 1 (throttle should suppress repeats within 60s)", got)
-	}
-}
-
-// TestOrphanDelete_DistinctHandlesNotThrottled verifies the throttle is
-// per-handle: different orphan handles each get a Delete attempt.
-func TestOrphanDelete_DistinctHandlesNotThrottled(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	var deleted atomic.Int32
-	seen := make(map[uint32]bool)
-	var mu sync.Mutex
-	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
-		mu.Lock()
-		seen[h] = true
-		mu.Unlock()
-		deleted.Add(1)
-		return ReturnCodeNoErrors
-	})
-
-	sess, c := newWiredTestSession(t, srv)
-	c.SetNotificationHandler(sess.handleNotification)
-	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
-
 	for _, h := range []uint32{0xAAA, 0xBBB, 0xCCC} {
-		pkt := buildNotificationPacket(h, 0, []byte{0x00})
-		_ = sess.drivePacket(sess.lifecycle.ctx, pkt)
-	}
-
-	deadline := time.Now().Add(2 * time.Second)
-	for deleted.Load() < 3 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if got := deleted.Load(); got != 3 {
-		t.Fatalf("Delete RPC calls = %d, want 3", got)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	for _, h := range []uint32{0xAAA, 0xBBB, 0xCCC} {
-		if !seen[h] {
-			t.Errorf("orphan handle 0x%X not deleted", h)
+		if err := sess.drivePacket(sess.lifecycle.ctx, buildNotificationPacket(h, 0, []byte{0x00})); err != nil {
+			t.Fatalf("drivePacket: %v", err)
+		}
+		if !orphanReported(sess, h) {
+			t.Errorf("unknown handle 0x%X was not reported", h)
 		}
 	}
 }
 
-// TestOrphanDelete_SuppressedDuringRaceWindow: unknown handle arriving
-// within 100ms of a successful subscribe (first-sample-race) must NOT fire
-// orphan-Delete — that handle is most likely our own pending subscribe.
-func TestOrphanDelete_SuppressedDuringRaceWindow(t *testing.T) {
+// Within the first-sample window an unknown handle is most likely our own pending add.
+func TestOrphanReport_SuppressedDuringRaceWindow(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-
-	var deleted atomic.Int32
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		deleted.Add(1)
-		return ReturnCodeNoErrors
-	})
-
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
-	// Mark lastSubscribeNs as just now — race-window active.
 	sess.notifications.lastSubscribeNs.Store(monoNanos())
-
-	pkt := buildNotificationPacket(0xBEEF, 0, []byte{0x42})
-	_ = sess.drivePacket(sess.lifecycle.ctx, pkt)
-
-	time.Sleep(200 * time.Millisecond)
-	if got := deleted.Load(); got != 0 {
-		t.Errorf("Delete RPC calls = %d, want 0 (race-window must suppress orphan-Delete)", got)
+	_ = sess.drivePacket(sess.lifecycle.ctx, buildNotificationPacket(0xBEEF, 0, []byte{0x42}))
+	if orphanReported(sess, 0xBEEF) {
+		t.Error("a handle inside the first-sample window was reported as an orphan")
 	}
 }
 
-// TestOrphanDelete_SuppressedDuringReconnect: FSM state Reconnecting must
-// suppress orphan-Delete. Old subscriptions are being explicitly cleaned
-// up by Fix 3's post-dial Delete path; firing async orphan-Deletes during
-// the reconnect window would race with that cleanup.
-func TestOrphanDelete_SuppressedDuringReconnect(t *testing.T) {
+// While reconnecting, unknown handles belong to the connection being replaced.
+func TestOrphanReport_SuppressedDuringReconnect(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
-
-	var deleted atomic.Int32
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		deleted.Add(1)
-		return ReturnCodeNoErrors
-	})
-
 	sess, c := newWiredTestSession(t, srv)
 	c.SetNotificationHandler(sess.handleNotification)
 	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
-	// Walk FSM into Reconnecting state.
 	sess.lifecycle.state.value.Store(uint32(SessionStateReconnecting))
-
-	pkt := buildNotificationPacket(0x1111, 0, []byte{0x00})
-	_ = sess.drivePacket(sess.lifecycle.ctx, pkt)
-
-	time.Sleep(200 * time.Millisecond)
-	if got := deleted.Load(); got != 0 {
-		t.Errorf("Delete RPC calls = %d, want 0 (Reconnecting state must suppress orphan-Delete)", got)
-	}
-}
-
-// TestOrphanDelete_AbortsWhenHandleReappearsInActiveNotifications guards the race where a
-// concurrent AddSymbolNotification commits the same handle between scheduling and firing the
-// Delete RPC; the re-check before the RPC must abort. Tested directly: racing the orphan
-// goroutine was flaky.
-func TestOrphanDelete_AbortsWhenHandleReappearsInActiveNotifications(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	sess, _ := newWiredTestSession(t, srv)
-
-	if reason, abort := sess.orphanDeleteAbortReason(0xACEACE); abort {
-		t.Fatalf("a handle nobody owns aborted the delete: %s", reason)
-	}
-	sess.notifications.lock.Lock()
-	sess.notifications.activeNotifications[0xACEACE] = activeNotification{Sym: &symbol{FullName: "MAIN.x"}}
-	sess.notifications.lock.Unlock()
-	if _, abort := sess.orphanDeleteAbortReason(0xACEACE); !abort {
-		t.Error("a handle back in activeNotifications did not abort the delete")
-	}
-}
-
-// TestOrphanDelete_RPCFailureNonFatal: PLC returning an error for the
-// Delete RPC must not panic, leak goroutines, or skip the throttle update.
-func TestOrphanDelete_RPCFailureNonFatal(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		return ReturnCodeDeviceError
-	})
-
-	sess, c := newWiredTestSession(t, srv)
-	c.SetNotificationHandler(sess.handleNotification)
-	sess.notifications.lastSubscribeNs.Store(monoAt(-1 * time.Second))
-
-	pkt := buildNotificationPacket(0x9999, 0, []byte{0x00})
-	if err := sess.drivePacket(sess.lifecycle.ctx, pkt); err != nil {
-		t.Fatalf("drivePacket returned error on PLC-side Delete failure: %v", err)
-	}
-
-	time.Sleep(300 * time.Millisecond)
-	// Throttle must still have recorded the attempt — second drive should be throttled.
-	pkt2 := buildNotificationPacket(0x9999, 0, []byte{0x00})
-	_ = sess.drivePacket(sess.lifecycle.ctx, pkt2)
-	time.Sleep(100 * time.Millisecond)
-	// Verify Session not closed/panicked: a benign op should succeed.
-	if sess.isClosed() {
-		t.Error("session unexpectedly closed after orphan-Delete RPC failure")
+	_ = sess.drivePacket(sess.lifecycle.ctx, buildNotificationPacket(0x1111, 0, []byte{0x00}))
+	if orphanReported(sess, 0x1111) {
+		t.Error("a handle seen while reconnecting was reported as an orphan")
 	}
 }
 

@@ -886,7 +886,7 @@ go test -tags integration -v -timeout 60s
 go test -tags integration -run TestIntegrationConnect -v -timeout 30s
 ```
 
-**Symbol browse test** (`browse_test.go`) — connects to a PLC, loads all symbols slowly (chunked reads with delays to avoid disrupting real-time tasks), and writes a `.var` file documenting every symbol:
+**Symbol browse test** (`sym_browse_test.go`) — connects to a PLC, loads all symbols slowly (chunked reads with delays to avoid disrupting real-time tasks), and writes a `.var` file documenting every symbol:
 
 ```bash
 set -a && source .env.integration && set +a

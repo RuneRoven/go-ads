@@ -229,8 +229,12 @@ var (
 		r := actRoute{Gen: m.gen, Heal: heal, First: m.first(), Resume: routeResume{Phase: m.route.phase, Deadline: m.route.deadline}}
 		return m.startStep(r, m.opts.step)
 	})
-	coEnterReloading = connDo("reload symbols", func(m *connMachine) []action {
-		return m.startStep(actReload{Gen: m.gen, First: m.first()}, m.opts.step)
+	coEnterReloading = connDo("release owed, reload symbols", func(m *connMachine) []action {
+		out := m.startStep(actReload{Gen: m.gen, First: m.first()}, m.opts.step)
+		if m.first() {
+			return out
+		}
+		return append(out, actSubsCmd{Ev: subsEvent{Kind: subsKindRelease}})
 	})
 	coExitStep    = connDo("stop step, cancel worker", func(m *connMachine) []action { return append(m.timers.stop(connTimerStep), actCancelWorker{}) })
 	coEnterRedial = connDo("close socket, wait", func(m *connMachine) []action {
@@ -518,7 +522,7 @@ func (m *connMachine) forLink(ev connEvent) bool {
 
 func (m *connMachine) settleSession() []action {
 	m.refresh()
-	if err := m.ctl.settle(m.in, m.run); err != nil {
+	if err := m.ctl.Settle(m.in, m.run); err != nil {
 		m.out = append(m.out, actLogUnexpected{Reason: err.Error()})
 	}
 	return m.out

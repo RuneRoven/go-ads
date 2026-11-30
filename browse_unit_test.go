@@ -7,7 +7,7 @@ import (
 // TestBrowseSymbols_VirtualRootGroupingPreservesCase validates that virtual
 // root-level groupings (where no symbol exists for the prefix itself, only
 // for child paths) display in the original PLC casing, not the lowercased
-// cache-key form. Regression test for browse.go::browseRoot.
+// cache-key form. Regression test for sym_browse.go::browseRoot.
 func TestBrowseSymbols_VirtualRootGroupingPreservesCase(t *testing.T) {
 	sess := newTestConnection()
 	defer sess.lifecycle.shutdown()

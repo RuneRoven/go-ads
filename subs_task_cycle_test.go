@@ -145,7 +145,7 @@ func TestDiagnostics_RunWithoutHeartbeat(t *testing.T) {
 	defer srv.stop()
 	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat(), WithTaskMonitor(time.Minute))
 	sess.taskMonitorInterval = 100 * time.Millisecond // the option's floor is 10 s
-	sess.startDiagnostics()
+	sess.startShell().postWait(shellMsg{do: (*shell).startDiagnostics})
 	deadline := time.Now().Add(5 * time.Second)
 	for framesToPort(srv, realtimePort) == 0 {
 		if time.Now().After(deadline) {

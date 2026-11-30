@@ -80,14 +80,11 @@ const persistAfter = time.Minute
 // persistLog sets the level of a failure that repeats while it lasts: Warn the
 // first time, Error once per persistAfter while it persists, Debug otherwise.
 type persistLog struct {
-	mu       sync.Mutex
 	since    time.Time
 	lastLoud time.Time
 }
 
 func (p *persistLog) level(now time.Time) slog.Level {
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	switch {
 	case p.since.IsZero():
 		p.since, p.lastLoud = now, now
@@ -102,9 +99,7 @@ func (p *persistLog) level(now time.Time) slog.Level {
 
 // reset ends the streak; the next failure starts a new one at Warn.
 func (p *persistLog) reset() {
-	p.mu.Lock()
 	p.since, p.lastLoud = time.Time{}, time.Time{}
-	p.mu.Unlock()
 }
 
 // processStart anchors monoNanos; set once, never written again.

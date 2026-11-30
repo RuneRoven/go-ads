@@ -47,10 +47,6 @@ type sessionLifecycle struct {
 	parentCtx context.Context
 	ctx       context.Context
 	shutdown  context.CancelFunc
-	waitGroup sync.WaitGroup
-
-	reconnectMu   sync.Mutex // protects reconnectDone
-	reconnectDone chan struct{}
 
 	// unservedCooldown pauses reconnects after N dials that connected but got no reply: the router
 	// keeps one TCP per host (Beckhoff #85), so redialing sustains the unserved state. Zero = default.
@@ -69,9 +65,6 @@ type sessionLifecycle struct {
 	// shutdownOnce guards terminal teardown, which has two entry points; gating on winning
 	// the FSM transition let the loser skip it, leaving socket, listener and workers up.
 	shutdownOnce sync.Once
-	// spawnMu makes "closed?" and "register a goroutine" one decision: a bare isClosed()
-	// before waitGroup.Add races Wait and panics, including from user goroutines.
-	spawnMu sync.Mutex // guards close(closedCh) so Close() and Reconnect-exhaustion can both fire safely
 
 	// The FSM state plus the epoch counter, the source of truth for closed and reconnecting.
 	// epoch bumps on every Connected entry and on cache swaps outside Reloading.
@@ -144,8 +137,6 @@ type Session struct {
 
 	// gate keeps recurring warnings to one per scope or interval; the rest go to Debug.
 	gate logGate
-	// reconnectLog sets the level of the failed reconnect attempts of one outage.
-	reconnectLog persistLog
 
 	// The PLC's task table, read lazily per connection for the notification
 	// cycle warnings; see checkNotificationCycles.
@@ -174,8 +165,7 @@ type Session struct {
 	// notificationChannel, lastSubscribeNs).
 	notifications *notificationManager
 
-	// Lifecycle FSM (ctx, shutdown, waitGroup, reconnect/closed flags + channels,
-	// generation counter, retry policy).
+	// Lifecycle: ctx, shutdown, closed signal, published state and epoch.
 	lifecycle *sessionLifecycle
 
 	requestTimeout time.Duration
@@ -185,7 +175,7 @@ type Session struct {
 	// opens back to us, for devices that answer there. See WithAmsPeerListen.
 	peerListenPort int
 	peerLn         net.Listener
-	// peerWG tracks the accept loop. Not lifecycle.waitGroup: tearDownAndReset waits that on
+	// peerWG tracks the accept loop. Not the client's group: closeClient waits that on
 	// every reconnect, but this listener lives until Close, so sharing deadlocks the first teardown.
 	peerWG sync.WaitGroup
 	// peerMu guards peerLn: sync.Once orders only Do callers and Close never calls it;
@@ -206,9 +196,6 @@ type Session struct {
 	// Heartbeat: an internal cyclic notification whose silence proves the caller's
 	// subscriptions have died. See notificationManager.heartbeatHandle.
 	heartbeatInterval time.Duration
-	// runtimeLeftRun is set when the runtime leaves or enters RUN and cleared by
-	// the next recovery at once: a loss across a restart is not an overload.
-	runtimeLeftRun atomic.Bool
 	// taskMonitorInterval enables the task statistics check; 0 = off.
 	taskMonitorInterval time.Duration
 	heartbeatMissed     int
@@ -226,8 +213,8 @@ type Session struct {
 	stateWatchInterval time.Duration
 	stateWatchDisabled bool
 
-	// wg holds the goroutines that live as long as the session; Close waits for
-	// it. Per-connection goroutines are on lifecycle.waitGroup.
+	// wg holds the shell and every goroutine it spawns; Close waits for it.
+	// Per-connection workers are on the Client's own group.
 	wg sync.WaitGroup
 	// The shell runs the state tables; it starts on first use and ends at Close.
 	shellOnce sync.Once
@@ -259,16 +246,10 @@ type Session struct {
 	versionCallback   func(reason Reason)
 	maxReloadAttempts int
 	reloadWindow      time.Duration
-	reloadAttempts    []time.Time
-	reloadMu          sync.Mutex
 	reloadInProgress  atomic.Bool
 	// reloadOnRun holds a reload that found the PLC outside RUN; the next RUN
 	// starts it.
-	reloadOnRun    atomic.Bool
-	staleMu        sync.Mutex
-	staleSnap      *staleSnapshot // guarded by staleMu
-	staleHandles   map[uint32]Reason
-	staleHandlesMu sync.Mutex
+	reloadOnRun atomic.Bool
 
 	// Route registration config (populated by WithRoute / WithForceRouteRegistration).
 	route *routeManager
@@ -329,7 +310,6 @@ func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) 
 		notifications: &notificationManager{
 			activeNotifications: make(map[uint32]activeNotification),
 			orphanSeen:          make(map[uint32]time.Time),
-			orphanSem:           make(chan struct{}, orphanDeleteMaxConcurrency),
 		},
 		cache: &symbolCache{
 			symbols:         map[string]*symbol{},
@@ -585,7 +565,6 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	}
 	if local {
 		if err := sess.localHandshake(); err != nil {
-			sess.tearDownAndReset()
 			return err
 		}
 	}
@@ -612,8 +591,7 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 			}
 			if rerr != nil {
 				// WithRoute is explicit: swallowing this leaves later commands failing with TargetNotFound
-				// on a "successful" connection. Tear down first; a Client is already published.
-				sess.tearDownAndReset()
+				// on a "successful" connection. The table closes the published Client.
 				return fmt.Errorf("route registration failed during connect: %w", rerr)
 			}
 			if registered {
@@ -645,7 +623,6 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 					if ferr != nil {
 						err = fmt.Errorf("%w (the peer-route fallback could not run: %w)", err, ferr)
 					}
-					sess.tearDownAndReset()
 					return fmt.Errorf("route registration during connect: %w", err)
 				}
 			} else {
@@ -672,7 +649,6 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 				hint = establishedDropHint()
 				verdict = ErrEstablishedDropped
 			}
-			sess.tearDownAndReset()
 			return fmt.Errorf("transport dropped during connect to %s: %w: %w (%s)",
 				sess.ip, verdict, err, hint)
 		case isUnservedError(err):
@@ -686,7 +662,6 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 					haveVersion = false // the probe above never got a value
 					break
 				}
-				sess.tearDownAndReset()
 				hint := "a stale or duplicate route entry for source NetID " + sess.sourceAddr().NetIDString() +
 					", or another client using this IP, can hold a TwinCAT router in this state"
 				if ferr != nil {
@@ -1104,40 +1079,43 @@ func (sess *Session) handleStaleDetection(rc ReturnCode) (stale bool, reason Rea
 // markSymbolStale flags handle h's next sample as Update.Stale=true with Update.Reason=reason.
 // One-shot: consumed on first delivery via consumeStaleFlag (R-NOT-017).
 func (sess *Session) markSymbolStale(handle uint32, reason Reason) {
-	sess.staleHandlesMu.Lock()
-	defer sess.staleHandlesMu.Unlock()
-	if sess.staleHandles == nil {
-		sess.staleHandles = map[uint32]Reason{}
+	m := sess.notifications
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	if e, ok := m.activeNotifications[handle]; ok {
+		e.stale = reason
+		m.activeNotifications[handle] = e
 	}
-	sess.staleHandles[handle] = reason
 }
 
 // consumeStaleFlag returns the pending stale reason for handle h and
 // clears the entry. Returns ("", false) if no pending flag (R-NOT-017).
 func (sess *Session) consumeStaleFlag(handle uint32) (Reason, bool) {
-	sess.staleHandlesMu.Lock()
-	defer sess.staleHandlesMu.Unlock()
-	r, ok := sess.staleHandles[handle]
-	if ok {
-		delete(sess.staleHandles, handle)
+	m := sess.notifications
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	e, ok := m.activeNotifications[handle]
+	if !ok || e.stale == "" {
+		return "", false
 	}
-	return r, ok
+	r := e.stale
+	e.stale = ""
+	m.activeNotifications[handle] = e
+	return r, true
 }
 
-// markAllHandlesStale flags every active handle's next sample. Lock order: notifications.lock,
-// then staleHandlesMu, never cache.lock. Nil-guarded for bare Session{} literals in tests.
+// markAllHandlesStale flags every active handle's next sample. Nil-guarded for
+// bare Session{} literals in tests.
 func (sess *Session) markAllHandlesStale(reason Reason) {
 	if sess.notifications == nil {
 		return
 	}
-	sess.notifications.lock.Lock()
-	handles := make([]uint32, 0, len(sess.notifications.activeNotifications))
-	for h := range sess.notifications.activeNotifications {
-		handles = append(handles, h)
-	}
-	sess.notifications.lock.Unlock()
-	for _, h := range handles {
-		sess.markSymbolStale(h, reason)
+	m := sess.notifications
+	m.lock.Lock()
+	defer m.lock.Unlock()
+	for h, e := range m.activeNotifications {
+		e.stale = reason
+		m.activeNotifications[h] = e
 	}
 }
 
@@ -1153,50 +1131,52 @@ func (sess *Session) closeOnStaleDetection(reason Reason) {
 	}
 }
 
-// tryRecordReloadAttempt prunes attempts outside the sliding window, records a new one and
-// returns true. False when the cap is exhausted: caller MUST degrade to Ignore (R-CACHE-013).
-func (sess *Session) tryRecordReloadAttempt() bool {
-	sess.reloadMu.Lock()
-	defer sess.reloadMu.Unlock()
-	now := time.Now()
-	cutoff := now.Add(-sess.reloadWindow)
-	pruned := sess.reloadAttempts[:0]
-	for _, t := range sess.reloadAttempts {
+// reloadCap is the sliding-window cap on auto-reloads (R-CACHE-013).
+type reloadCap struct{ attempts []time.Time }
+
+// try prunes attempts outside window, records one at now and returns true;
+// false when max are in the window: the caller degrades to Ignore.
+func (r *reloadCap) try(now time.Time, maxAttempts int, window time.Duration) bool {
+	cutoff := now.Add(-window)
+	pruned := r.attempts[:0]
+	for _, t := range r.attempts {
 		if t.After(cutoff) {
 			pruned = append(pruned, t)
 		}
 	}
-	sess.reloadAttempts = pruned
-	if len(sess.reloadAttempts) >= sess.maxReloadAttempts {
+	r.attempts = pruned
+	if len(r.attempts) >= maxAttempts {
 		return false
 	}
-	sess.reloadAttempts = append(sess.reloadAttempts, now)
+	r.attempts = append(r.attempts, now)
 	return true
 }
 
-// startAutoReload hands a stale detection to the conn table, which reloads as
-// a check. Capped (R-CACHE-013): past the cap it degrades to Ignore.
+// startAutoReload hands a stale detection to the shell without waiting: the
+// caller may be the reader or the shell itself.
 func (sess *Session) startAutoReload(reason Reason) {
+	sh := sess.sh.Load()
+	if sh == nil || !sh.trySend(shellMsg{do: func(sh *shell) { sh.autoReload(reason) }}) {
+		sess.reloadInProgress.Store(false) // a later detection asks again
+	}
+}
+
+// autoReload asks the conn table for a reload as a check. Capped (R-CACHE-013):
+// past the cap it degrades to Ignore.
+func (sh *shell) autoReload(reason Reason) {
+	sess := sh.sess
 	if sess.parkReloadOutsideRun() {
 		sess.reloadInProgress.Store(false)
 		return
 	}
-	if !sess.tryRecordReloadAttempt() {
+	if !sh.reloads.try(time.Now(), sess.maxReloadAttempts, sess.reloadWindow) {
 		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolReloadCapExhausted, nil, "reload cap exhausted - degrading to Ignore", "reason", reason, "max", sess.maxReloadAttempts, "window", sess.reloadWindow)
 		sess.markAllHandlesStale(reason) // what Ignore does: the next samples carry the flag
 		sess.tellVersion(ReasonReloadCapExhausted)
 		sess.reloadInProgress.Store(false)
 		return
 	}
-	// Off the caller's path: it may be the reader or the shell itself.
-	posted := sess.trackGoroutineOn(&sess.wg, func() {
-		if sh := sess.sh.Load(); sh == nil || !sh.send(shellMsg{conn: &connEvent{Kind: connKindStale}}) {
-			sess.reloadInProgress.Store(false)
-		}
-	})
-	if !posted {
-		sess.reloadInProgress.Store(false)
-	}
+	kick(sh.staleKick)
 }
 
 // staleSnapshot is what an auto-reload found in use before it dropped every
@@ -1207,50 +1187,32 @@ type staleSnapshot struct {
 	fullTable bool
 }
 
-var errReloadParked = errors.New("ads: the auto-reload waits for the PLC to return to RUN")
-
-// autoReloadPass is one pass of an auto-reload run by the conn table.
-func (sess *Session) autoReloadPass(ctx context.Context) error {
-	snap := sess.takeStaleSnapshot(ctx)
+// autoReloadPass is one pass of an auto-reload run by the conn table, on the
+// snapshot the shell took when the reload began.
+func (sess *Session) autoReloadPass(ctx context.Context, snap *staleSnapshot) error {
+	if snap == nil {
+		return nil
+	}
 	if _, err := sess.checkSymbolsInUse(ctx, snap.inUse, snap.types, snap.fullTable); err != nil {
 		if sess.parkReloadOutsideRun() {
 			return errReloadParked
 		}
 		return err
 	}
-	sess.forgetStaleSnapshot()
 	return nil
 }
 
-// takeStaleSnapshot returns the snapshot, taking it on the first pass: flags samples, moves the
-// epoch, drops every handle at once as a dead number can return for another variable (R-CACHE-004).
-func (sess *Session) takeStaleSnapshot(ctx context.Context) staleSnapshot {
-	sess.staleMu.Lock()
-	kept := sess.staleSnap
-	sess.staleMu.Unlock()
-	if kept != nil {
-		return *kept
-	}
+// newStaleSnapshot flags samples, moves the epoch and drops every handle at once, as a
+// dead number can return for another variable (R-CACHE-004). Runs on the shell.
+func (sess *Session) newStaleSnapshot(requested []string) *staleSnapshot {
 	sess.markAllHandlesStale(ReasonReloadInProgress)
 	sess.logger.Info("auto-reload starting")
 	sess.bumpEpoch()
-	inUse, types, fullTable := sess.symbolsInUse()
+	inUse, types, fullTable := sess.symbolsInUse(requested)
 	sess.cache.lock.Lock()
 	zeroOldSymbolHandles(sess.cache.symbols)
 	sess.cache.lock.Unlock()
-	snap := staleSnapshot{inUse: inUse, types: types, fullTable: fullTable}
-	sess.staleMu.Lock()
-	if ctx.Err() == nil { // a check the table dropped keeps nothing for the next
-		sess.staleSnap = &snap
-	}
-	sess.staleMu.Unlock()
-	return snap
-}
-
-func (sess *Session) forgetStaleSnapshot() {
-	sess.staleMu.Lock()
-	sess.staleSnap = nil
-	sess.staleMu.Unlock()
+	return &staleSnapshot{inUse: inUse, types: types, fullTable: fullTable}
 }
 
 // parkReloadOutsideRun defers the reload to the next RUN when the PLC is known
@@ -1278,42 +1240,9 @@ func (sess *Session) reloadSymbolsAndResubscribe(ctx context.Context) error {
 	return nil
 }
 
-// trackGoroutine registers a goroutine with the session WaitGroup and starts it, refusing once
-// closed. Callers holding resources for it (semaphore slot, throttle entry) must release on false.
-func (sess *Session) trackGoroutine(fn func()) bool {
-	return sess.trackGoroutineOn(&sess.lifecycle.waitGroup, fn)
-}
-
-// trackGoroutineOn uses a given WaitGroup. tearDownAndReset waits lifecycle.waitGroup on every
-// reconnect: only self-finishing goroutines belong there; session-lived ones need their own group.
-func (sess *Session) trackGoroutineOn(wg *sync.WaitGroup, fn func()) bool {
-	sess.lifecycle.spawnMu.Lock()
-	defer sess.lifecycle.spawnMu.Unlock()
-	// closedCh, not isClosed(): it closes first, including on paths like giveUpReconnecting that
-	// signal shutdown before the FSM settles, so the earliest signal gates the Add.
-	select {
-	case <-sess.lifecycle.closedCh:
-		return false
-	default:
-	}
-	if sess.isClosed() {
-		return false
-	}
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		fn()
-	}()
-	return true
-}
-
 // markClosed closes the closedCh signal channel exactly once. Safe for
 // concurrent invocation from Close() and from Reconnect-exhaustion path.
 func (sess *Session) markClosed() {
-	// Under spawnMu so it pairs with trackGoroutine: afterwards every registration sees the
-	// session closed and declines, so the following Wait cannot race an Add.
-	sess.lifecycle.spawnMu.Lock()
-	defer sess.lifecycle.spawnMu.Unlock()
 	sess.lifecycle.closedOnce.Do(func() {
 		close(sess.lifecycle.closedCh)
 	})
@@ -1385,7 +1314,7 @@ func (sess *Session) shutdownTransport(wasDisconnected bool) {
 		if c := sess.client.Load(); c != nil {
 			// Close the socket to unblock listen(), which may be stuck in ReadFull.
 			c.closeConn()
-			c.markDropped() // same reason as in tearDownAndReset
+			c.markDropped() // same reason as in closeClient
 			// Adopted inbound connections have their own readers; closing the sockets
 			// is what lets those readers return.
 			c.closePeerConns()
@@ -1410,8 +1339,9 @@ func (sess *Session) Close() error {
 	sess.lifecycle.state.set(SessionStateClosed)
 	sess.markClosed()
 	sess.shutdownTransport(wasDisconnected)
-	// Waited after the cancel and socket close above, so anything in flight
-	// aborts rather than holding this up.
+	// After the socket close, so work in flight aborts. shellOnce puts a starting
+	// shell's Add before this Wait; only the shell adds after that.
+	sess.shellOnce.Do(func() {})
 	sess.wg.Wait()
 	if cb := sess.cbs.Load(); cb != nil {
 		cb.stop()
@@ -1424,16 +1354,9 @@ func (sess *Session) Close() error {
 		c.closePeerConns()
 		c.waitGroup.Wait()
 	}
-	sess.lifecycle.waitGroup.Wait()
 	sess.logger.Info("Close DONE")
 	return nil
 }
-
-// ErrDisconnected indicates the underlying TCP connection is not available —
-// either Close() has been called or a reconnect has failed. Callers should use
-// errors.Is(err, ErrDisconnected) to detect this case. After Close, or once
-// reconnecting gave up, the error also matches ErrTransportClosed.
-var ErrDisconnected = errors.New("connection is disconnected")
 
 // errSessionClosed is returned by every call after Close, or after reconnecting
 // gave up. It matches both ErrDisconnected and ErrTransportClosed.
@@ -1457,11 +1380,6 @@ func (sess *Session) unservedCooldownDuration() time.Duration {
 		return d
 	}
 	return defaultUnservedCooldown
-}
-
-// reconnectAttemptsForTest exposes the dial counter to tests in this package.
-func (l *sessionLifecycle) reconnectAttemptsForTest() int64 {
-	return l.reconnectAttempts.Load()
 }
 
 // isDeviceAnswer reports whether err is an answer (ADS return code or router rejection, e.g.
@@ -1663,24 +1581,6 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 	}
 
 	return nil
-}
-
-// tearDownAndReset closes the current connection and waits for its workers and their work.
-// Used by Connect's post-route redial and the conn table's closeClient.
-func (sess *Session) tearDownAndReset() {
-	if c := sess.client.Load(); c != nil {
-		// The local port before the Close: it lines a drop up with a capture.
-		localPort := c.localPort()
-		_ = c.Close() // releases blocked requests, adopted sockets and the workers
-		if localPort != 0 {
-			sess.logger.Info("closed the TCP connection for a session reset", "localPort", localPort)
-		}
-	}
-	// spawnMu across the Wait: trackGoroutineOn takes it to Add, so nothing new
-	// starts while the connection's goroutines are waited for.
-	sess.lifecycle.spawnMu.Lock()
-	sess.lifecycle.waitGroup.Wait()
-	sess.lifecycle.spawnMu.Unlock()
 }
 
 // dialAndStart dials and starts a Client for the new connection, for Connect's
@@ -1991,29 +1891,27 @@ func (sess *Session) releaseRetiredHandles(c *Client, retired []retiredHandle) {
 
 // releaseRetiredNow releases the handles no subscription was added with.
 func (sess *Session) releaseRetiredNow(c *Client, retired []retiredHandle) {
-	sess.trackGoroutine(func() {
-		subscribed := map[*symbol]bool{}
-		sess.notifications.lock.Lock()
-		for _, e := range sess.notifications.activeNotifications {
-			subscribed[e.Sym] = true
+	subscribed := map[*symbol]bool{}
+	sess.notifications.lock.Lock()
+	for _, e := range sess.notifications.activeNotifications {
+		subscribed[e.Sym] = true
+	}
+	sess.notifications.lock.Unlock()
+	kept := 0
+	handles := make([]uint32, 0, len(retired))
+	for _, r := range retired {
+		if subscribed[r.sym] {
+			kept++
+			continue
 		}
-		sess.notifications.lock.Unlock()
-		kept := 0
-		handles := make([]uint32, 0, len(retired))
-		for _, r := range retired {
-			if subscribed[r.sym] {
-				kept++
-				continue
-			}
-			handles = append(handles, r.handle)
-		}
-		if len(handles) == 0 || sess.client.Load() != c || sess.isDisconnected() {
-			return
-		}
-		released, err := c.releaseHandles(sess.currentLifecycleCtx(), handles)
-		sess.logger.Debug("released replaced symbol handles",
-			"released", released, "keptForSubscriptions", kept, "of", len(retired), "error", err)
-	})
+		handles = append(handles, r.handle)
+	}
+	if len(handles) == 0 || sess.client.Load() != c || sess.isDisconnected() {
+		return
+	}
+	released, err := c.releaseHandles(sess.currentLifecycleCtx(), handles)
+	sess.logger.Debug("released replaced symbol handles",
+		"released", released, "keptForSubscriptions", kept, "of", len(retired), "error", err)
 }
 
 // loadSymbols loads symbol table and datatypes from the PLC, and saves the symbol version.
@@ -2118,12 +2016,6 @@ func isRunningInContainer() bool {
 	return strings.Contains(s, "docker") || strings.Contains(s, "containerd") ||
 		strings.Contains(s, "kubepods") || strings.Contains(s, "lxc")
 }
-
-// ErrRuntimeNotRunning is returned by symbol and subscription calls when the
-// system service reports the runtime is not in RUN. A refusal, not a retry: in
-// CONFIG the runtime port does not exist, so the call cannot succeed and attempting
-// it only yields a misleading AMS "port not found". The session keeps polling.
-var ErrRuntimeNotRunning = errors.New("ads: PLC runtime is not in RUN")
 
 // RuntimeState reads the device's ADS state from the system service port. This is
 // the SYSTEM's state, not the runtime port's: ADSStateConfig means no runtime port

@@ -9,7 +9,7 @@ import (
 )
 
 // Single-symbol ADS commands on *Client: Read, Write, WriteRead, ReadState, ReadDeviceInfo.
-// Cache-aware Session methods (ReadFromSymbol etc.) in symbol_access.go call these.
+// Cache-aware Session methods (ReadFromSymbol etc.) in sym_access.go call these.
 
 // Read issues ADS Read (cmd 2) against the given index group/offset.
 func (c *Client) Read(ctx context.Context, group uint32, offset uint32, length uint32) (data []byte, err error) {

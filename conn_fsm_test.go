@@ -90,7 +90,7 @@ func firstAction[A action](acts []action) (A, bool) {
 }
 
 func TestConnTableHasNoHoles(t *testing.T) {
-	if holes := connTable.check(connReceives); len(holes) > 0 {
+	if holes := connTable.Check(connReceives); len(holes) > 0 {
 		t.Errorf("conn table holes: %v", holes)
 	}
 }
@@ -636,7 +636,7 @@ func TestConn_DropDuringRestoreSuspendsSubs(t *testing.T) {
 }
 
 func TestLinkTableHasNoHoles(t *testing.T) {
-	if holes := linkTable.check(linkReceives); len(holes) > 0 {
+	if holes := linkTable.Check(linkReceives); len(holes) > 0 {
 		t.Errorf("link table holes: %v", holes)
 	}
 }
@@ -651,5 +651,25 @@ func TestLinkTimerArmedAndStoppedTogether(t *testing.T) {
 		if len(m.timers) > 0 {
 			t.Errorf("%v: Entry then Exit leaves timers %v armed", st, m.timers)
 		}
+	}
+}
+
+// A served route on a reconnect asks subs to release what the lost connection
+// still holds, before the reload: a reload that keeps failing then leaks nothing.
+func TestConn_ReloadAsksSubsToRelease(t *testing.T) {
+	r := newConnRig(t, testConnOpts())
+	r.toReady()
+	r.step(connEvent{Kind: connKindTransportError, Gen: r.m.gen, Err: errors.New("drop")})
+	r.fire(connTimerBackoff, connKindBackoff)
+	r.ok()         // dial
+	acts := r.ok() // route
+	released := false
+	for _, a := range acts {
+		if c, ok := a.(actSubsCmd); ok && c.Ev.Kind == subsKindRelease {
+			released = true
+		}
+	}
+	if !released {
+		t.Errorf("route served on a reconnect: no release asked of subs in %v", acts)
 	}
 }

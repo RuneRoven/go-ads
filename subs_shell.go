@@ -114,7 +114,7 @@ func (sh *shell) afterSubs() {
 	}
 	sh.settled = nil
 	for _, r := range sh.retired {
-		sess.releaseRetiredNow(r.c, r.handles)
+		sh.spawn(func() { sess.releaseRetiredNow(r.c, r.handles) })
 	}
 	sh.retired = nil
 }
@@ -240,9 +240,7 @@ func (sh *shell) startWorker(fn func(ctx context.Context)) {
 	}
 	ctx, cancel := context.WithCancel(parent)
 	sh.cancel = cancel
-	if !sh.sess.trackGoroutineOn(&sh.sess.wg, func() { defer cancel(); fn(ctx) }) {
-		cancel()
-	}
+	sh.spawn(func() { defer cancel(); fn(ctx) })
 }
 
 func (sh *shell) stopWorker() {
@@ -294,7 +292,7 @@ func (sh *shell) keepBeat() {
 	case b.frameless >= base*heartbeatFailuresBeforeReconnect:
 		sh.linkDead()
 	case b.frameless%base == 0:
-		sess.trackGoroutineOn(&sess.wg, func() { probeLink(sess, c, cycle) })
+		sh.spawn(func() { probeLink(sess, c, cycle) })
 	default:
 	}
 }
@@ -385,6 +383,9 @@ func (sess *Session) addBeat(ctx context.Context, sh *shell, a actAddBeat) {
 // per handle and which handles no delete reached.
 func (sess *Session) deleteHandles(ctx context.Context, sh *shell, a actDeleteHandles) {
 	ev := subsEvent{Kind: subsKindDeleteDone, Gen: a.Gen}
+	if a.Release {
+		ev.Kind = subsKindReleased
+	}
 	defer func() { sh.postWait(shellMsg{subs: &ev}) }()
 	ev.Codes, ev.Unreached = sess.deleteOnPLC(ctx, a.Handles)
 }

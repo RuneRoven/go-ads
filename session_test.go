@@ -347,17 +347,15 @@ func TestSession_HandleStaleDetection_Close(t *testing.T) {
 // until the per-window cap is reached, false after. Pure unit.
 // Validates: R-CACHE-013 (sliding-window cap).
 func TestSession_TryRecordReloadAttempt_CapEnforced(t *testing.T) {
-	sess := &Session{
-		maxReloadAttempts: 2,
-		reloadWindow:      10 * time.Second,
-	}
-	if !sess.tryRecordReloadAttempt() {
+	var r reloadCap
+	now := time.Unix(1000, 0)
+	if !r.try(now, 2, 10*time.Second) {
 		t.Error("attempt 1 must succeed")
 	}
-	if !sess.tryRecordReloadAttempt() {
+	if !r.try(now, 2, 10*time.Second) {
 		t.Error("attempt 2 must succeed")
 	}
-	if sess.tryRecordReloadAttempt() {
+	if r.try(now, 2, 10*time.Second) {
 		t.Error("attempt 3 must be rejected (cap=2)")
 	}
 }
@@ -367,19 +365,16 @@ func TestSession_TryRecordReloadAttempt_CapEnforced(t *testing.T) {
 //
 // Validates: R-CACHE-013 (sliding window).
 func TestSession_TryRecordReloadAttempt_SlidingWindow(t *testing.T) {
-	sess := &Session{
-		maxReloadAttempts: 2,
-		reloadWindow:      50 * time.Millisecond,
-	}
-	if !sess.tryRecordReloadAttempt() {
+	var r reloadCap
+	now := time.Unix(1000, 0)
+	if !r.try(now, 2, 50*time.Millisecond) {
 		t.Fatal("attempt 1")
 	}
-	if !sess.tryRecordReloadAttempt() {
+	if !r.try(now, 2, 50*time.Millisecond) {
 		t.Fatal("attempt 2")
 	}
-	// Wait for window to slide past.
-	time.Sleep(80 * time.Millisecond)
-	if !sess.tryRecordReloadAttempt() {
+	// The window slides past both.
+	if !r.try(now.Add(80*time.Millisecond), 2, 50*time.Millisecond) {
 		t.Error("attempt after window slide must succeed")
 	}
 }
@@ -990,7 +985,9 @@ func TestSession_AutoReload_CapExhaustedMarksHandlesStale(t *testing.T) {
 	sess.versionStrategy = SymbolVersionAutoReload
 	sess.maxReloadAttempts = 1
 	sess.reloadWindow = time.Minute
-	sess.reloadAttempts = []time.Time{time.Now()} // the cap is already spent
+	sess.startShell().postWait(shellMsg{do: func(sh *shell) {
+		sh.reloads.attempts = []time.Time{time.Now()} // the cap is already spent
+	}})
 
 	const h1, h2 uint32 = 11, 22
 	sess.notifications.lock.Lock()

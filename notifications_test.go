@@ -23,7 +23,7 @@ import (
 func newNotifTestSession() *Session {
 	return &Session{
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time)},
 		lifecycle:     &sessionLifecycle{closedCh: make(chan struct{})},
 		logger:        getDefaultLogger(),
 	}
@@ -541,9 +541,11 @@ func TestSumNotificationResultTriState(t *testing.T) {
 
 // reloadsStarted counts the reloads the session has let through its cap.
 func reloadsStarted(sess *Session) int {
-	sess.reloadMu.Lock()
-	defer sess.reloadMu.Unlock()
-	return len(sess.reloadAttempts)
+	n := 0
+	if sh := sess.sh.Load(); sh != nil {
+		sh.postWait(shellMsg{do: func(sh *shell) { n = len(sh.reloads.attempts) }})
+	}
+	return n
 }
 
 // seedStaleSymbol wires the stub for the TC3 runtime-restart case: 0x710 for staleHandle, a fresh

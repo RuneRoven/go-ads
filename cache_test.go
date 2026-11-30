@@ -19,7 +19,7 @@ import (
 func newCacheTestSession() *Session {
 	return &Session{
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time)},
 		lifecycle:     &sessionLifecycle{},
 		logger:        getDefaultLogger(),
 	}
@@ -175,7 +175,7 @@ func TestCacheEpoch_BumpsOnSwapNotInsert(t *testing.T) {
 }
 
 // R-CACHE-008 (never hold cache.lock and notifications.lock together) has no runtime test: it is
-// static (notification_api.go, dispatchSample ordering comments); no one-site mutation breaks it.
+// static (notif_manager.go, dispatchSample ordering comments); no one-site mutation breaks it.
 
 // A deadlock reporting as a failure, not a package timeout, is covered by the bounded wg.Wait in
 // TestCacheLock_GuardsMutations.

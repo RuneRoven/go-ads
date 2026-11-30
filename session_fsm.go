@@ -98,12 +98,12 @@ func (sess *Session) bumpEpoch() {
 // waitForReconnect blocks until an in-flight reconnect or close finishes. Retry helpers call
 // it before the epoch check, or a fast transport-down error returns before epoch advances.
 func (sess *Session) waitForReconnect() {
-	if sess.isClosed() {
+	sh := sess.sh.Load()
+	if sess.isClosed() || sh == nil {
 		return
 	}
-	sess.lifecycle.reconnectMu.Lock()
-	ch := sess.lifecycle.reconnectDone
-	sess.lifecycle.reconnectMu.Unlock()
+	var ch chan struct{}
+	sh.postWait(shellMsg{do: func(sh *shell) { ch = sh.reconnectDone }})
 	if ch == nil {
 		return
 	}

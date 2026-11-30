@@ -36,7 +36,6 @@ func newTestNotificationManager() *notificationManager {
 	return &notificationManager{
 		activeNotifications: make(map[uint32]activeNotification),
 		orphanSeen:          make(map[uint32]time.Time),
-		orphanSem:           make(chan struct{}, orphanDeleteMaxConcurrency),
 	}
 }
 
@@ -617,6 +616,8 @@ type gateWatch struct {
 	match    string
 	reached  chan struct{}
 	release  chan struct{}
+	relOnce  sync.Once
+	ended    <-chan struct{} // the test ended; cancelled before its cleanups run
 	gateOnce sync.Once
 	signal   string
 	signaled chan struct{}
@@ -628,10 +629,13 @@ type gateOnLog struct {
 	w     *gateWatch
 }
 
-// newGateOnLog gates the goroutine that logs `match`, and separately signals —
-// without blocking — when some other goroutine logs `signal`.
-func newGateOnLog(match string, signal string) *gateOnLog {
-	return &gateOnLog{
+// open releases the gated goroutine; safe to call more than once.
+func (g *gateOnLog) open() { g.w.relOnce.Do(func() { close(g.w.release) }) }
+
+// newGateOnLog gates the goroutine that logs `match` until open or the test ends,
+// and signals without blocking when another goroutine logs `signal`.
+func newGateOnLog(t *testing.T, match string, signal string) *gateOnLog {
+	g := &gateOnLog{
 		inner: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelWarn}),
 		w: &gateWatch{
 			match:    match,
@@ -639,8 +643,10 @@ func newGateOnLog(match string, signal string) *gateOnLog {
 			release:  make(chan struct{}),
 			signal:   signal,
 			signaled: make(chan struct{}),
+			ended:    t.Context().Done(),
 		},
 	}
+	return g
 }
 
 func (g *gateOnLog) Enabled(context.Context, slog.Level) bool { return true }
@@ -654,7 +660,10 @@ func (g *gateOnLog) Handle(ctx context.Context, r slog.Record) error {
 		g.w.gateOnce.Do(func() { first = true })
 		if first {
 			close(g.w.reached)
-			<-g.w.release
+			select {
+			case <-g.w.release:
+			case <-g.w.ended:
+			}
 		}
 	}
 	return g.inner.Handle(ctx, r)
@@ -669,7 +678,7 @@ func (g *gateOnLog) WithGroup(name string) slog.Handler {
 }
 
 // TestConnect_FailedRouteActivationLeavesNothingRunning: a failed Connect must leave no live
-// transport. Both route-stage error returns skipped tearDownAndReset, so the abandoned socket's
+// transport. Both route-stage error returns skipped closeClient, so the abandoned socket's
 // later close started a reconnect for a Connect reported as failed, with a second Client's
 // transmitWorker on the shared tx.sendChannel.
 func TestConnect_FailedRouteActivationLeavesNothingRunning(t *testing.T) {
@@ -719,66 +728,25 @@ func TestConnect_FailedRouteActivationLeavesNothingRunning(t *testing.T) {
 	}
 }
 
-// TestTrackGoroutine_RefusesAfterClose: registering a goroutine and checking isClosed must be
-// one atomic step, else a late waitGroup.Add racing Close's Wait panics. Reachable from user
-// goroutines via AddSymbolNotification -> ... -> tryOrphanDelete.
-func TestTrackGoroutine_RefusesAfterClose(t *testing.T) {
-	sess := &Session{
-		logger:    getDefaultLogger(),
-		lifecycle: &sessionLifecycle{closedCh: make(chan struct{})},
+// Only the shell starts session goroutines, so none can start after Close's
+// Wait: once the shell has ended, a request to start one is refused.
+func TestGoViaShell_NothingStartsAfterClose(t *testing.T) {
+	sess := newDialableTestSession(t, "127.0.0.1", 1, 0)
+	if sess.startShell() == nil {
+		t.Fatal("no shell on a live session")
 	}
-
 	ran := make(chan struct{}, 1)
-	if !sess.trackGoroutine(func() { ran <- struct{}{} }) {
+	if !sess.goViaShell(func() { ran <- struct{}{} }) {
 		t.Fatal("refused to start a goroutine on a live session")
 	}
 	select {
 	case <-ran:
 	case <-time.After(2 * time.Second):
-		t.Fatal("tracked goroutine never ran")
+		t.Fatal("the goroutine never ran")
 	}
-	sess.lifecycle.waitGroup.Wait()
-
-	sess.markClosed()
-	if sess.trackGoroutine(func() { t.Error("goroutine started on a closed session") }) {
-		t.Error("trackGoroutine started a goroutine after the session was closed: the Add can land after Close's Wait has " +
-			"already returned, which is WaitGroup misuse and panics the process")
-	}
-}
-
-// TestOrphanDelete_NotStartedAfterClose: the orphan reaper is the path that reaches
-// trackGoroutine from a user goroutine, so it gets its own check — including that a
-// refusal releases what it reserved, or a genuinely leaked handle stays locked out
-// of the reaper for the whole throttle window.
-func TestOrphanDelete_NotStartedAfterClose(t *testing.T) {
-	srv := startScriptableServer(t)
-	defer srv.stop()
-	var deletes atomic.Int32
-	srv.onDeleteDeviceNotification(func(_ uint32) ReturnCode {
-		deletes.Add(1)
-		return ReturnCodeNoErrors
-	})
-
-	sess, c := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
-	c.SetNotificationHandler(sess.handleNotification)
-	sess.markClosed()
-
-	const unknown = uint32(0xDEAD10CC)
-	sess.tryOrphanDelete(unknown)
-	time.Sleep(300 * time.Millisecond)
-
-	if got := deletes.Load(); got != 0 {
-		t.Errorf("%d orphan delete(s) issued after the session was closed", got)
-	}
-	sess.notifications.orphanMu.Lock()
-	_, throttled := sess.notifications.orphanSeen[unknown]
-	sess.notifications.orphanMu.Unlock()
-	if throttled {
-		t.Error("the refused attempt left its throttle entry behind: a genuinely leaked handle would go unreaped for the " +
-			"whole window because it happened to fire as the session closed")
-	}
-	if len(sess.notifications.orphanSem) != 0 {
-		t.Errorf("the refused attempt leaked a semaphore slot (%d held)", len(sess.notifications.orphanSem))
+	_ = sess.Close()
+	if sess.goViaShell(func() { t.Error("goroutine started after Close") }) {
+		t.Error("goViaShell accepted work after Close: its Add could land after Close's Wait")
 	}
 }
 
@@ -872,7 +840,7 @@ func TestPeerListener_NotBoundAfterStop(t *testing.T) {
 	}
 }
 
-// TestTearDownAndReset_ReleasesWaitersImmediately: a session-initiated teardown must fail
+// TestTearDownAndReset_ReleasesWaitersImmediately: the close step must fail
 // in-flight requests at once; readFrames returns on ctx.Done() without callOnDrop, so
 // nothing else closed the Client's `dropped` channel.
 func TestTearDownAndReset_ReleasesWaitersImmediately(t *testing.T) {
@@ -895,7 +863,7 @@ func TestTearDownAndReset_ReleasesWaitersImmediately(t *testing.T) {
 	}()
 	time.Sleep(200 * time.Millisecond) // let the request reach the wire
 
-	go sess.tearDownAndReset()
+	go (&sessSteps{sess: sess}).closeClient(false)
 
 	select {
 	case err := <-errCh:
@@ -988,9 +956,9 @@ func TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect(t *testing.T) {
 	// armed window. Disarms afterwards so a reconnect would get a working link.
 	srv.dropConnAfter(CommandIDRead, 1)
 
-	// "attempting reconnect" is logged before the rival's tearDownAndReset, so gating on it
+	// "attempting reconnect" is logged before the rival's closeClient, so gating on it
 	// parks the rival at the start of the damage.
-	gate := newGateOnLog("attempting reconnect", "reconnect successful")
+	gate := newGateOnLog(t, "attempting reconnect", "reconnect successful")
 
 	var disconnects atomic.Int64
 	sess, err := NewSession(context.Background(),
@@ -1019,7 +987,7 @@ func TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect(t *testing.T) {
 	select {
 	case <-gate.w.reached:
 		spawned = true
-		close(gate.w.release)
+		gate.open()
 		select {
 		case <-gate.w.signaled:
 		case <-time.After(10 * time.Second):
@@ -1079,9 +1047,8 @@ func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 
 	sess := newDialableTestSession(t, srv.host, srv.port, 40)
 	sess.lifecycle.autoReconnect = true
-	// One owed handle, so the release logs from inside the window we need to pin.
-	oweOnSubs(sess, 4242)
-	gate := newGateOnLog("reconnect: releasing the lost connection's notification handles", "reconnect already in progress")
+	// The dial logs once the new client is published: the window we need to pin.
+	gate := newGateOnLog(t, "dialed the PLC", "reconnect already in progress")
 	sess.logger = slog.New(gate)
 	sess.lifecycle.state.set(SessionStateDisconnected)
 	t.Cleanup(func() { _ = sess.Close() })
@@ -1102,6 +1069,8 @@ func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 	if sess.client.Load().tx.disconnected.Load() {
 		t.Fatal("transport still marked disconnected at the cleanup log — the gate is in the wrong place")
 	}
+	// The dial returns at the handshake; the server may register the conn a moment later.
+	waitUntil(t, time.Second, "the server holding the new conn", func() bool { return srv.liveConns() >= 1 })
 	before := srv.accepts()
 
 	// A real drop, delivered the way the read loop delivers one.
@@ -1117,7 +1086,7 @@ func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 		time.Sleep(5 * time.Millisecond)
 	}
 
-	close(gate.w.release)
+	gate.open()
 
 	if err := <-first; err != nil {
 		t.Fatalf("first reconnect returned %v, want nil", err)

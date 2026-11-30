@@ -7,13 +7,6 @@ import (
 	"time"
 )
 
-const (
-	// deliveryCheckWindow is how much delivery each rate check looks back on.
-	deliveryCheckWindow = 30 * time.Second
-	// deliverySlowFactor is how much slower than expected counts as not keeping up.
-	deliverySlowFactor = 3
-)
-
 // symbolRate counts a subscription's samples across re-subscribes, so a PLC
 // that keeps losing and regaining it is still judged over whole windows.
 type symbolRate struct {

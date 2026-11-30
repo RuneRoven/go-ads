@@ -15,9 +15,6 @@ const (
 	routePhaseActivate            // registered, waiting for the PLC to serve it
 )
 
-// errRouteRegistered is why Connect wants a fresh connection right after registering.
-var errRouteRegistered = errors.New("route registered; the PLC may reset connections from a NetID it did not know")
-
 // routeRedial is a route step asking the conn table for a fresh connection: the step
 // never dials itself. Since starts the window the table caps; Free is not counted.
 type routeRedial struct {

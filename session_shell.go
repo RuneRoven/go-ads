@@ -40,6 +40,14 @@ type shell struct {
 	teardown    chan struct{}         // closed when the last teardown ended
 	lateReplies sync.WaitGroup        // replies waiting for a teardown
 	steps       connSteps
+	// reconnectDone is open while the session reconnects; reads wait on it.
+	reconnectDone chan struct{}
+	reloads       reloadCap      // auto-reloads let through, for the cap
+	staleSnap     *staleSnapshot // what the running auto-reload checks
+	staleKick     chan struct{}  // a request found the cache stale
+	countKick     chan struct{}  // the online-change counter moved
+	// reconnectLog sets the level of the failed reconnect attempts of one outage.
+	reconnectLog persistLog
 }
 
 // shellMsg is one event for the shell; ack, when set, is closed once it ran.
@@ -65,6 +73,8 @@ func newShell(sess *Session) *shell {
 		sess:       sess,
 		events:     make(chan shellMsg, shellQueue),
 		done:       make(chan struct{}),
+		staleKick:  make(chan struct{}, 1),
+		countKick:  make(chan struct{}, 1),
 		rt:         newRuntimeCheck(sess.stateWatchCycle()),
 		rtTimers:   map[timerKind]*time.Timer{},
 		subs:       newSubsMachine(sess.subsOpts()),
@@ -77,15 +87,52 @@ func newShell(sess *Session) *shell {
 }
 
 // startShell starts the shell once, unless the session is closed; it returns
-// nil then.
+// nil then. Close takes shellOnce too, so this Add always precedes its Wait.
 func (sess *Session) startShell() *shell {
 	sess.shellOnce.Do(func() {
-		sh := newShell(sess)
-		if sess.trackGoroutineOn(&sess.wg, sh.loop) {
-			sess.sh.Store(sh)
+		select {
+		case <-sess.lifecycle.closedCh:
+			return
+		default:
 		}
+		sh := newShell(sess)
+		sess.wg.Add(1)
+		go func() { defer sess.wg.Done(); sh.loop() }()
+		sess.sh.Store(sh)
 	})
 	return sess.sh.Load()
+}
+
+// spawn starts fn as a session goroutine. Only the shell calls it: the shell is
+// counted in sess.wg, so this Add cannot race Close's Wait.
+func (sh *shell) spawn(fn func()) {
+	sh.sess.wg.Add(1)
+	go func() { defer sh.sess.wg.Done(); fn() }()
+}
+
+// goViaShell has the shell start fn; false once the shell has ended.
+func (sess *Session) goViaShell(fn func()) bool {
+	sh := sess.sh.Load()
+	if sh == nil {
+		return false
+	}
+	ran := make(chan bool, 1)
+	sh.postWait(shellMsg{do: func(sh *shell) { sh.spawn(fn); ran <- true }})
+	select {
+	case ok := <-ran:
+		return ok
+	default:
+		return false // the shell ended before it ran
+	}
+}
+
+// kick asks the shell for one more round of a trigger; pending kicks merge, so
+// the reader never waits for the shell.
+func kick(c chan struct{}) {
+	select {
+	case c <- struct{}{}:
+	default:
+	}
 }
 
 // post hands ev to the runtime table and waits until it ran. It returns at once
@@ -107,6 +154,18 @@ func (sh *shell) send(msg shellMsg) bool {
 	case sh.events <- msg:
 		return true
 	case <-sh.done:
+		return false
+	}
+}
+
+// trySend queues msg unless the queue is full or the shell has ended.
+func (sh *shell) trySend(msg shellMsg) bool {
+	select {
+	case <-sh.done:
+		return false
+	case sh.events <- msg:
+		return true
+	default:
 		return false
 	}
 }
@@ -141,6 +200,10 @@ func (sh *shell) loop() {
 			if msg.ack != nil {
 				close(msg.ack)
 			}
+		case <-sh.staleKick:
+			sh.handle(shellMsg{conn: &connEvent{Kind: connKindStale}})
+		case <-sh.countKick:
+			sh.handle(shellMsg{conn: &connEvent{Kind: connKindCounter}})
 		}
 	}
 }
@@ -186,13 +249,12 @@ func (sh *shell) runRuntime(a action) {
 	case actStopTimer:
 		disarm(sh.rtTimers, a.Kind)
 	case actReadState:
-		sess.trackGoroutineOn(&sess.wg, func() { sh.pollState(a.Gen) })
+		sh.spawn(func() { sh.pollState(a.Gen) })
 	case actRuntimeChanged:
 		sess.runtimeChanged(a.From, a.To)
 	case actZeroSymbolHandles:
 		// A system restart invalidates every handle and TC3 hands the numbers out
 		// again, so an old one can read another variable; re-resolve by name.
-		sess.runtimeLeftRun.Store(true)
 		sess.cache.lock.Lock()
 		zeroOldSymbolHandles(sess.cache.symbols)
 		sess.cache.lock.Unlock()
@@ -314,7 +376,7 @@ func (sh *shell) runCounter(rewatch bool) {
 		return // no connection: the next one triggers it
 	}
 	sh.counter = true
-	started := sess.trackGoroutineOn(&sess.wg, func() {
+	sh.spawn(func() {
 		// Each request carries the client's timeout; parent ends with the connection.
 		if rewatch {
 			sess.rewatchOnlineChanges(parent)
@@ -323,9 +385,6 @@ func (sh *shell) runCounter(rewatch bool) {
 		}
 		sh.postAsync(shellMsg{do: (*shell).counterDone})
 	})
-	if !started {
-		sh.counter = false
-	}
 }
 
 func (sh *shell) counterDone() {

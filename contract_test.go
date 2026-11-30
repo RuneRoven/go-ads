@@ -3,6 +3,8 @@ package ads
 import (
 	"context"
 	"encoding/binary"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -389,6 +391,98 @@ func TestContract_OnReconnectAfterRestore(t *testing.T) {
 }
 
 // A subscription the caller deleted is not brought back by a reconnect.
+// A registration the session does not own (an earlier process on the same
+// NetID and port) streams until the subs table deletes it; ours keep flowing.
+func TestContract_ForeignRegistrationIsDeleted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := contractSession(t, contractNames)
+		sess, plc, counts := r.sess, r.plc, r.counts
+		const foreign = 0x1234
+		plc.mu.Lock()
+		plc.live[foreign] = addNotifRequest{Group: uint32(GroupSymbolValueByHandle)}
+		plc.mu.Unlock()
+		time.Sleep(5 * time.Second)
+		synctest.Wait()
+		plc.mu.Lock()
+		_, still := plc.live[foreign]
+		deletes := 0
+		for _, h := range plc.dels {
+			if h == foreign {
+				deletes++
+			}
+		}
+		plc.mu.Unlock()
+		if still || deletes != 1 {
+			t.Errorf("foreign registration live=%v, deleted %d times; want gone after one delete", still, deletes)
+		}
+		if got := counts.delivering(time.Second); got != len(contractNames) {
+			t.Errorf("%d of %d own symbols delivering", got, len(contractNames))
+		}
+		sess.Close()
+	})
+}
+
+// After a reconnect the dispatch map holds this connection's handles only:
+// the suspend unbound the lost connection's, nothing else has to.
+func TestContract_ReconnectLeavesNoStaleBindings(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := contractSession(t, contractNames, WithAutoReconnect(true))
+		sess, plc := r.sess, r.plc
+		r.srv.closeClientConns()
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		plc.mu.Lock()
+		live := maps.Clone(plc.live)
+		plc.mu.Unlock()
+		sess.notifications.lock.Lock()
+		bound := slices.Collect(maps.Keys(sess.notifications.activeNotifications))
+		sess.notifications.lock.Unlock()
+		if len(bound) != len(contractNames) {
+			t.Errorf("%d handles bound after the reconnect, want %d", len(bound), len(contractNames))
+		}
+		for _, h := range bound {
+			if _, ok := live[h]; !ok {
+				t.Errorf("handle %d is bound but not registered on the PLC", h)
+			}
+		}
+		sess.Close()
+	})
+}
+
+// Close deletes every registration once: subs Closing releases what it holds,
+// and nothing deletes the same handles again afterwards.
+func TestContract_CloseDeletesEachRegistrationOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := contractSession(t, contractNames)
+		plc := r.plc
+		plc.mu.Lock()
+		held := slices.Collect(maps.Keys(plc.live))
+		plc.mu.Unlock()
+		r.sess.Close()
+		synctest.Wait()
+		plc.mu.Lock()
+		defer plc.mu.Unlock()
+		for _, h := range held {
+			if n := countOf(plc.dels, h); n != 1 {
+				t.Errorf("handle %d deleted %d times on Close, want 1", h, n)
+			}
+		}
+		if len(plc.live) != 0 {
+			t.Errorf("%d registrations left on the PLC after Close", len(plc.live))
+		}
+	})
+}
+
+func countOf(hs []uint32, h uint32) int {
+	n := 0
+	for _, x := range hs {
+		if x == h {
+			n++
+		}
+	}
+	return n
+}
+
 func TestContract_UserDeleteIsNotRestored(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		r := contractSession(t, contractNames[:2], WithAutoReconnect(true))

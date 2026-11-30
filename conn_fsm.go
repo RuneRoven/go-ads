@@ -87,10 +87,6 @@ const (
 	checkFull                           // the checks kept failing: reload everything
 )
 
-var errStepBudget = errors.New("the step ran out of its time budget")
-
-var errConnectInProgress = errors.New("ads: Connect already in progress or session past Constructed state")
-
 // connOpts are the settings the machine reads; the shell fills them once.
 type connOpts struct {
 	autoReconnect bool
@@ -163,8 +159,8 @@ type connMachine struct {
 
 func newConnMachine(opts connOpts) *connMachine {
 	m := &connMachine{timers: fsmTimers{}, opts: opts, rt: rtUnknown, in: ctlInputs{}, lin: ctlInputs{}}
-	m.ctl = ctlMachine[connState]{Name: "conn", State: connDisconnected, Table: connTable, Unexpected: m.unexpected}
-	m.link = ctlMachine[lnState]{Name: "link", State: lnIdle, Table: linkTable, Unexpected: m.linkUnexpected}
+	m.ctl = ctlMachine[connState]{Name: "conn", State: connDisconnected, Table: connTable.engine(), Unexpected: m.unexpected}
+	m.link = ctlMachine[lnState]{Name: "link", State: lnIdle, Table: linkTable.engine(), Unexpected: m.linkUnexpected}
 	return m
 }
 

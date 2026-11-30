@@ -180,7 +180,7 @@ func newTestConnection() *Session {
 	}
 	conn := &Session{
 		lifecycle:     &sessionLifecycle{ctx: ctx, shutdown: shutdown, closedCh: closed},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
 	}

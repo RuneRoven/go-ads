@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"log/slog"
 	"math"
 	"time"
@@ -207,7 +206,7 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 			} else {
 				sess.logger.Debug("received notification for unknown handle", "handle", handle)
 			}
-			sess.tryOrphanDelete(handle)
+			sess.reportOrphan(handle)
 		}
 		return
 	}
@@ -359,8 +358,8 @@ func (sess *Session) subscribeInProgress() bool {
 // newestOpenSubscribe returns the start time of the most recently opened
 // subscribe that has not closed yet. open is false when none are in flight.
 func (m *notificationManager) newestOpenSubscribe() (int64, bool) {
-	m.openMu.Lock()
-	defer m.openMu.Unlock()
+	m.earlyMu.Lock()
+	defer m.earlyMu.Unlock()
 	if len(m.openSubscribes) == 0 {
 		return 0, false
 	}
@@ -375,8 +374,8 @@ func (m *notificationManager) newestOpenSubscribe() (int64, bool) {
 // keeps a slow but working subscribe from being judged wedged.
 func (sess *Session) subscribeProgress(tok subscribeToken) {
 	mgr := sess.notifications
-	mgr.openMu.Lock()
-	defer mgr.openMu.Unlock()
+	mgr.earlyMu.Lock()
+	defer mgr.earlyMu.Unlock()
 	if _, open := mgr.openSubscribes[tok]; open {
 		mgr.openSubscribes[tok] = monoNanos()
 	}
@@ -388,14 +387,14 @@ func (sess *Session) beginSubscribe() subscribeToken {
 	mgr := sess.notifications
 	now := monoNanos()
 
-	mgr.openMu.Lock()
+	mgr.earlyMu.Lock()
 	mgr.nextSubscribeToken++
 	tok := subscribeToken(mgr.nextSubscribeToken)
 	if mgr.openSubscribes == nil {
 		mgr.openSubscribes = make(map[subscribeToken]int64)
 	}
 	mgr.openSubscribes[tok] = now
-	mgr.openMu.Unlock()
+	mgr.earlyMu.Unlock()
 
 	mgr.lastSubscribeNs.Store(now)
 	return tok
@@ -409,12 +408,10 @@ func (sess *Session) endSubscribe(ctx context.Context, tok subscribeToken, commi
 	sess.replayEarlySamples(ctx, committed)
 
 	// Closing and deciding to discard is one critical section: split, a subscribe beginning between
-	// would buffer a sample this call then drops. Both locks are leaves, taken openMu first.
-	mgr.openMu.Lock()
+	// would buffer a sample this call then drops.
+	mgr.earlyMu.Lock()
 	delete(mgr.openSubscribes, tok)
 	remaining := len(mgr.openSubscribes)
-
-	mgr.earlyMu.Lock()
 	dropped := 0
 	if remaining == 0 {
 		dropped = len(mgr.earlySamples)
@@ -424,7 +421,6 @@ func (sess *Session) endSubscribe(ctx context.Context, tok subscribeToken, commi
 		}
 	}
 	mgr.earlyMu.Unlock()
-	mgr.openMu.Unlock()
 
 	if dropped > 0 {
 		sess.logger.Debug("discarded buffered samples for handles that never committed", "count", dropped)
@@ -515,15 +511,6 @@ func (sess *Session) replayEarlySamples(ctx context.Context, handles []uint32) {
 	}
 }
 
-// Orphan-delete frees handles left by a prior process on our source NetID+port (Beckhoff #268).
-// Throttled per handle, concurrency-bounded, and re-checked against activeNotifications.
-const (
-	orphanDeleteThrottle       = 60 * time.Second
-	orphanDeleteMaxConcurrency = 10
-	orphanDeleteSeenMaxAge     = 5 * time.Minute
-	orphanDeleteRPCTimeout     = 5 * time.Second
-)
-
 // isBestEffortDeleteSuccess reports whether the handle is gone: deleted, 0x714 (already gone) or
 // 0x715 (client identity dropped with its handles; routine on reconnect, so not a failure).
 func isBestEffortDeleteSuccess(code ReturnCode) bool {
@@ -532,146 +519,34 @@ func isBestEffortDeleteSuccess(code ReturnCode) bool {
 		code == ReturnCodeDeviceClientUnknown
 }
 
-// isBestEffortDeleteSuccessErr is isBestEffortDeleteSuccess for a Go error: errors.Is on 0x714
-// and 0x715, the two that mean the PLC has nothing of ours to free.
-func isBestEffortDeleteSuccessErr(err error) bool {
-	if err == nil {
-		return true
-	}
-	return errors.Is(err, ReturnCodeDeviceNotifyHandleInvalid) ||
-		errors.Is(err, ReturnCodeDeviceClientUnknown)
-}
-
-// orphanDeleteAbortReason re-checks just before the RPC whether the handle is ours after all;
-// deleting a live subscription must never happen. Separate so tests can call it directly.
-func (sess *Session) orphanDeleteAbortReason(handle uint32) (string, bool) {
+// reportOrphan tells the subs table about a handle the PLC pushes and the
+// session does not know; the table checks its ledger and deletes it.
+func (sess *Session) reportOrphan(handle uint32) {
 	mgr := sess.notifications
-	// A concurrent subscribe may have committed this handle since scheduling: IDs are not recycled
-	// (monotonic on TC2 and TC3), but a sample can arrive before its own commit.
-	mgr.lock.Lock()
-	_, present := mgr.activeNotifications[handle]
-	mgr.lock.Unlock()
-	if present {
-		return "handle reappeared in activeNotifications", true
-	}
-	// Or a subscribe started after we scheduled this and simply has not
-	// committed its handles yet, so absence is not proof of a leak.
-	if sess.subscribeInProgress() {
-		return "a subscribe is in flight", true
-	}
-	return "", false
-}
-
-func (sess *Session) tryOrphanDelete(handle uint32) {
-	// Lifecycle guards: never fire during shutdown or active reconnect.
-	if sess.isClosed() || sess.isReconnecting() {
-		sess.logger.Debug("orphan delete skipped: session closing or reconnecting", "handle", handle)
-		return
-	}
-
-	// orphanSeen and orphanSem are nil on the Session{} literals of tests that skip the orphan path.
-	mgr := sess.notifications
-	if mgr.orphanSeen == nil || mgr.orphanSem == nil {
-		return
-	}
-
-	// Throttle check and GC under orphanMu. Write the entry only after taking a sem slot, or a
-	// sem-full drop would lock the handle out though no RPC fired.
-	mgr.orphanMu.Lock()
 	now := time.Now()
-	cutoff := now.Add(-orphanDeleteSeenMaxAge)
-	for h, t := range mgr.orphanSeen {
-		if t.Before(cutoff) {
-			delete(mgr.orphanSeen, h)
+	mgr.orphanMu.Lock()
+	if last, seen := mgr.orphanSeen[handle]; seen && now.Sub(last) < orphanReportEvery {
+		mgr.orphanMu.Unlock()
+		return
+	}
+	if len(mgr.orphanSeen) >= orphanSeenMax {
+		for h, t := range mgr.orphanSeen {
+			if now.Sub(t) >= orphanReportEvery {
+				delete(mgr.orphanSeen, h)
+			}
 		}
 	}
-	if last, seen := mgr.orphanSeen[handle]; seen && now.Sub(last) < orphanDeleteThrottle {
-		mgr.orphanMu.Unlock()
-		sess.logger.Debug("orphan delete throttled (recent attempt for same handle)",
-			"handle", handle,
-			"last_attempt_ago", now.Sub(last))
-		return
-	}
-	mgr.orphanMu.Unlock()
-
-	// Non-blocking acquire; if full, drop with no throttle entry so the next sample retries at once.
-	select {
-	case mgr.orphanSem <- struct{}{}:
-	default:
-		sess.logger.Debug("orphan delete skipped: max concurrent deletes in flight",
-			"handle", handle,
-			"max_concurrent", orphanDeleteMaxConcurrency)
-		return
-	}
-
-	// Record the attempt before scheduling, or a high-rate orphan stream slips several deletes through
-	// before the goroutine runs. The goroutine clears it if it aborts without an RPC.
-	mgr.orphanMu.Lock()
 	mgr.orphanSeen[handle] = now
 	mgr.orphanMu.Unlock()
-
-	// Via trackGoroutine so Close waits: the isClosed() check above is a TOCTOU, and an Add after
-	// Close's Wait returned panics. A refusal means releasing what was reserved.
-	started := sess.trackGoroutine(func() {
-		defer func() { <-mgr.orphanSem }()
-		defer func() {
-			if r := recover(); r != nil {
-				logCode(context.Background(), sess.logger, slog.LevelError, CodeInternalPanicRecovered, nil, "orphan delete goroutine panic recovered", "handle", handle, "panic", r)
-			}
-		}()
-
-		if reason, abort := sess.orphanDeleteAbortReason(handle); abort {
-			// No RPC went out, so release the throttle or a leaked handle stays unreaped for the window.
-			mgr.orphanMu.Lock()
-			delete(mgr.orphanSeen, handle)
-			mgr.orphanMu.Unlock()
-			sess.logger.Debug("orphan delete aborted", "handle", handle, "reason", reason)
-			return
-		}
-
-		c := sess.client.Load()
-		if c == nil {
-			sess.logger.Debug("orphan delete aborted: client not initialized", "handle", handle)
-			return
-		}
-
-		parentCtx := sess.currentLifecycleCtx()
-		if err := parentCtx.Err(); err != nil {
-			sess.logger.Debug("orphan delete aborted: lifecycle context done", "handle", handle, "error", err)
-			return
-		}
-
-		ctx, cancel := context.WithTimeout(parentCtx, orphanDeleteRPCTimeout)
-		defer cancel()
-		if err := c.DeleteDeviceNotification(ctx, handle); err != nil {
-			// 0x714 (already reaped) and 0x715 (client identity dropped) are expected: Debug, or they flood
-			// under a high-rate orphan stream. Anything else is a real failure at Warn.
-			if isBestEffortDeleteSuccessErr(err) {
-				sess.logger.Debug("orphan delete RPC: handle already gone PLC-side (expected)",
-					"handle", handle, "error", err)
-				return
-			}
-			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifOrphanDeleteFailed, err, "orphan delete RPC failed", "handle", handle)
-			return
-		}
-		// State the observation, not a guess at the cause. Rate-limited with a count: a reconnect leaves
-		// one orphan per handle, so these arrive in bursts.
-		if ok, held := sess.gate.every("orphanDelete", orphanReportInterval, time.Now()); ok {
-			sess.logger.Info("deleted a PLC notification handle this session does not own",
-				"handle", handle, "deletedSinceLastReport", held+1,
-				"hint", "usually a subscription left behind by an earlier process sharing this source NetID and port")
-		} else {
-			sess.logger.Debug("deleted a PLC notification handle this session does not own", "handle", handle)
-		}
-	})
-	if !started {
-		// Release what a goroutine that will not run reserved: the sem slot and the throttle entry,
-		// so a leaked handle is not locked out because it fired as the session closed.
-		<-mgr.orphanSem
+	sh := sess.sh.Load()
+	if sh == nil {
+		return // no shell yet: nothing owns the delete
+	}
+	// Never block dispatch: a full queue drops the report, and the next sample sends it again.
+	if !sh.trySend(shellMsg{subs: &subsEvent{Kind: subsKindOrphan, Handles: []uint32{handle}}}) {
 		mgr.orphanMu.Lock()
 		delete(mgr.orphanSeen, handle)
 		mgr.orphanMu.Unlock()
-		sess.logger.Debug("orphan delete not started: the session is closed", "handle", handle)
 	}
 }
 
@@ -707,26 +582,9 @@ func (h HeartbeatRecovery) String() string {
 }
 
 const (
-	defaultHeartbeatInterval = 2 * time.Second
-	defaultHeartbeatMissed   = 5
-
-	// heartbeatFailuresBeforeReconnect is the silent windows, with no frame on either socket,
-	// before the transport is blamed: retries on a dead link starve TCP keepalive. Two is ~20-30s.
-	heartbeatFailuresBeforeReconnect = 2
 	// maxADSCycleTime is the longest cycle an ADS notification can carry: the
 	// wire field is 32-bit 100ns ticks.
 	maxADSCycleTime = 400 * time.Second
-
-	// maxHeartbeatRecoveryBackoff caps the wait between failing recoveries on a PLC without sum
-	// commands, where each attempt re-subscribes everything (up to ~1,500 requests).
-	maxHeartbeatRecoveryBackoff = 5 * time.Minute
-	// sumRecoveryBackoff is the cap where sum commands make an attempt a few
-	// requests, so a recovery is never more than this away.
-	sumRecoveryBackoff = 30 * time.Second
-
-	// maxFailureBackoffShift bounds the doubling at base * 64, so the shift itself
-	// can never run off into a nonsense window if failures keep counting up.
-	maxFailureBackoffShift = 6
 )
 
 // heartbeatAllowedTicks reports the silent ticks tolerated before a recovery: base doubled per
@@ -869,10 +727,6 @@ func (sess *Session) symbolVersionSeen(v uint8) (known uint8, changed bool) {
 	}
 	return known, changed
 }
-
-// flappingAfter is how many recoveries in a row without a stable stretch mean the
-// PLC cannot carry the subscription set, rather than having lost it once.
-const flappingAfter = 3
 
 // warnIfFlapping reports, at Error once per connection, a PLC that keeps losing
 // the subscriptions soon after each re-subscribe.

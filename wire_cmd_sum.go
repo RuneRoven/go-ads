@@ -350,9 +350,6 @@ func (c *Client) sumWriteWithFallback(ctx context.Context, requests []SumWriteRe
 	return results, err
 }
 
-// errSumWriteUnsupported means the PLC has no SumWrite (0xF081).
-var errSumWriteUnsupported = errors.New("SumWrite not supported by the PLC")
-
 // sumWriteBatch is SumWrite without the per-item fallback, for callers that
 // fall back their own way.
 func (c *Client) sumWriteBatch(ctx context.Context, requests []SumWriteRequest) ([]SumWriteResult, error) {

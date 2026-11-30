@@ -93,7 +93,7 @@ func (r *lampRun) run(acts []action) {
 func newLamp(st lampState) (*ctlMachine[lampState], *lampRun, *[]string) {
 	var trace []string
 	m := &ctlMachine[lampState]{
-		Name: "lamp", State: st, Table: lampTable,
+		Name: "lamp", State: st, Table: lampTable.engine(),
 		Trace: func(l string) { trace = append(trace, l) },
 	}
 	return m, &lampRun{in: ctlInputs{}}, &trace
@@ -104,7 +104,7 @@ func (r *lampRun) settle(t *testing.T, m *ctlMachine[lampState], vs ...ctlValue)
 	for _, v := range vs {
 		r.in[v] = true
 	}
-	if err := m.settle(r.in, r.run); err != nil {
+	if err := m.Settle(r.in, r.run); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -171,7 +171,7 @@ func TestCtl_ArrivalDuringActionsStartsARound(t *testing.T) {
 	m.Table = ctlTable[lampState]{lampOn: {Input: []inputAction{
 		{when(lampCmdTest), do(lampAsk)},
 		{when(lampAck), do(lampBlink)},
-	}}}
+	}}}.engine()
 	var unexpected []ctlValue
 	m.Unexpected = func(_ lampState, v ctlValue) { unexpected = append(unexpected, v) }
 	r.settle(t, m, lampCmdTest)
@@ -205,8 +205,8 @@ func TestCtl_LoopIsAnError(t *testing.T) {
 		lampOff: {Next: []transition[lampState]{{when(lampDark), lampOn}}},
 		lampOn:  {Next: []transition[lampState]{{when(lampDark), lampOff}}},
 	}
-	m := &ctlMachine[lampState]{Name: "lamp", State: lampOff, Table: loop}
-	err := m.settle(ctlInputs{lampDark: true}, func([]action) {})
+	m := &ctlMachine[lampState]{Name: "lamp", State: lampOff, Table: loop.engine()}
+	err := m.Settle(ctlInputs{lampDark: true}, func([]action) {})
 	if err == nil || !strings.Contains(err.Error(), "loop") {
 		t.Errorf("err = %v, want a loop error", err)
 	}
@@ -226,11 +226,11 @@ func TestCtl_TraceNamesTheCondition(t *testing.T) {
 }
 
 func TestCtl_CheckFindsHoles(t *testing.T) {
-	if holes := lampTable.check(lampReceives); len(holes) > 0 {
+	if holes := lampTable.Check(lampReceives); len(holes) > 0 {
 		t.Fatalf("lamp table has holes: %v", holes)
 	}
 	broken := ctlTable[lampState]{lampOff: {Ignore: []ctlValue{lampMotion}}}
-	holes := broken.check([]ctlValue{lampMotion, lampAck})
+	holes := broken.Check([]ctlValue{lampMotion, lampAck})
 	if want := []string{"Off: Ack is not handled, ignored or deferred"}; !slices.Equal(holes, want) {
 		t.Errorf("holes %v, want %v", holes, want)
 	}

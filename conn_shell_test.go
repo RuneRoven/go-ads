@@ -48,7 +48,7 @@ func (f *fakeSteps) reload(context.Context, bool) error {
 	return nil
 }
 
-func (f *fakeSteps) check(context.Context, checkMode) error { return nil }
+func (f *fakeSteps) check(context.Context, checkMode, *staleSnapshot) error { return nil }
 
 func (f *fakeSteps) closeClient(bool) {
 	f.mu.Lock()

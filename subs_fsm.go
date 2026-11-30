@@ -63,6 +63,7 @@ const (
 	subsKindClose
 	subsKindBeatDone
 	subsKindReleased
+	subsKindRelease
 )
 
 // beatSettleTicks is how long the beats wait after the runtime returns to RUN:
@@ -252,7 +253,7 @@ func newSubsMachine(opts subsOpts) *subsMachine {
 		streak: recoveryStreak{stableTicks: 2 * max(opts.baseTicks, 1)},
 		in:     ctlInputs{},
 	}
-	m.ctl = ctlMachine[subsState]{Name: "subs", State: subsSuspended, Table: subsTable, Unexpected: m.unexpected}
+	m.ctl = ctlMachine[subsState]{Name: "subs", State: subsSuspended, Table: subsTable.engine(), Unexpected: m.unexpected}
 	return m
 }
 
@@ -268,6 +269,7 @@ type (
 	actDeleteHandles struct {
 		Gen     uint64
 		Handles []uint32
+		Release bool // owed handles of a lost connection; answered as Released
 	}
 	// actCancelWorker cancels the worker in flight; its late results are stale.
 	actCancelWorker struct{}

@@ -221,6 +221,13 @@ func (s *scriptableServer) stop() {
 	})
 }
 
+// liveConns counts the connections the server holds open.
+func (s *scriptableServer) liveConns() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.conns)
+}
+
 // closeClientConns closes every accepted client connection and leaves the listener up
 // so the next dial is served; stop() also closes the listener.
 func (s *scriptableServer) closeClientConns() {
@@ -765,7 +772,7 @@ func decodeAddNotifRequest(payload []byte) addNotifRequest {
 }
 
 // writeResponse builds and writes a response frame from the request's AMS header. A
-// non-zero amsErr goes in ErrorCode and drops the body (client.go checks Length).
+// non-zero amsErr goes in ErrorCode and drops the body (wire_client.go checks Length).
 func writeResponse(c net.Conn, reqBody []byte, cmd CommandID, invokeID uint32, respPayload []byte, amsErr uint32) error {
 	if amsErr != 0 {
 		respPayload = nil
@@ -872,7 +879,7 @@ func newWiredTestSession(t *testing.T, srv *scriptableServer, opts ...SessionOpt
 
 	sess := &Session{
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time)},
 		lifecycle:     &sessionLifecycle{closedCh: make(chan struct{})},
 		logger:        getDefaultLogger(),
 	}

@@ -3,7 +3,6 @@ package ads
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"log/slog"
 	"time"
@@ -20,10 +19,6 @@ const (
 	// maxPLCTasks bounds the walk over TwinCAT_SystemInfoVarList._TaskInfo.
 	maxPLCTasks = 16
 )
-
-// errTaskStatsUnsupported means the PLC answered neither with a task table nor
-// on the ports where a TwinCAT 2 runtime's tasks answer.
-var errTaskStatsUnsupported = errors.New("the PLC exposes no task statistics")
 
 // taskStat is one PLC task's counters, read from the task's own ADS port. Cycles, CPU and
 // Total are free-running 32-bit counters that wrap; compare snapshots with loadSince.

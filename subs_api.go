@@ -132,17 +132,6 @@ func (sess *Session) subsRequest(ctx context.Context, msg shellMsg) (actReply, e
 	}
 }
 
-// restoreSubscriptions starts a pass on a new connection and waits for it; out
-// of RUN it refuses, so the reconnect waits for RUN without spending an attempt.
-func (sess *Session) restoreSubscriptions() error {
-	if sess.subsRequested.Load() > 0 {
-		if err := sess.requireRunningRuntime("restoring subscriptions"); err != nil {
-			return err
-		}
-	}
-	return sess.postSettled(sess.startShell(), subsEvent{Kind: subsKindRestore, Gen: sess.subsGen.Add(1)})
-}
-
 // postSettled hands ev to subs and waits until subs settles, at most
 // restoreBudget; past it the rest is done behind the caller.
 func (sess *Session) postSettled(sh *shell, ev subsEvent) error {
@@ -166,14 +155,6 @@ func (sess *Session) postSettled(sh *shell, ev subsEvent) error {
 	return nil
 }
 
-// suspendSubscriptions parks the subscriptions for the next connection: what
-// the PLC may still hold is deleted before the next pass adds anything.
-func (sess *Session) suspendSubscriptions() {
-	if sh := sess.sh.Load(); sh != nil {
-		sh.postWait(shellMsg{subs: &subsEvent{Kind: subsKindSuspend}})
-	}
-}
-
 // subscriptionsChanged hands the keys an online change moved to subs and waits
 // for them to be added again; nil keys with all set means every subscription.
 func (sess *Session) subscriptionsChanged(keys []subKey, all bool) {
@@ -189,11 +170,16 @@ func (sess *Session) requestedNames() []string {
 		return nil
 	}
 	var names []string
-	sh.postWait(shellMsg{do: func(sh *shell) {
-		for _, r := range sh.subs.requested {
-			names = append(names, r.cfg.SymbolName)
-		}
-	}})
+	sh.postWait(shellMsg{do: func(sh *shell) { names = sh.requestedNames() }})
+	return names
+}
+
+// requestedNames is requestedNames for the shell itself, which must not wait on its own queue.
+func (sh *shell) requestedNames() []string {
+	names := make([]string, 0, len(sh.subs.requested))
+	for _, r := range sh.subs.requested {
+		names = append(names, r.cfg.SymbolName)
+	}
 	return names
 }
 

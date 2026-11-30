@@ -8,6 +8,7 @@ This document is the source-of-truth for architectural detail. godoc comments st
 
 - [Architecture](#architecture)
 - [Concurrency Model](#concurrency-model)
+  - [State tables](#state-tables)
 - [Sum Command Fallback Strategy](#sum-command-fallback-strategy)
 - [Transmission Mode Downgrade](#transmission-mode-downgrade)
 - [Symbol Discovery](#symbol-discovery)
@@ -23,114 +24,517 @@ This document is the source-of-truth for architectural detail. godoc comments st
 
 ## Architecture
 
-Post-Phase-5 layout: `Session` is a managed façade that composes sub-types; `Client` is the raw RPC layer exposed as an escape hatch for power users.
+`Session` is the managed API. `Client` is the raw RPC layer, exported as an escape hatch.
+One goroutine per session, the **shell**, owns the session state and runs three state
+tables. Slow work runs in workers that the shell starts and that report back to it.
 
 ```text
-                  Application
-                       │
-                       ▼
-  ┌─────────────────────────────────────────────┐
-  │ Session (managed)                           │
-  │   - symbol cache + datatype cache           │
-  │   - notification manager + dispatch         │
-  │   - lifecycle FSM + reconnect manager       │
-  │   - online-change strategy dispatcher       │
-  │   - route registration                      │
-  └────────────────┬────────────────────────────┘
-                   │ composes
-                   ▼
-  ┌─────────────────────────────────────────────┐
-  │ Client (raw)                                │
-  │   - sendRequest, listen, transmit workers   │
-  │   - capability probe state (3-state atomic) │
-  │   - transport (TCP socket)                  │
-  └────────────────┬────────────────────────────┘
-                   │
-                   ▼
-              ams.go (AMS/TCP encode/decode)
-                   │
-                   ▼
-              transport (net.Conn)
+            user API (Connect, Close, Add/Delete, Reconnect)
+                 │ messages (with reply chan)       Read/Write bypass the shell:
+                 ▼                                   they use the current *Client
+   ┌──────────────────────── shell goroutine ────────────────┐
+   │ one message queue · named timers · worker launcher       │
+   │                                                          │
+   │   conn table ──commands──▶ subs table                    │
+   │      │ link table (dial, route, load, wait for RUN)      │
+   │      └── reads the subs state, never the reverse         │
+   │ runs actions: spawn worker, set/stop timer, publish      │
+   │ state, close client, enqueue callback, reply            │
+   └───────▲───────────────▲──────────────▲──────────────────┘
+           │ results(gen)  │ reports       │ timer fires
+   workers: dial, route, load, reconcile pass, delete, state poll, check
+   reports: Client drop, dispatch (orphan), stale detection, counter
+           │
+   Client: listen, transmit, notifWorker → 8 shards → caller channels
+   diagnostics (rate, router watch, task monitor): logs only
+   callbacks goroutine: user callbacks, in order
 ```
+
+Rules:
+
+- **Tables are data.** Each machine is a `ctlTable`: per state, Entry/Exit actions, input
+  actions and transitions, each guarded by named control values. The engine is
+  `internal/ctl`; it never does I/O and never takes a lock.
+- **Only the shell starts goroutines** (`sh.spawn`). They are counted in `sess.wg`, so Close
+  waits for all of them with one `Wait`. Off-shell callers use `sess.goViaShell`.
+- **Never `postWait` from the shell goroutine.** It waits on the shell and deadlocks.
+- **Workers carry a generation.** A result whose generation is not current is dropped
+  by the table (`Step_Late`, `Drop_Late`).
+- **The conn table is the master.** It sends commands to subs (`Restore`,
+  `Suspend`, `Cmd_Release`, ...) and reads only the subs state.
+- **Requests are not queued across a reconnect.** Outside Ready a request fails with
+  `ErrDisconnected`. Only subscriptions are replayed.
 
 ### File layout
 
-| File | Role |
-|------|------|
-| `session.go` | `Session` façade + reload/stale dispatcher + reconnect orchestration |
-| `session_fsm.go` | `SessionState` enum, `sessionFSM` struct (atomic.Uint32 state, atomic.Uint64 epoch) |
-| `session_options.go` | `SessionOption` functional options |
-| `client.go` | Raw `Client`: Dial, sendRequest, listen, lifecycle, notification dispatch |
-| `transport.go` | TCP socket + dial helpers |
-| `capabilities.go` | Per-command sum-capability state (3-state atomic) |
-| `ams.go` | AMS/TCP packet encode/decode |
-| `route.go` | UDP route registration (port 48899) |
-| `defs.go` | Types, enums, error codes, `Reason` constants, `SymbolVersionStrategy` |
-| `logger.go` | Logger plumbing + helpers |
-| `cmd_simple.go` | Single Read/Write/WriteRead/ReadState/ReadDeviceInfo on Client |
-| `cmd_sum.go` | SumRead/SumWrite/SumAddDeviceNotification/SumDeleteDeviceNotification |
-| `cmd_notification.go` | AddDeviceNotification + listener dispatch |
-| `symbol_access.go` | Session.ReadFromSymbol/WriteToSymbol/ReadMultipleSymbols/WriteMultipleSymbols (handles caches + online-change detection) |
-| `symbol_discovery.go` | LoadSymbols / LoadSymbolsSlow / LoadSymbolList / LoadDataTypes / RefreshSymbols |
-| `symbol_codec.go` | Symbol.parse / serialize (typed value codec) |
-| `symbols.go` | `Symbol` struct + `symbolCache` primitives |
-| `notification_api.go` | `Update`, AddSymbolNotification(s), DeleteDeviceNotification, `notificationManager` |
-| `browse.go` | BrowseSymbols |
-| `process_image.go` | Raw process-image read/write helpers |
+Files are grouped by prefix.
+
+| Prefix | Area |
+|---|---|
+| `wire_` | AMS/TCP framing, the raw `Client`, simple and sum commands, transport |
+| `conn_` | conn and link tables, their shell glue, route registration, identify, capabilities |
+| `session_` | `Session`, options, shell loop, steps, public state, events, callbacks |
+| `subs_` | subscriptions: API, table, ledger, shell glue, task cycles |
+| `notif_` | notification dispatch and the notification manager |
+| `sym_` | symbol cache, discovery, codec, access, browse, online change |
+| `health_` | diagnostics, delivery rate, router memory, runtime state, task monitor, watchdog |
+| `error.go`, `errcodes.go` | sentinels and the error catalog ([ERRORS.md](ERRORS.md)) |
+| `limits.go` | tunables: router reserve, delivery check, heartbeat and backoff limits |
+| `ctl_alias.go`, `internal/ctl` | the table types and the engine |
 
 ### Composition
 
-`Session` (session.go) embeds and owns:
-- `*Client` — raw RPC layer (sess.client)
-- `*symbolCache` — symbols + datatypes + on-demand tracking (sess.cache)
-- `*notificationManager` — active notifications + configs (sess.notifications)
-- `*sessionLifecycle` — FSM, reconnect state, epoch counter (sess.lifecycle)
-- `routeConfig` — route name/user/pass + host IP (sess.route)
+`Session` holds:
+- `client atomic.Pointer[Client]`: the current connection; swapped on each dial
+- `cache *symbolCache`: symbols, datatypes, symbol version
+- `notifications *notificationManager`: live subscriptions and the dispatch map
+- `lifecycle *sessionLifecycle`: root ctx, closed signal, published state and epoch
+- `sh atomic.Pointer[shell]`: the tables, timers and shell-owned state (reconnect waiters, reload cap, stale snapshot)
 
-Receiver naming: `sess *Session`, `c *Client`. Callers construct a Session via `NewSession(...)`.
+Receiver naming: `sess *Session`, `c *Client`, `sh *shell`.
 
 ---
 
 ## Concurrency Model
 
-Read-mostly state under coarse locks; transport hot path uses atomics.
-
-### Locks
-
-| Lock | Type | Guards |
-|------|------|--------|
-| `sess.cache.lock` | sync.RWMutex | symbols map, datatypes map, symbolVersion, onDemandSymbols set, symbolListLoaded, datatypesLoaded, symbolsFullyLoaded |
-| `sess.notifications.lock` | sync.Mutex | activeNotifications, notificationConfigs, notificationChannel |
-| `sess.staleHandlesMu` | sync.Mutex | staleHandles map (DP-1 / R-NOT-017) |
-| `sess.reloadMu` | sync.Mutex | reloadAttempts sliding window (R-CACHE-013) |
-| `sess.lifecycle.reconnectMu` | sync.Mutex | reconnect FSM transitions, reconnectDone channel |
-| `sess.lifecycle.state` | atomic.Uint32 (inside `sessionFSM`) | session state (Constructed/Connecting/…/Closed) |
-| `sess.lifecycle.epoch` | atomic.Uint64 | reconnect / reload generation counter |
-| `c.notifyMu` | sync.RWMutex | notification dispatcher callback (RLock on hot path) |
-| `c.tx.disconnected` | atomic.Bool | transport-down flag for sendRequest fast-fail |
-
-### Lock ordering invariant (R-CACHE-008)
-
-**`cache.lock` and `notifications.lock` MUST NEVER be held simultaneously.** Crossing these locks is the only way to deadlock in this codebase; the rule is enforced by code review.
-
-`staleHandlesMu` and `reloadMu` are leaves — acquired and released without holding any other Session-level lock. Documented exception: `markAllHandlesStale` holds `notifications.lock` and acquires `staleHandlesMu` inside `markSymbolStale` (notifications → staleHandles is a permitted top-down order).
-
-### Goroutines per Session
-
-1. **listen** (`Client.listen`) — reads packets from TCP, parses AMS header, routes to response map keyed by invoke ID; notification packets go to `dispatchNotification`.
-2. **transmitWorker** (`Client.transmitWorker`) — serializes outgoing packets from send channel to TCP.
-3. **reconnect manager** — spawned by `triggerReconnect()` when auto-reconnect is enabled; runs the retry/backoff loop and re-subscribes notifications.
-4. **notification dispatcher** — fan-out runs in the caller goroutine of `dispatchNotification`; no dedicated dispatcher worker.
+Locks, lock order and goroutines are in [CONCURRENCY.md](CONCURRENCY.md). The number of
+mutexes, atomics and WaitGroups may only go down; `TestSyncBudget_NeverGrows` pins it.
 
 ### Request flow
 
-1. Allocate invoke ID (atomic counter inside Client).
-2. Register response channel in `activeRequests` map.
-3. Push encoded packet to send channel; transmitWorker writes.
-4. Block on response channel with `requestTimeout`.
-5. Clean up map entry on return (defer).
+1. Allocate invoke ID (atomic counter shared by the session's clients).
+2. Register a response channel in `activeRequests`.
+3. Push the encoded packet to the send channel; `transmitWorker` writes it.
+4. Wait for the response, the request timeout or the ctx.
+5. Remove the map entry on return.
 
-When `tx.disconnected` is set, `sendRequest` returns `ErrDisconnected` immediately without touching the socket — this is the legacy transport-down flag and is distinct from the FSM state. See [Reconnection](#reconnection) for why both exist.
+When `tx.disconnected` is set, `sendRequest` returns `ErrDisconnected` at once without
+touching the socket.
+
+### State tables
+
+The tables below are generated from `connTable`, `linkTable` and `subsTable`; edit the
+code, then run `go test -run TestFSMTablesMatchDoc -update-fsm`. Rows run top to bottom;
+in a state the first transition that holds wins. `ignore` lists one-shot values the
+state drops silently.
+
+<!-- fsm tables: generated by TestFSMTablesMatchDoc -update-fsm -->
+
+#### conn
+
+**Disconnected**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | tell disconnected |
+| input | Cmd_Connect | wait for ready |
+| input | Cmd_Reconnect | wait for ready, reconnecting |
+| input | Request | refuse: not connected |
+| input | Cmd_Close | record close |
+| input | Cancel | drop waiter |
+| next | Close_Asked | → Closed |
+| next | Go | → Connecting |
+| ignore | Step_Ok, Step_Fail, Step_Late, Drop, Drop_Late, Ti_Step, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Stale, Counter, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up | |
+
+**Restoring**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | restore subscriptions |
+| exit | | stop step timer |
+| input | Cmd_Connect | reply: in progress |
+| input | Cmd_Reconnect | reply: already reconnecting |
+| input | Request | refuse: not connected |
+| input | Cmd_Close | record close |
+| input | Cancel & Ev_Last_Waiter | drop last waiter, stop |
+| input | Cancel & Ev_Not_Last_Waiter | drop waiter |
+| input | Drop | record failure |
+| input | Ti_Step | restore slow: go on |
+| input | Stale | remember stale |
+| input | Counter & Ev_Signaled | remember online change |
+| input | Subs_Report & Ev_Subs_Paused & Not_First | back to the link: wait for RUN |
+| next | Close_Asked | → Closing |
+| next | Abandoned | → Disconnected |
+| next | Fail_First | → Disconnected |
+| next | Fail_Unserved | → Cooldown |
+| next | Fail_Retry | → Backoff |
+| next | Ready_Now | → Ready |
+| next | Subs_Report & Ev_Subs_Settled | → Ready |
+| next | Subs_Report & Ev_Subs_Paused & First | → Ready |
+| next | Back_To_Link | → Connecting |
+| ignore | Step_Late, Drop_Late, Step_Ok, Step_Fail, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Counter, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up | |
+
+**Ready**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | tell connected |
+| input | Cmd_Connect | reply: in progress |
+| input | Cmd_Reconnect | reconnect now |
+| input | Drop | record drop |
+| input | Request | forward to subs |
+| input | Stale | auto-reload |
+| input | Counter | online change |
+| input | Cmd_Close | record close |
+| input | Cancel | drop waiter |
+| next | Close_Asked | → Closing |
+| next | Restart | → Backoff |
+| next | Dropped & Auto_Reconnect | → Backoff |
+| next | Dropped | → Disconnected |
+| next | Recheck | → Checking |
+| ignore | Step_Ok, Step_Fail, Step_Late, Drop, Drop_Late, Ti_Step, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up | |
+
+**Checking**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | start check |
+| exit | | end check |
+| input | Cmd_Connect | reply: in progress |
+| input | Cmd_Reconnect | reconnect now |
+| input | Drop | record drop |
+| input | Request | forward to subs |
+| input | Stale | one more round |
+| input | Counter & Ev_Signaled | one more round |
+| input | Cmd_Close | record close |
+| input | Cancel | drop waiter |
+| input | Step_Ok & Again | re-check |
+| input | Step_Ok & Not_Again | apply check |
+| input | Step_Fail & Ev_NotRunning | check outside RUN: reload on RUN |
+| input | Step_Fail & Ev_Running & Check_Tries_Left | retry check 1, 2, 4 s |
+| input | Step_Fail & Ev_Running & Check_Tries_Spent | check and reload failed |
+| input | Ti_Step | check again |
+| next | Close_Asked | → Closing |
+| next | Restart | → Backoff |
+| next | Dropped & Auto_Reconnect | → Backoff |
+| next | Dropped | → Disconnected |
+| next | Ready_Now | → Ready |
+| ignore | Step_Ok, Step_Fail, Step_Late, Drop, Drop_Late, Ti_Step, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up, Counter | |
+
+**Backoff**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | close socket, back off |
+| exit | | stop backoff |
+| input | Cmd_Connect | wait for ready |
+| input | Cmd_Reconnect | wait for ready |
+| input | Ti_Backoff & Attempts_Spent | give up |
+| input | Request | refuse: not connected |
+| input | Cmd_Close | record close |
+| input | Cancel & Ev_Last_Waiter | drop last waiter, stop |
+| input | Cancel & Ev_Not_Last_Waiter | drop waiter |
+| next | Close_Asked | → Closing |
+| next | Abandoned | → Disconnected |
+| next | Gave_Up | → Closing |
+| next | Go \| Ti_Backoff & Attempts_Left | → Connecting |
+| ignore | Step_Ok, Step_Fail, Step_Late, Drop, Drop_Late, Ti_Step, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Stale, Counter, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up | |
+
+**Cooldown**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | close socket, cool down |
+| exit | | stop cooldown |
+| input | Cmd_Connect | wait for ready |
+| input | Cmd_Reconnect | wait for ready |
+| input | Request | refuse: not connected |
+| input | Cmd_Close | record close |
+| input | Cancel & Ev_Last_Waiter | drop last waiter, stop |
+| input | Cancel & Ev_Not_Last_Waiter | drop waiter |
+| next | Close_Asked | → Closing |
+| next | Abandoned | → Disconnected |
+| next | Go \| Ti_Cooldown | → Connecting |
+| ignore | Step_Ok, Step_Fail, Step_Late, Drop, Drop_Late, Ti_Step, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Stale, Counter, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up | |
+
+**Closing**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | close subs |
+| exit | | stop step timer |
+| input | Cmd_Connect \| Cmd_Reconnect \| Request | refuse: closed |
+| input | Cmd_Close | wait for closed |
+| input | Ti_Step | close: release cut short |
+| input | Cancel | drop waiter |
+| next | Ready_Now | → Closed |
+| next | Subs_Report & Ev_Subs_Closed | → Closed |
+| ignore | Step_Ok, Step_Fail, Step_Late, Drop, Drop_Late, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Stale, Counter, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up | |
+
+**Closed**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | answer everyone |
+| input | Cmd_Connect \| Cmd_Reconnect \| Request | refuse: closed |
+| input | Cmd_Close | reply: closed already |
+| input | Cancel | drop waiter |
+| ignore | Step_Ok, Step_Fail, Step_Late, Drop, Drop_Late, Ti_Step, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Stale, Counter, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up | |
+
+**Connecting**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | start the link |
+| exit | | stop the link |
+| input | Cmd_Connect | reply: in progress |
+| input | Cmd_Reconnect | reply: already reconnecting |
+| input | Request | refuse: not connected |
+| input | Cmd_Close | record close |
+| input | Cancel & Ev_Last_Waiter | drop last waiter, stop |
+| input | Cancel & Ev_Not_Last_Waiter | drop waiter |
+| next | Close_Asked | → Closing |
+| next | Abandoned | → Disconnected |
+| next | Fail_First | → Disconnected |
+| next | Fail_Unserved | → Cooldown |
+| next | Fail_Retry | → Backoff |
+| next | Link_Up | → Restoring |
+| ignore | Step_Ok, Step_Fail, Step_Late, Drop, Drop_Late, Ti_Step, Ti_Backoff, Ti_Cooldown, Runtime, Subs_Report, Stale, Counter, Close_Asked, Go, Fail_First, Fail_Unserved, Fail_Retry, Dropped, Restart, Redial_Taken, Abandoned, Ready_Now, Gave_Up, Recheck, Back_To_Link, Link_Up | |
+
+#### link
+
+**Idle**
+
+| Kind | When | Then |
+|---|---|---|
+| next | Cmd_Start | → Dialing |
+| ignore | Cmd_Stop, Cmd_WaitRun, Step_Ok, Step_Fail, Drop, Ti_Step, Ti_Redial, Runtime, Failed, Redial_Taken | |
+
+**Dialing**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | dial |
+| exit | | stop step, cancel worker |
+| input | Step_Fail | record failure |
+| input | Ti_Step | record failure |
+| input | Drop & Not_First | record failure |
+| next | Cmd_Stop | → Idle |
+| next | Failed | → Failed |
+| next | Step_Ok | → Routing |
+| ignore | Cmd_Start, Cmd_WaitRun, Drop, Ti_Redial, Runtime, Redial_Taken | |
+
+**Routing**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | ensure route |
+| exit | | stop step, cancel worker |
+| input | Step_Fail & Ev_Redial_Left | take a redial |
+| input | Step_Fail & Ev_No_Redial | record failure |
+| input | Ti_Step | record failure |
+| input | Drop & Not_First | record failure |
+| next | Cmd_Stop | → Idle |
+| next | Failed | → Failed |
+| next | Redial_Taken | → Redialing |
+| next | Step_Ok | → Loading |
+| ignore | Cmd_Start, Cmd_WaitRun, Drop, Ti_Redial, Runtime | |
+
+**Redialing**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | close socket, wait |
+| exit | | stop backoff |
+| next | Cmd_Stop | → Idle |
+| next | Ti_Redial | → Dialing |
+| ignore | Cmd_Start, Cmd_WaitRun, Step_Ok, Step_Fail, Drop, Ti_Step, Ti_Redial, Runtime, Failed, Redial_Taken | |
+
+**Loading**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | release owed, reload symbols |
+| exit | | stop step, cancel worker |
+| input | Step_Fail & Ev_Running | record failure |
+| input | Ti_Step | record failure |
+| input | Drop & Not_First | record failure |
+| next | Cmd_Stop | → Idle |
+| next | Failed | → Failed |
+| next | Step_Ok & Rt_NotServing & Not_First | → WaitingRun |
+| next | Step_Ok | → Up |
+| next | Step_Fail & Ev_NotRunning | → WaitingRun |
+| ignore | Cmd_Start, Cmd_WaitRun, Drop, Ti_Redial, Runtime, Redial_Taken | |
+
+**WaitingRun**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | poll the runtime |
+| exit | | stop step timer |
+| input | Drop | record failure, not an attempt |
+| input | Ti_Step | poll the runtime again |
+| next | Cmd_Stop | → Idle |
+| next | Failed | → Failed |
+| next | Runtime & Rt_Run | → Loading |
+| ignore | Cmd_Start, Cmd_WaitRun, Step_Ok, Step_Fail, Ti_Redial, Runtime, Redial_Taken | |
+
+**Up**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | tell the session: up |
+| next | Cmd_Start | → Dialing |
+| next | Cmd_WaitRun | → WaitingRun |
+| ignore | Cmd_Stop, Step_Ok, Step_Fail, Drop, Ti_Step, Ti_Redial, Runtime, Failed, Redial_Taken | |
+
+**Failed**
+
+| Kind | When | Then |
+|---|---|---|
+| next | Cmd_Start | → Dialing |
+| ignore | Cmd_Stop, Cmd_WaitRun, Step_Ok, Step_Fail, Drop, Ti_Step, Ti_Redial, Runtime, Failed, Redial_Taken | |
+
+#### subs
+
+**Suspended**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | owe live handles |
+| input | Restore | take the connection, ask for a pass, restored |
+| input | Add | refuse: disconnected |
+| input | Delete | unwant, owed |
+| input | Changed | wake |
+| input | Close | record close offline |
+| input | Released | settle owed |
+| input | Cmd_Release | release owed |
+| input | Item_Late | owe late handle |
+| input | Beat_Done \| Beat_Late | release late beat |
+| input | Cancel | drop waiter |
+| next | Close_Asked | → Closed |
+| next | Pass_Check & Work_Wanted | → Reconciling |
+| next | Restore_Done | → Converged |
+| ignore | Item, Item_Late, Chunk_Done, Chunk_Late, Delete_Done, Delete_Late, Suspend, Ti_Tick, Ti_Backoff_Over, Pause, Resume, Orphan, Pass_Check, Retry_Due, Notif_Stale | |
+
+**Converged**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | arm detector |
+| input | Restore | take the connection, ask for a pass |
+| input | Add | accept, ask for a pass |
+| input | Delete | unwant, ask for a pass |
+| input | Changed | wake, ask for a pass |
+| input | Orphan | queue orphan, ask for a pass |
+| input | Close | record close |
+| input | Beat_Done \| Beat_Late | release late beat, ask for a pass |
+| input | Cancel | drop waiter |
+| input | Item_Late | delete late handle, ask for a pass |
+| input | Released | settle owed, ask for a pass |
+| input | Ti_Tick | detect |
+| input | Notif_Stale & Beat_Recover | re-subscribe lost, ask for a pass |
+| input | Notif_Stale & Mode_Observe | report lost |
+| next | Suspend | → Suspended |
+| next | Close_Asked & Holds_None | → Closed |
+| next | Close_Asked | → Closing |
+| next | Pause | → Paused |
+| next | Pass_Check & Work_Wanted | → Reconciling |
+| ignore | Item, Item_Late, Chunk_Done, Chunk_Late, Delete_Done, Delete_Late, Suspend, Resume, Ti_Backoff_Over, Cmd_Release, Pass_Check, Restore_Done, Retry_Due, Notif_Stale | |
+
+**Reconciling**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | plan pass |
+| exit | | cancel worker |
+| input | Add | accept |
+| input | Delete | unwant |
+| input | Item | bind |
+| input | Item_Late | delete late handle |
+| input | Chunk_Done | settle chunk |
+| input | Delete_Done | settle deletes |
+| input | Beat_Done | settle beat |
+| input | Beat_Late | release late beat |
+| input | Ti_Tick | detect, merge loss |
+| input | Changed | wake, plan pass |
+| input | Orphan | queue orphan |
+| input | Released | settle owed |
+| input | Close | record close |
+| input | Cancel | drop waiter |
+| next | Suspend | → Suspended |
+| next | Close_Asked & Holds_None | → Closed |
+| next | Close_Asked | → Closing |
+| next | Pause | → Paused |
+| next | Pass_Idle & Retry_None | → Converged |
+| next | Pass_Idle | → BackingOff |
+| ignore | Restore, Item_Late, Chunk_Late, Delete_Late, Ti_Backoff_Over, Resume, Cmd_Release, Pass_Check, Restore_Done, Retry_Due, Notif_Stale | |
+
+**BackingOff**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | arm backoff |
+| exit | | stop backoff |
+| input | Restore | take the connection, ask for a pass |
+| input | Add | accept, ask for a pass |
+| input | Delete | unwant, ask for a pass |
+| input | Changed | wake, ask for a pass |
+| input | Orphan | queue orphan |
+| input | Close | record close |
+| input | Beat_Done \| Beat_Late | release late beat |
+| input | Cancel | drop waiter |
+| input | Item_Late | delete late handle |
+| input | Released | settle owed, ask for a pass |
+| input | Ti_Tick | detect, merge loss |
+| input | Ti_Backoff_Over | retry, ask for a pass |
+| next | Suspend | → Suspended |
+| next | Close_Asked & Holds_None | → Closed |
+| next | Close_Asked | → Closing |
+| next | Pause | → Paused |
+| next | Pass_Check & Work_Wanted | → Reconciling |
+| next | Retry_Due | → Converged |
+| ignore | Item, Item_Late, Chunk_Done, Chunk_Late, Delete_Done, Delete_Late, Suspend, Resume, Ti_Backoff_Over, Cmd_Release, Pass_Check, Restore_Done, Retry_Due, Notif_Stale | |
+
+**Paused**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | drop beat |
+| input | Add | accept, pending until RUN |
+| input | Item_Late | delete late handle |
+| input | Delete | unwant, owed |
+| input | Ti_Tick | re-arm |
+| input | Changed | wake |
+| input | Resume | all suspect, beats after a settle delay, ask for a pass |
+| input | Released | settle owed |
+| input | Close | record close |
+| input | Beat_Done \| Beat_Late | release late beat |
+| input | Cancel | drop waiter |
+| next | Suspend | → Suspended |
+| next | Close_Asked & Holds_None | → Closed |
+| next | Close_Asked | → Closing |
+| next | Pass_Check | → Reconciling |
+| ignore | Item, Item_Late, Chunk_Done, Chunk_Late, Delete_Done, Delete_Late, Restore, Ti_Backoff_Over, Pause, Orphan, Cmd_Release, Restore_Done, Retry_Due, Notif_Stale | |
+
+**Closing**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | release all |
+| input | Add \| Delete | refuse: closed |
+| input | Item | bind |
+| input | Item_Late | delete late handle, release what is held |
+| input | Chunk_Done | settle, release |
+| input | Delete_Done | settle, release the rest |
+| input | Beat_Done | settle beat, release |
+| input | Beat_Late | release late beat |
+| input | Released | settle owed |
+| input | Close | wait |
+| input | Cancel | drop waiter |
+| next | Holds_None | → Closed |
+| ignore | Restore, Suspend, Item_Late, Chunk_Late, Delete_Late, Ti_Tick, Ti_Backoff_Over, Changed, Pause, Resume, Orphan, Cmd_Release, Pass_Check, Restore_Done, Retry_Due, Notif_Stale, Close_Asked | |
+
+**Closed**
+
+| Kind | When | Then |
+|---|---|---|
+| entry | | fail waiters |
+| input | Add \| Delete | refuse: closed |
+| input | Close | closed already |
+| input | Cancel | drop waiter |
+| ignore | Restore, Suspend, Item, Item_Late, Chunk_Done, Chunk_Late, Delete_Done, Delete_Late, Beat_Done, Beat_Late, Ti_Tick, Ti_Backoff_Over, Changed, Pause, Resume, Orphan, Released, Cmd_Release, Pass_Check, Restore_Done, Retry_Due, Notif_Stale, Close_Asked | |
+<!-- end fsm tables -->
 
 ---
 
@@ -160,7 +564,7 @@ For SumRead, the "supported" state additionally carries which command id won (`0
 
 Per-command separation is load-bearing: a TC2 PLC supports SumRead via 0xF083 but does NOT support SumAddDeviceNotification (0xF085). A single shared flag would block the fallback for notifications.
 
-All capability state resets on a successful Reconnect (`tearDownAndReset(resetFeatureFlags=true)`). On Reload (online-change AutoReload path) the state is preserved — the PLC's command surface did not change, only its symbol table did.
+Capability state lives on the `Client`, so each new connection starts fresh. On Reload (online-change AutoReload path) the state is preserved — the PLC's command surface did not change, only its symbol table did.
 
 ### SumRead — three-tier fallback
 
@@ -298,7 +702,7 @@ Six return codes trigger the dispatcher:
 
 ### Rate limit (R-CACHE-013)
 
-`reloadAttempts` is a sliding window guarded by `reloadMu`. Configured via `WithMaxSymbolVersionReloadAttempts(n)` (default 3) and `WithSymbolVersionReloadWindow(d)` (default 60s). If the window cap is exceeded, AutoReload escalates to Close — the assumption being a misbehaving PLC or hot loop.
+The shell keeps a sliding window of reloads (`reloadCap`). Configured via `WithMaxSymbolVersionReloadAttempts(n)` (default 3) and `WithSymbolVersionReloadWindow(d)` (default 60s). When the cap is exceeded, AutoReload degrades to Ignore: handles are marked stale, the version callback gets `ReasonReloadCapExhausted`, and the session stays up.
 
 ### Update semantics for affected samples
 
@@ -313,34 +717,38 @@ On detection, `Update.Stale` is set to a non-nil `*StaleInfo{Reason: ...}` carry
 ## Reconnection
 
 Triggered by:
-- The listen worker detecting EOF / read error → `tx.disconnected.CompareAndSwap(false, true)` → schedules reconnect manager
-- Explicit `Session.Reconnect()` call
+- a transport failure: the Client's drop callback posts `Drop` to the shell
+- a silent link found by the subscription heartbeat probe (`TCPLinkSilent`, also `Drop`)
+- an explicit `Session.Reconnect()` (`Cmd_Reconnect`; on a working link, `Restart`)
 
-Controlled by `WithAutoReconnect(true)` (default). With auto-reconnect disabled, the listen worker still flips `tx.disconnected` and fires `OnDisconnect`, but the reconnect manager is NOT spawned — the caller must call `Reconnect()` manually.
+With `WithAutoReconnect(false)`, a drop moves the conn table to Disconnected and the caller
+must call `Reconnect()`.
 
 TCP keepalive: idle=3s, interval=2s, count=5 → detection within ~13 seconds.
 
-### FSM transitions
+### Public state
 
-```text
-Constructed → Connecting → Connected
-                              │
-                              ├──→ Reloading (online change AutoReload) ──┐
-                              │                                            │
-                              ├──→ Disconnected → Reconnecting ────────────┤
-                              │                       │ (self-loop on retry)
-                              ▼                       ▼
-                            Closed ←──────────── Connected (back to top)
-```
+The conn table publishes a `SessionState` (an atomic, read without the shell):
 
-State is `atomic.Uint32` inside `sessionFSM`; transitions go through `CompareAndSwap` with an allow-list (`session_fsm.go`). `Closed` is terminal.
+| conn state | `SessionState` |
+|---|---|
+| Disconnected | Disconnected |
+| Connecting, Restoring (first connect) | Connecting |
+| Backoff, Cooldown, Connecting, Restoring (after a drop) | Reconnecting |
+| Ready, Checking | Connected (Checking runs a stale-symbol check or AutoReload) |
+| Closed | Closed |
+
+The epoch counter goes up on each entry to Connected and on each symbol cache swap
+(`bumpEpoch`).
 
 ### Two "down" signals (intentional)
 
-- **`tx.disconnected`** (atomic.Bool, in `transport`) — transport-level flag. Set by listen worker on socket error; cleared after successful dial. Checked by `sendRequest` on every send to fail-fast without touching the socket.
-- **FSM state** — broader lifecycle. Reports Reconnecting / Disconnected / Reloading / Closed.
+- **`tx.disconnected`** (atomic.Bool, per Client): set by `closeClient` and by the listen
+  worker on a socket error. `sendRequest` checks it on every send to fail fast.
+- **`SessionState`**: the lifecycle as the conn table publishes it.
 
-These are distinct because during Reconnecting the FSM says "down" but the transport is alive between dial-and-reload. `sendRequest` uses `isTransportDown()` (the legacy flag) so cache reloads can issue ADS commands; user-facing `IsDisconnected()` uses the FSM state.
+They differ on purpose: while Reconnecting, the new Client's transport is up so the
+link can route and load symbols, but the session is not Connected yet.
 
 ### Backoff strategy
 
@@ -372,34 +780,22 @@ Total attempts bounded by `WithMaxReconnectAttempts(n)` (R-RECON-005). Reaching 
 
 ### Reconnect sequence
 
-1. **Snapshot pre-reconnect notification handles** under `notifications.lock`,
-   bump `lastSubscribeNs`, wipe the `activeNotifications` map (atomic
-   under the lock). Snapshot lives on Reconnect's stack until step 7.
-   (v2.2.0 reconnect-cleanup — prevents PLC handle-table accumulation; see
-   Beckhoff/ADS #268.)
-2. `tearDownAndReset(false)` — cancel lifecycle ctx, close old TCP,
-   wait for listen/transmit/recvWorker goroutines.
-3. Retry TCP dial with stepped backoff (per `BackoffConfig`).
-4. Re-perform local-mode handshake if applicable (in-process TC runtime).
-5. Re-register AMS route if configured (probe-first; see
-   [Smart route registration](#smart-route-registration)).
-6. Reload symbols based on prior discovery mode:
-   - Full discovery → re-download full symbol table
-   - On-demand only → re-resolve only previously accessed symbols
-     (graceful skip on missing unless `WithStrictReconnect`)
-   - No symbols → read symbol version only
-7. **Best-effort delete** the snapshot from step 1 via
-   `bestEffortDeleteNotifications` on the new TCP transport. Treats
-   `0x714 NotifyHandleInvalid` and `0x715 DeviceClientUnknown` as
-   success-equivalent (PLC already cleaned up on its side; see
-   `isBestEffortDeleteSuccess`). `savedHandles = nil` after the first
-   pass so a later retry-loop iteration doesn't re-fire.
-8. Filter `notificationConfigs` — drop entries for symbols no longer
-   available.
-9. Re-subscribe remaining notifications (fresh PLC-assigned handles
-   replace the deleted ones).
-10. Bump epoch counter (`sess.lifecycle.epoch.Add(1)`).
-11. Fire `OnReconnect`.
+1. **Drop.** Ready (or Checking) gets `Drop`, sets `Dropped`; with auto-reconnect the
+   table goes to Backoff. Backoff's Entry closes the Client (`closeClient`) and tells
+   subs to `Suspend`. The subs table unbinds every handle from the dispatch map; the
+   handles move to the owed ledger.
+2. **Backoff** waits the stepped delay, then → Connecting. When the attempts are spent it
+   gives up → Closing.
+3. **Connecting** runs the link table: Dialing → Routing (probe first, register if
+   needed) → Loading (reload symbols by the prior discovery mode) → WaitingRun → Up.
+   Loading asks subs to `Cmd_Release`: owed handles from the old connection are deleted
+   on the new one, each once.
+4. **Restoring.** Subs re-adds every wanted subscription on the new Client and reports
+   `Settled` (or `Paused` when the runtime is out of RUN).
+5. **Ready.** Public state Connected, epoch +1, `OnReconnect` fires.
+
+Symbols missing after the reload are skipped with a warning unless
+`WithStrictReconnect` is set.
 
 ### Event callbacks
 
@@ -436,19 +832,11 @@ TC3 UI, or fronted by a local AMS router daemon). (v2.2.0.)
 `WithForceRouteRegistration()` bypasses probing — always registers with
 credentials. Requires `WithRoute(...)`.
 
-#### `ondrop` suppression during Connect
+#### `ondrop` suppression during route steps
 
-During `ensureRouteOnConnect` the `ondrop` callback on the active
-`*Client` is disarmed (set to nil) and restored on function exit via
-`defer`. Reason: a probe RST during the probe-RPC call would otherwise
-fire `sess.triggerReconnect` via the listen goroutine, spawning a
-concurrent Reconnect goroutine that competes with our own
-AddRoute/redial path on `sess.client` / `tx.connection` /
-`lifecycle.ctx`. (v2.2.0 — observed in cold-start hardware tests when
-the PLC route was stale; symptom was duplicate "registering route" +
-"FSM invalid transition" log noise and intermittent test failure.)
-`dialAndStart` re-arms `ondrop` on each new Client it creates; the
-retry block manually re-disarms after that re-arm.
+While a route step runs, the drop callback on the active `*Client` is off. A probe RST
+would otherwise report a drop while the step itself is redialing. `redialForRoute` keeps
+it off on the new Client; the route step re-arms it when it ends.
 
 #### Route naming convention
 
@@ -480,63 +868,27 @@ By default, missing on-demand symbols after reconnect are skipped with a warning
 
 ## Notification handle hygiene
 
-The library actively prevents PLC notification-handle accumulation
-(Beckhoff/ADS #268) via three complementary strategies introduced in
-v2.2.0:
+The library keeps the PLC's notification-handle table from filling (Beckhoff/ADS #268).
+The subs table owns every handle the session holds or owes.
 
-### 1. Orphan-Delete (`tryOrphanDelete`)
+### 1. Orphans
 
-When the recvWorker decodes a `DeviceNotification` packet whose handle
-is NOT in `activeNotifications`, the library schedules an asynchronous
-best-effort Delete RPC against that handle. Catches handles leaked by
-prior session/process crashes that the PLC is still firing for.
+A sample whose handle is not in the dispatch map is an orphan, for example a handle a
+crashed process left behind. Dispatch reports it to the subs table (`reportOrphan`),
+at most once per 5 s per handle (`orphanReportEvery`, `orphanSeenMax` bound the memory).
+The subs table deletes it unless it holds that handle.
 
-Guard rails (`cmd_notification.go`):
+### 2. Owed handles
 
-- **Lifecycle guards**: skip if Session is closing or actively reconnecting.
-- **Throttle**: per-handle 60-second window prevents repeated Delete
-  RPCs for the same noisy orphan. Throttle entry is committed only
-  after sem acquire (otherwise sem-full would silently 60-second-lock
-  a handle that never had an RPC attempted).
-- **Bounded concurrency**: semaphore-bounded to 10 in-flight orphan
-  Deletes (sized for Beckhoff's ~550-handle cap; one process should
-  never need more concurrent cleanups).
-- **GC**: orphanSeen map garbage-collects entries older than 5 minutes
-  on each invocation.
-- **Race re-check**: under `notifications.lock` immediately before
-  firing the RPC, re-check that the handle is still NOT in
-  `activeNotifications` — a concurrent `AddSymbolNotification` may
-  legitimately have received this handle from the PLC between
-  scheduling and firing. Skip the Delete if so.
-- **ctx snapshot**: `lifecycle.ctx` read under `ctxMu.RLock` because
-  Reconnect's `tearDownAndReset` replaces ctx under `ctxMu.Lock`.
-- **Per-RPC timeout**: 5 seconds via `context.WithTimeout`.
-- **Panic recover**: in the spawned goroutine — never crash the host.
-- **WaitGroup tracking**: registered on `lifecycle.waitGroup` so
-  `Close()` waits for in-flight orphan Deletes to complete.
+On a drop the live handles move to the owed ledger, not away. The next
+connection deletes them before re-adding (`Cmd_Release`). While a delete is in flight its
+handles sit in `releasing`, so a restore that races it cannot delete them twice.
 
-Logging:
+### 3. Close
 
-- Success (handle deleted PLC-side) → Info.
-- Skipped (any guard rail tripped) → Debug.
-- RPC failed with `0x714` / `0x715` (PLC already cleaned) → Debug.
-- RPC failed with any other code → Warn (real failure operators must
-  see).
-
-### 2. Auto-reload pre-delete
-
-`reloadSymbolsAndResubscribe` snapshots all current handles before the
-reload, bumps `lastSubscribeNs`, wipes `activeNotifications` (all
-atomically under `notifications.lock`), then `bestEffortDelete`s the
-snapshot before re-subscribing. Prevents PLC retaining stale handles
-across online-change boundaries.
-
-### 3. Reconnect pre-delete
-
-`Reconnect` performs the same snapshot+wipe+bestEffortDelete cycle on
-the new TCP transport before re-subscribing. See [Reconnect sequence](#reconnect-sequence)
-steps 1 and 7. `savedHandles` clears after the first cleanup pass so a
-retry-loop iteration doesn't re-fire.
+Close puts the subs table in Closing: it deletes everything it holds and owes within
+`closeSubsGrace`. What it could not delete in that budget is released by
+`releasePLCResources` before the socket closes.
 
 ### Best-effort cleanup success codes
 

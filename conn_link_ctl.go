@@ -206,7 +206,7 @@ func (m *connMachine) linkValue(ev connEvent) ctlValue {
 func (m *connMachine) linkCmd(v ctlValue) {
 	m.lin[v] = true
 	m.refresh()
-	if err := m.link.settle(m.lin, m.run); err != nil {
+	if err := m.link.Settle(m.lin, m.run); err != nil {
 		m.out = append(m.out, actLogUnexpected{Reason: err.Error()})
 	}
 }

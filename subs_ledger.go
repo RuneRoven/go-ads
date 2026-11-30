@@ -17,6 +17,7 @@ type subsLedger struct {
 	alias      map[uint32]subKey
 	suspect    map[uint32]bool
 	owed       []owedHandle
+	releasing  []owedHandle // owed handles a release worker is deleting
 	pass       passPlan
 	nextChunk  uint64
 	waiters    map[uint64]*subsWaiter
@@ -489,7 +490,7 @@ func (m *subsLedger) unwant(ev subsEvent) []action {
 
 // holdsAny reports whether any registration is ours to release.
 func (m *subsLedger) holdsAny() bool {
-	return len(m.live) > 0 || len(m.owed) > 0 || len(m.suspect) > 0 || len(m.pass.deletes) > 0 || m.beatHandle != 0 || m.canary != 0
+	return len(m.live) > 0 || len(m.owed) > 0 || len(m.releasing) > 0 || len(m.suspect) > 0 || len(m.pass.deletes) > 0 || m.beatHandle != 0 || m.canary != 0
 }
 
 // closeBeat ends the beat registration in flight at Close; its handle is
@@ -537,13 +538,22 @@ func (m *subsLedger) release() []action {
 	return append(out, actUnbindAll{}, actDeleteHandles{Gen: m.gen, Handles: hs})
 }
 
+// releaseOwed starts the delete of what earlier connections still hold.
+func (m *subsMachine) releaseOwed() []action {
+	if len(m.releasing) > 0 || len(m.owed) == 0 {
+		return nil
+	}
+	hs := m.owedHandles()
+	m.releasing, m.owed = m.owed, nil // a pass meanwhile must not delete them again
+	return []action{actDeleteHandles{Gen: m.gen, Handles: hs, Release: true}}
+}
+
 // released settles the owed deletes the conn worker sent: answered ones
 // are done, unreached ones cost a try (R-RECON-018).
 func (m *subsLedger) released(ev subsEvent) []action {
 	var t deleteTally
 	var unreached []uint32
-	keep := m.owed[:0]
-	for _, o := range m.owed {
+	for _, o := range m.releasing {
 		if code, ok := ev.Codes[o.handle]; ok {
 			t.add(code)
 			delete(m.tries, o.handle)
@@ -554,9 +564,9 @@ func (m *subsLedger) released(ev subsEvent) []action {
 			unreached = append(unreached, o.handle)
 			continue
 		}
-		keep = append(keep, o)
+		m.owed = append(m.owed, o) // no answer: owed again
 	}
-	m.owed = keep
+	m.releasing = nil
 	m.tally.deleted += t.deleted
 	m.tally.handleGone += t.handleGone
 	m.tally.clientGone += t.clientGone

@@ -167,10 +167,6 @@ func (c *Client) getHandlesOneByOne(ctx context.Context, names []string) ([]hand
 	return results, nil
 }
 
-// errSumReadWriteUnsupported marks a PLC that refused 0xF082 for this connection;
-// callers fall back to per-name lookups without logging it as a failure.
-var errSumReadWriteUnsupported = errors.New("SumReadWrite (0xF082) refused by the PLC")
-
 // resolveResult is one name's info (sym) and handle from resolveByName. Either may
 // be missing; err says why the info is.
 type resolveResult struct {

@@ -246,6 +246,3 @@ func rtStateFor(s ADSState) rtState {
 		return rtOther
 	}
 }
-
-// rtPermits reports whether a call gated on the runtime may go to the PLC.
-func rtPermits(s rtState) bool { return s != rtNotServing }

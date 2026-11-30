@@ -23,11 +23,6 @@ import (
 // reply already in flight to a recvWorker is not lost to the drop closing its channel.
 const droppedResponseGrace = 100 * time.Millisecond
 
-// ErrTransportClosed is returned by every Client method after the underlying
-// TCP transport has been closed (Close called, drop detected, dial failed).
-// Callers reconstruct a new *Client to re-establish.
-var ErrTransportClosed = errors.New("ads: client transport closed")
-
 // resetAfterConnectHint explains a reset right after connect (log line and error).
 // Keep all five causes: eviction by another client looks like a missing route.
 func resetAfterConnectHint(source AMSAddress, target AMSAddress) string {
@@ -39,21 +34,6 @@ func resetAfterConnectHint(source AMSAddress, target AMSAddress) string {
 		"or another client on this host IP took the router's single per-host TCP slot and evicted us",
 		source.NetIDString(), target.NetIDString(), target.Port)
 }
-
-// ErrRouteNotServed reports a connection that was dropped without ever carrying
-// an AMS frame: the addressing or the route is the thing to look at. Distinct
-// from ErrEstablishedDropped so a consumer can branch without matching strings.
-var ErrRouteNotServed = errors.New("connection dropped before the PLC served any frame")
-
-// ErrRouterUnresponsive reports a PLC whose AMS router answered nothing, on TCP
-// or UDP 48899, for long enough that the route could not be checked. Nothing to
-// fix: retry. Measured at ~8s after a client restart on a TC3 4024.
-var ErrRouterUnresponsive = errors.New("the PLC's AMS router answered nothing; it is briefly unreachable, not misconfigured")
-
-// ErrEstablishedDropped reports a connection that had carried AMS frames and was
-// then dropped. The route existed, so suspect eviction by another client on this
-// host IP, a runtime restart, or the network path.
-var ErrEstablishedDropped = errors.New("established connection dropped by the PLC or the network")
 
 // framesSeen reports how many AMS frames this client has decoded across both
 // socket directions.
@@ -487,7 +467,7 @@ func (c *Client) listen() {
 // Deprecated: a Session adopts these itself. It goes unexported in v3.
 func (c *Client) AcceptPeerConn(conn net.Conn) {
 	// Refuse after teardown (the PLC re-dials then): adopting would leak an fd, block
-	// tearDownAndReset's wait and Add to a WaitGroup in Wait. Keep the Add under peerMu.
+	// closeClient's wait and Add to a WaitGroup in Wait. Keep the Add under peerMu.
 	c.peerMu.Lock()
 	if c.peerClosed || (c.ctx != nil && c.ctx.Err() != nil) {
 		c.peerMu.Unlock()
@@ -528,7 +508,7 @@ func (c *Client) forgetPeerConn(conn net.Conn) {
 }
 
 // closePeerConns drops every adopted connection and refuses further ones, so a
-// blocked reader cannot hold up the worker wait (Close, tearDownAndReset).
+// blocked reader cannot hold up the worker wait (Close, closeClient).
 func (c *Client) closePeerConns() {
 	c.peerMu.Lock()
 	conns := c.peerConns

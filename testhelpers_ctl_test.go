@@ -17,8 +17,8 @@ func ctlNoLoops[S comparable](t *testing.T, name string, table ctlTable[S], grou
 	walk = func(i int, in ctlInputs) {
 		if i == len(groups) {
 			for st := range table {
-				m := ctlMachine[S]{Name: name, State: st, Table: table}
-				if err := m.settle(maps.Clone(in), func([]action) {}); err != nil {
+				m := ctlMachine[S]{Name: name, State: st, Table: table.engine()}
+				if err := m.Settle(maps.Clone(in), func([]action) {}); err != nil {
 					t.Fatalf("%v with %v", err, in)
 				}
 				n++
@@ -92,8 +92,8 @@ func ctlStarved[S comparable](table ctlTable[S], groups [][]ctlValue) []string {
 	fired := map[string]bool{}
 	for st, def := range table {
 		ctlCombos(ctlFor(def, groups), func(in ctlInputs) {
-			m := ctlMachine[S]{State: st, Table: table, Trace: func(l string) { fired[l] = true }}
-			_ = m.settle(in, func([]action) {})
+			m := ctlMachine[S]{State: st, Table: table.engine(), Trace: func(l string) { fired[l] = true }}
+			_ = m.Settle(in, func([]action) {})
 		})
 	}
 	var out []string
@@ -122,9 +122,9 @@ func ctlOrderFree[S comparable](t *testing.T, table ctlTable[S], groups [][]ctlV
 		reversed[st] = def
 	}
 	result := func(tb ctlTable[S], st S, in ctlInputs) string {
-		m := ctlMachine[S]{State: st, Table: tb}
+		m := ctlMachine[S]{State: st, Table: tb.engine()}
 		var acts []string
-		_ = m.settle(in, func(as []action) {
+		_ = m.Settle(in, func(as []action) {
 			for _, a := range as {
 				acts = append(acts, fmt.Sprint(a))
 			}

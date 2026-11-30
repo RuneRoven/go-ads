@@ -65,14 +65,6 @@ type onlineChangeWatch struct {
 	removed   map[string]bool // keys found removed by this run of checks
 }
 
-// lastOnlineChange returns the most recent online change this session saw,
-// and false if it has seen none.
-func (sess *Session) lastOnlineChange() (onlineChangeEvent, bool) {
-	sess.onlineChange.mu.Lock()
-	defer sess.onlineChange.mu.Unlock()
-	return sess.onlineChange.last, sess.onlineChange.haveLast
-}
-
 // forgetOnlineChangeWatch drops the subscription state after the connection or
 // the runtime went away, which took the PLC-side registration with it.
 func (sess *Session) forgetOnlineChangeWatch() {
@@ -111,7 +103,7 @@ func (sess *Session) watchOnlineChanges(ctx context.Context) {
 	logCode(ctx, sess.logger, sess.gate.once(0, "onlineChangeCounterMissing", slog.LevelWarn), CodeCapabilityNoOnlineChangeCounter, nil, "this PLC has no online-change counter: an online change that changes a variable's type can deliver wrong values until the symbols in use are checked again", "checkedEvery", sess.onlineChangeRecheck, "detail", "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download")
 	w.recheck.Do(func() {
 		if sess.onlineChangeRecheck > 0 {
-			sess.trackGoroutineOn(&sess.wg, sess.recheckSymbolsPeriodically)
+			sess.goViaShell(sess.recheckSymbolsPeriodically)
 		}
 	})
 }
@@ -214,15 +206,13 @@ func (sess *Session) countSeen(count uint32, at time.Time) bool {
 	sess.logger.Info("PLC online change detected; samples are flagged and reads wait until the symbols in use are checked",
 		"previous", ev.Previous, "current", ev.Current, "plcTime", ev.At)
 	sess.tellVersion(ReasonOnlineChange)
-	// Off the dispatch path: a full shell queue must not stall the reader.
-	posted := sess.trackGoroutineOn(&sess.wg, func() {
-		if sh := sess.sh.Load(); sh == nil || !sh.send(shellMsg{conn: &connEvent{Kind: connKindCounter}}) {
-			sess.endOnlineChangeCheck()
-		}
-	})
-	if !posted {
+	// A kick, not a send: a full shell queue must not stall the reader.
+	sh := sess.sh.Load()
+	if sh == nil {
 		sess.endOnlineChangeCheck()
+		return true
 	}
+	kick(sh.countKick)
 	return true
 }
 
@@ -231,7 +221,7 @@ const onlineChangeSettle = time.Second
 
 // checkOnlineChange is one check the conn table asked for. TwinCAT 2 moves its
 // counter before it rewrites the symbol table, so a signaled check looks twice.
-func (sess *Session) checkOnlineChange(ctx context.Context, mode checkMode) error {
+func (sess *Session) checkOnlineChange(ctx context.Context, mode checkMode, snap *staleSnapshot) error {
 	switch mode {
 	case checkFull:
 		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, nil, "checking the symbols after an online change kept failing; reloading all symbols and re-subscribing")
@@ -239,7 +229,7 @@ func (sess *Session) checkOnlineChange(ctx context.Context, mode checkMode) erro
 	case checkPeriodic:
 		return sess.checkPass(ctx, "periodic", false)
 	case checkStale:
-		return sess.autoReloadPass(ctx)
+		return sess.autoReloadPass(ctx, snap)
 	default:
 	}
 	if err := sess.checkPass(ctx, "first", true); err != nil {
@@ -345,7 +335,7 @@ type symbolInUse struct {
 // checkSymbols compares every symbol in use with the PLC, drops those differing from the cache and
 // re-subscribes subscribed ones; returns the differing names. useTable reloads the table in one go.
 func (sess *Session) checkSymbols(ctx context.Context, useTable bool) ([]string, error) {
-	inUse, oldTypes, fullTable := sess.symbolsInUse()
+	inUse, oldTypes, fullTable := sess.symbolsInUse(sess.requestedNames())
 	return sess.checkSymbolsInUse(ctx, inUse, oldTypes, fullTable && useTable)
 }
 
@@ -470,9 +460,9 @@ func mapSet(m map[string]bool, key string) map[string]bool {
 
 // symbolsInUse lists subscribed symbols and cached symbols holding a handle,
 // with the datatypes they reach.
-func (sess *Session) symbolsInUse() (inUse []symbolInUse, types map[string]SymbolUploadDataType, fullTable bool) {
+func (sess *Session) symbolsInUse(requested []string) (inUse []symbolInUse, types map[string]SymbolUploadDataType, fullTable bool) {
 	subscribed := map[string]string{}
-	for _, name := range sess.requestedNames() {
+	for _, name := range requested {
 		subscribed[symbolKey(name)] = name
 	}
 

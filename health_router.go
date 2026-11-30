@@ -3,16 +3,11 @@ package ads
 import (
 	"context"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
 	"time"
 )
-
-// ErrRouterMemoryLow marks a subscription the library did not send because
-// the PLC's AMS router would have been left with less than its reserve.
-var ErrRouterMemoryLow = errors.New("subscribing would leave the PLC router too little memory")
 
 // Router memory one notification takes besides its data, measured on the lab
 // PLCs (TwinCAT 2: 2 MB routers; TwinCAT 3: CX8190, CX7000).
@@ -26,10 +21,6 @@ const (
 // routerBufferCap bounds what buffered samples added per notification on
 // TwinCAT 3: the larger of three copies of the data and this.
 const routerBufferCap = 8 << 10
-
-// routerReserveMin is the least memory a subscribe leaves the router; the
-// reserve is a tenth of the router, but never less than this.
-const routerReserveMin = 128 << 10
 
 // routerMemory reads the router's size and free memory (AMS port 1, IG 1, IO 1).
 func (c *Client) routerMemory(ctx context.Context) (maxMem uint32, avail uint32, err error) {
@@ -103,7 +94,7 @@ func (sess *Session) routerBudget(ctx context.Context, reqs []SumNotificationReq
 			"cannot read the PLC router's memory; subscriptions are not checked against it")
 		return len(reqs), nil
 	}
-	reserve := max(int64(maxMem)/10, routerReserveMin)
+	reserve := routerReserve(maxMem)
 	budget := int64(avail) - reserve
 	var need int64
 	keep := 0
@@ -163,14 +154,14 @@ func (sess *Session) watchRouter(ctx context.Context, w *routerWatch) {
 		}
 		return slog.LevelDebug
 	}
-	reserve := max(int64(maxMem)/10, routerReserveMin)
+	reserve := routerReserve(maxMem)
 	fell := int64(slices.Max(w.free)) - int64(avail)
 	detail := "a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll"
 	switch {
 	case int64(avail) < reserve:
 		logCode(ctx, sess.logger, level("routerWatchFull", slog.LevelError), CodeRouterMemoryLow, nil, "the PLC router is nearly full while subscriptions run",
 			"routerMem", maxMem, "free", avail, "reserve", reserve, "detail", detail)
-	case avail < maxMem/4:
+	case avail < maxMem/routerLowDiv:
 		logCode(ctx, sess.logger, level("routerWatchLow", slog.LevelWarn), CodeRouterMemoryLow, nil, "the PLC router has less than a quarter of its memory free while subscriptions run",
 			"routerMem", maxMem, "free", avail, "detail", detail)
 	case fell > int64(maxMem)/4:
