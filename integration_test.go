@@ -1947,7 +1947,7 @@ func TestIntegrationSumWritePartialFailure(t *testing.T) {
 	conn.cache.lock.Lock()
 	datatypes := conn.cache.datatypes
 	conn.cache.lock.Unlock()
-	mixedData, _ := sym.writeToNode(mixedWriteVal, datatypes)
+	mixedData, _ := sym.writeToNode(context.Background(), mixedWriteVal, datatypes)
 
 	requests := []SumWriteRequest{
 		{Group: validGroup, Offset: validOffset, Data: mixedData}, // valid

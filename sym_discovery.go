@@ -151,7 +151,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 			return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 		}
 	}
-	datatypes, err := parseUploadSymbolInfoDataTypes(datatypesData, sess.logger)
+	datatypes, err := parseUploadSymbolInfoDataTypes(ctx, datatypesData, sess.logger)
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 	}
@@ -175,7 +175,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 			return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 		}
 	}
-	symbols, err := parseUploadSymbolInfoSymbols(symbolsData, datatypes, sess.logger)
+	symbols, err := parseUploadSymbolInfoSymbols(ctx, symbolsData, datatypes, sess.logger)
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 	}
@@ -188,7 +188,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	// handler, not stderr. See symbol.logger.
 	stampLoggerOnAll(symbols, sess.logger)
 	retired := retireHandles(sess.cache.symbols)
-	defer sess.releaseRetiredHandles(sess.client.Load(), retired)
+	defer sess.releaseRetiredHandles(sess.client.Load(), retired) //nolint:contextcheck // retired handles are released after this call returns
 	sess.cache.symbols = symbols
 	sess.cache.symbolsFullyLoaded = true
 	sess.cache.onDemandSymbols = map[string]bool{}
@@ -279,8 +279,7 @@ func (sess *Session) GetSymbol(ctx context.Context, symbolName string) (SymbolVi
 
 // logSymbolGot traces a symbol from a snapshot taken under the lock, logged after release:
 // slog would reflect over the live *symbol, racing updateValue's writes under cache.lock.
-func (sess *Session) logSymbolGot(sym *symbol) {
-	ctx := context.Background()
+func (sess *Session) logSymbolGot(ctx context.Context, sym *symbol) {
 	if !sess.logger.Enabled(ctx, LevelTrace) {
 		return
 	}
@@ -340,7 +339,7 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 				sess.cache.lock.Unlock()
 			}
 		}
-		sess.logSymbolGot(localSymbol)
+		sess.logSymbolGot(ctx, localSymbol)
 		return localSymbol, nil
 	}
 
@@ -541,7 +540,8 @@ func (c *Client) GetSymbolVersion(ctx context.Context) (uint8, error) {
 
 // CheckSymbolVersion reports whether the PLC symbol version differs from the stored one;
 // RefreshSymbols reloads. The version does not move on an online change (separate watch).
-func (sess *Session) CheckSymbolVersion(ctx context.Context) (changed bool, err error) {
+func (sess *Session) CheckSymbolVersion(ctx context.Context) (bool, error) {
+	var err error
 	if err = sess.requireClient(); err != nil {
 		return false, err
 	}
@@ -579,7 +579,7 @@ func (sess *Session) RefreshSymbols(ctx context.Context) error {
 	sess.cache.lock.Lock()
 	retired := retireHandles(sess.cache.symbols)
 	sess.cache.lock.Unlock()
-	sess.releaseRetiredHandles(sess.client.Load(), retired)
+	sess.releaseRetiredHandles(sess.client.Load(), retired) //nolint:contextcheck // retired handles are released after this call returns
 
 	// Reload symbols
 	err = sess.loadSymbols(ctx)
@@ -639,7 +639,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	}
 
 	// Parse without datatypes — no child expansion
-	symbols, err := parseUploadSymbolInfoSymbols(symbolsData, nil, sess.logger)
+	symbols, err := parseUploadSymbolInfoSymbols(ctx, symbolsData, nil, sess.logger)
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "LoadSymbolList", err)
 	}
@@ -649,7 +649,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	// handler, not stderr. See symbol.logger.
 	stampLoggerOnAll(symbols, sess.logger)
 	retired := retireHandles(sess.cache.symbols)
-	defer sess.releaseRetiredHandles(sess.client.Load(), retired)
+	defer sess.releaseRetiredHandles(sess.client.Load(), retired) //nolint:contextcheck // retired handles are released after this call returns
 	sess.cache.symbols = symbols
 	sess.cache.symbolListLoaded = true
 	// The list replaces a full table: its symbols have no children until datatypes load.
@@ -658,7 +658,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 
 	// If datatypes were already loaded, retroactively expand children
 	if sess.cache.datatypesLoaded && sess.cache.datatypes != nil {
-		sess.rebuildSymbolChildrenLocked()
+		sess.rebuildSymbolChildrenLocked(ctx)
 	}
 	sess.bumpEpoch()
 	sess.cache.lock.Unlock()
@@ -701,7 +701,7 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 		}
 	}
 
-	datatypes, err := parseUploadSymbolInfoDataTypes(datatypesData, sess.logger)
+	datatypes, err := parseUploadSymbolInfoDataTypes(ctx, datatypesData, sess.logger)
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "LoadDataTypes", err)
 	}
@@ -713,7 +713,7 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 
 	// If symbols were already loaded, retroactively expand children
 	if sess.cache.symbolListLoaded && sess.cache.symbols != nil {
-		sess.rebuildSymbolChildrenLocked()
+		sess.rebuildSymbolChildrenLocked(ctx)
 	}
 	sess.bumpEpoch()
 	sess.cache.lock.Unlock()
@@ -725,7 +725,7 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 
 // rebuildSymbolChildrenLocked rebuilds children for all symbols using the datatype table.
 // Must be called with cache.lock held.
-func (sess *Session) rebuildSymbolChildrenLocked() {
+func (sess *Session) rebuildSymbolChildrenLocked(ctx context.Context) {
 	if sess.cache.symbols == nil || sess.cache.datatypes == nil {
 		return
 	}
@@ -740,7 +740,7 @@ func (sess *Session) rebuildSymbolChildrenLocked() {
 	for _, sym := range topLevel {
 		dt, ok := sess.cache.datatypes[sym.DataType]
 		if ok {
-			sym.Children = dt.addOffset(sym, sess.cache.datatypes, sym.Group, sess.logger)
+			sym.Children = dt.addOffset(ctx, sym, sess.cache.datatypes, sym.Group, sess.logger)
 			addChildren(sym, sess.cache.symbols)
 		}
 	}

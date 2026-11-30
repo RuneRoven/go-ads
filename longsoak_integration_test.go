@@ -221,7 +221,7 @@ func (s *soakStats) record(name string, value string, at time.Time, plcTime time
 
 // structCounter decodes one ST_SoakItem and checks every member against its
 // nCounter; member names are matched case-insensitively (TC2 upper-cases them).
-func structCounter(js string) (n int64, ok bool, torn bool) {
+func structCounter(js string) (int64, bool, bool) {
 	var raw map[string]any
 	if json.Unmarshal([]byte(js), &raw) != nil {
 		return 0, false, false
@@ -229,7 +229,8 @@ func structCounter(js string) (n int64, ok bool, torn bool) {
 	return soakItem(raw)
 }
 
-func soakItem(raw map[string]any) (n int64, ok bool, torn bool) {
+func soakItem(raw map[string]any) (int64, bool, bool) {
+	var n int64
 	m := lowerKeys(raw)
 	c, isNum := m["ncounter"].(float64)
 	if !isNum {
@@ -252,7 +253,9 @@ func soakItem(raw map[string]any) (n int64, ok bool, torn bool) {
 
 // wholeCounter decodes the whole aSoakStruct array: every element must be
 // consistent and carry the same nCounter, or the sample was taken mid-write.
-func wholeCounter(js string) (n int64, ok bool, torn bool) {
+func wholeCounter(js string) (int64, bool, bool) {
+	var n int64
+	var torn bool
 	var raw map[string]any
 	if json.Unmarshal([]byte(js), &raw) != nil || len(raw) == 0 {
 		return 0, false, false

@@ -11,7 +11,7 @@ import (
 
 // Validates: R-SES-011.
 func TestWithSymbolVersionStrategy(t *testing.T) {
-	s := &Session{}
+	s := &Session{lifecycle: newTestLifecycle()}
 	WithSymbolVersionStrategy(SymbolVersionClose)(s)
 	if s.versionStrategy != SymbolVersionClose {
 		t.Errorf("strategy = %v, want Close", s.versionStrategy)
@@ -28,7 +28,7 @@ func TestSymbolVersionStrategy_ZeroValueIsAutoReload(t *testing.T) {
 
 // Validates: R-CACHE-013.
 func TestWithMaxSymbolVersionReloadAttempts(t *testing.T) {
-	s := &Session{}
+	s := &Session{lifecycle: newTestLifecycle()}
 	WithMaxSymbolVersionReloadAttempts(5)(s)
 	if s.maxReloadAttempts != 5 {
 		t.Errorf("max = %d, want 5", s.maxReloadAttempts)
@@ -37,7 +37,7 @@ func TestWithMaxSymbolVersionReloadAttempts(t *testing.T) {
 
 // Validates: R-CACHE-013 — n<1 silently rejected.
 func TestWithMaxSymbolVersionReloadAttempts_RejectsZeroAndNeg(t *testing.T) {
-	s := &Session{maxReloadAttempts: 7}
+	s := &Session{lifecycle: newTestLifecycle(), maxReloadAttempts: 7}
 	WithMaxSymbolVersionReloadAttempts(0)(s)
 	if s.maxReloadAttempts != 7 {
 		t.Errorf("n=0 should be rejected, got max = %d", s.maxReloadAttempts)
@@ -50,7 +50,7 @@ func TestWithMaxSymbolVersionReloadAttempts_RejectsZeroAndNeg(t *testing.T) {
 
 // Validates: R-CACHE-013.
 func TestWithSymbolVersionReloadWindow(t *testing.T) {
-	s := &Session{}
+	s := &Session{lifecycle: newTestLifecycle()}
 	WithSymbolVersionReloadWindow(30 * time.Second)(s)
 	if s.reloadWindow != 30*time.Second {
 		t.Errorf("window = %v, want 30s", s.reloadWindow)
@@ -59,7 +59,7 @@ func TestWithSymbolVersionReloadWindow(t *testing.T) {
 
 // Validates: R-CACHE-013 — d≤0 silently rejected.
 func TestWithSymbolVersionReloadWindow_RejectsZeroAndNeg(t *testing.T) {
-	s := &Session{reloadWindow: 5 * time.Second}
+	s := &Session{lifecycle: newTestLifecycle(), reloadWindow: 5 * time.Second}
 	WithSymbolVersionReloadWindow(0)(s)
 	if s.reloadWindow != 5*time.Second {
 		t.Errorf("d=0 should be rejected, got window = %v", s.reloadWindow)
@@ -74,7 +74,7 @@ func TestWithSymbolVersionReloadWindow_RejectsZeroAndNeg(t *testing.T) {
 func TestWithSymbolVersionStrategy_InvalidFallsBack(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	s := &Session{logger: logger}
+	s := &Session{lifecycle: newTestLifecycle(), logger: logger}
 	WithSymbolVersionStrategy(SymbolVersionStrategy(99))(s)
 	if s.versionStrategy != SymbolVersionAutoReload {
 		t.Errorf("strategy = %v, want fallback AutoReload", s.versionStrategy)
@@ -87,7 +87,7 @@ func TestWithSymbolVersionStrategy_InvalidFallsBack(t *testing.T) {
 // Validates: R-SES-011 — invalid strategy on bare Session{} (nil logger) is
 // the unit-test-friendly path: fallback applies, no panic.
 func TestWithSymbolVersionStrategy_InvalidNoLoggerNoPanic(t *testing.T) {
-	s := &Session{}
+	s := &Session{lifecycle: newTestLifecycle()}
 	WithSymbolVersionStrategy(SymbolVersionStrategy(42))(s)
 	if s.versionStrategy != SymbolVersionAutoReload {
 		t.Errorf("strategy = %v, want fallback AutoReload", s.versionStrategy)
@@ -96,7 +96,7 @@ func TestWithSymbolVersionStrategy_InvalidNoLoggerNoPanic(t *testing.T) {
 
 // Validates: R-SES-011 callback registration.
 func TestWithOnSymbolVersionChanged(t *testing.T) {
-	s := &Session{}
+	s := &Session{lifecycle: newTestLifecycle()}
 	called := make(chan Reason, 1)
 	WithOnSymbolVersionChanged(func(reason Reason) { called <- reason })(s)
 	if s.versionCallback == nil {
@@ -110,7 +110,7 @@ func TestWithOnSymbolVersionChanged(t *testing.T) {
 }
 
 func TestWithSkipRouteRegistration(t *testing.T) {
-	s := &Session{route: &routeManager{}}
+	s := &Session{lifecycle: newTestLifecycle(), route: &routeManager{}}
 
 	// Without the option: shouldSkip is true only because name is empty.
 	if !s.route.shouldSkip() {
@@ -160,7 +160,7 @@ func TestRouteManager_ShouldSkip(t *testing.T) {
 
 func TestWithLocalBindIP(t *testing.T) {
 	t.Run("valid IPv4", func(t *testing.T) {
-		s := &Session{}
+		s := &Session{lifecycle: newTestLifecycle()}
 		WithLocalBindIP("192.168.3.52")(s)
 		if s.localBindIP == nil {
 			t.Fatal("localBindIP nil after valid IP")
@@ -171,7 +171,7 @@ func TestWithLocalBindIP(t *testing.T) {
 	})
 
 	t.Run("valid IPv6", func(t *testing.T) {
-		s := &Session{}
+		s := &Session{lifecycle: newTestLifecycle()}
 		WithLocalBindIP("::1")(s)
 		if s.localBindIP == nil || !s.localBindIP.IsLoopback() {
 			t.Errorf("localBindIP = %v, want loopback", s.localBindIP)
@@ -179,7 +179,7 @@ func TestWithLocalBindIP(t *testing.T) {
 	})
 
 	t.Run("empty string clears", func(t *testing.T) {
-		s := &Session{localBindIP: net.ParseIP("192.168.1.1")}
+		s := &Session{lifecycle: newTestLifecycle(), localBindIP: net.ParseIP("192.168.1.1")}
 		WithLocalBindIP("")(s)
 		if s.localBindIP != nil {
 			t.Errorf("localBindIP = %v after empty, want nil", s.localBindIP)
@@ -188,7 +188,7 @@ func TestWithLocalBindIP(t *testing.T) {
 
 	t.Run("invalid IP ignored with Warn", func(t *testing.T) {
 		handler := &testLogHandler{}
-		s := &Session{logger: slog.New(handler)}
+		s := &Session{lifecycle: newTestLifecycle(), logger: slog.New(handler)}
 		WithLocalBindIP("not-an-ip-address")(s)
 		if s.localBindIP != nil {
 			t.Errorf("invalid IP should leave localBindIP nil, got %v", s.localBindIP)
@@ -199,7 +199,7 @@ func TestWithLocalBindIP(t *testing.T) {
 	})
 
 	t.Run("invalid IP with nil logger does not panic", func(t *testing.T) {
-		s := &Session{logger: nil}
+		s := &Session{lifecycle: newTestLifecycle(), logger: nil}
 		// Must not panic.
 		WithLocalBindIP("garbage")(s)
 		if s.localBindIP != nil {

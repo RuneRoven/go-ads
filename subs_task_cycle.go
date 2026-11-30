@@ -82,7 +82,7 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 	if first.cycle == 0 {
 		return
 	}
-	sess.warnOverloadingCombinations(reqs, first)
+	sess.warnOverloadingCombinations(ctx, reqs, first)
 	var slow, repeat, ignored, unbuffered []notifRequest
 	for _, r := range reqs {
 		if first.cycle < subMsTask && dropsWithoutMaxDelay(r) {
@@ -140,7 +140,7 @@ const (
 
 // warnOverloadingCombinations warns once per connection about settings that overload
 // TwinCAT 3 PLCs, with the projected rate, per subscribe call. Caller holds plcTasksMu.
-func (sess *Session) warnOverloadingCombinations(reqs []notifRequest, first plcTask) {
+func (sess *Session) warnOverloadingCombinations(ctx context.Context, reqs []notifRequest, first plcTask) {
 	var fastLong, onChange int
 	var unbatched float64
 	for _, r := range reqs {
@@ -160,13 +160,13 @@ func (sess *Session) warnOverloadingCombinations(reqs []notifRequest, first plcT
 	}
 	perSecond := float64(time.Second) / float64(first.cycle)
 	if rate := float64(fastLong) * perSecond; rate >= fastLongDelaySamples && sess.warnOncePerConnection("fastLongDelay") {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifRiskRouterFill, nil, "subscriptions", fastLong, "projectedSamplesPerSecond", int64(rate), "firstTaskCycle", first.cycle)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifRiskRouterFill, nil, "subscriptions", fastLong, "projectedSamplesPerSecond", int64(rate), "firstTaskCycle", first.cycle)
 	}
 	if unbatched >= unbatchedSamples && sess.warnOncePerConnection("unbatchedFast") {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifRiskUnbatched, nil, "projectedSamplesPerSecond", int64(unbatched))
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifRiskUnbatched, nil, "projectedSamplesPerSecond", int64(unbatched))
 	}
 	if checks := float64(onChange) * perSecond; checks >= onChangeChecks && sess.warnOncePerConnection("onChangeLoad") {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifRiskOnChangeLoad, nil, "subscriptions", onChange, "checksPerSecond", int64(checks), "firstTaskCycle", first.cycle)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifRiskOnChangeLoad, nil, "subscriptions", onChange, "checksPerSecond", int64(checks), "firstTaskCycle", first.cycle)
 	}
 }
 

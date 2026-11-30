@@ -255,10 +255,11 @@ func TestSession_ConnectAfterCloseRejected(t *testing.T) {
 // Validates: R-CACHE-009 dispatch (negative path).
 func TestSession_HandleStaleDetection_NoMatch(t *testing.T) {
 	sess := &Session{
+		lifecycle:       newTestLifecycle(),
 		versionStrategy: SymbolVersionIgnore,
 		logger:          getDefaultLogger(),
 	}
-	stale, reason := sess.handleStaleDetection(ReturnCodeNoErrors)
+	stale, reason := sess.handleStaleDetection(context.Background(), ReturnCodeNoErrors)
 	if stale || reason != "" {
 		t.Errorf("got (%v, %q), want (false, \"\")", stale, reason)
 	}
@@ -270,12 +271,13 @@ func TestSession_HandleStaleDetection_NoMatch(t *testing.T) {
 func TestSession_HandleStaleDetection_Ignore_FiresCallback(t *testing.T) {
 	cbReason := make(chan Reason, 1)
 	sess := &Session{
+		lifecycle:       newTestLifecycle(),
 		versionStrategy: SymbolVersionIgnore,
 		versionCallback: func(r Reason) { cbReason <- r },
 		logger:          getDefaultLogger(),
 	}
 
-	stale, reason := sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	stale, reason := sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	if !stale || reason != ReasonSymbolVersionInvalid {
 		t.Errorf("got (%v, %q), want (true, %q)", stale, reason, ReasonSymbolVersionInvalid)
 	}
@@ -294,11 +296,12 @@ func TestSession_HandleStaleDetection_Ignore_FiresCallback(t *testing.T) {
 // Validates: R-SES-011 (nil-callback safety).
 func TestSession_HandleStaleDetection_NilCallbackOK(t *testing.T) {
 	sess := &Session{
+		lifecycle:       newTestLifecycle(),
 		versionStrategy: SymbolVersionIgnore,
 		versionCallback: nil,
 		logger:          getDefaultLogger(),
 	}
-	stale, _ := sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	stale, _ := sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	if !stale {
 		t.Error("expected stale=true")
 	}
@@ -319,7 +322,7 @@ func TestSession_HandleStaleDetection_Close(t *testing.T) {
 
 	// Close strategy runs closeOnStaleDetection in a goroutine: wait for the disconnect
 	// signal rather than asserting immediately.
-	stale, reason := sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	stale, reason := sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	if !stale || reason != ReasonSymbolVersionInvalid {
 		t.Errorf("handleStaleDetection = (%v, %q), want (true, %q)",
 			stale, reason, ReasonSymbolVersionInvalid)
@@ -405,7 +408,7 @@ func TestSession_MarkAllHandlesStale(t *testing.T) {
 // TestSession_MarkAllHandlesStale_NilNotificationsSafe validates the
 // nil-guard for unit-test bare Session{} construction.
 func TestSession_MarkAllHandlesStale_NilNotificationsSafe(_ *testing.T) {
-	sess := &Session{logger: getDefaultLogger()}
+	sess := &Session{lifecycle: newTestLifecycle(), logger: getDefaultLogger()}
 	// Must not panic even without notifications manager.
 	sess.markAllHandlesStale(ReasonReloadInProgress)
 }
@@ -426,7 +429,7 @@ func TestSession_AutoReload_BumpsEpoch(t *testing.T) {
 
 	preEpoch := sess.epoch()
 
-	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 
 	deadline := time.After(5 * time.Second)
 	for sess.epoch() == preEpoch {
@@ -463,7 +466,7 @@ func TestSession_AutoReload_CapExhaustion_FiresCallback(t *testing.T) {
 		WithOnSymbolVersionChanged(cb))
 
 	for i := 0; i < 4; i++ {
-		sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+		sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 		time.Sleep(50 * time.Millisecond)
 	}
 
@@ -507,7 +510,7 @@ func TestSession_AutoReload_SingleFlight(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+			sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 		}()
 	}
 	wg.Wait()
@@ -722,7 +725,7 @@ func TestHandleStaleDetection_Ignore_FiresCallbackPerTrigger(t *testing.T) {
 	// behind a slow callback coalesces (TestCallbacks_VersionCallbacksCoalescePerReason).
 	const N = 25
 	for i := range N {
-		sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+		sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 		deadline := time.Now().Add(2 * time.Second)
 		for callbacks.Load() < int32(i+1) && time.Now().Before(deadline) {
 			time.Sleep(time.Millisecond)
@@ -1005,7 +1008,7 @@ func TestSession_AutoReload_CapExhaustedMarksHandlesStale(t *testing.T) {
 	sess.notifications.activeNotifications[h2] = activeNotification{Sym: &symbol{FullName: "b"}}
 	sess.notifications.lock.Unlock()
 
-	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	deadline := time.Now().Add(2 * time.Second)
 	for sess.reloadInProgress.Load() && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)

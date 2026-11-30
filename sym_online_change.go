@@ -145,7 +145,7 @@ func (sess *Session) subscribeCounter(ctx context.Context, c *Client, name strin
 	}
 	w.symHandle.Store(h)
 	sess.logger.Debug("watching the online-change counter", "symbol", name, "handle", notif)
-	sess.countSeen(counterValue(data, size), time.Now())
+	sess.countSeen(ctx, counterValue(data, size), time.Now())
 }
 
 // counterValue reads a 2- or 4-byte little-endian count.
@@ -175,19 +175,19 @@ func (sess *Session) recheckSymbolsPeriodically() {
 
 // consumeOnlineChange takes the counter's samples out of the dispatch path.
 // Returns true when the sample was the counter's.
-func (sess *Session) consumeOnlineChange(handle uint32, timestamp uint64, content []byte) bool {
+func (sess *Session) consumeOnlineChange(ctx context.Context, handle uint32, timestamp uint64, content []byte) bool {
 	if handle == 0 || handle != sess.onlineChange.notif.Load() {
 		return false
 	}
 	if size := sess.onlineChange.size.Load(); uint32(len(content)) >= size {
-		sess.countSeen(counterValue(content, size), filetimeToTime(timestamp))
+		sess.countSeen(ctx, counterValue(content, size), filetimeToTime(timestamp))
 	}
 	return true
 }
 
 // countSeen records a counter value; a value different from the last one
 // starts the check. Reports whether it was a change.
-func (sess *Session) countSeen(count uint32, at time.Time) bool {
+func (sess *Session) countSeen(ctx context.Context, count uint32, at time.Time) bool {
 	w := &sess.onlineChange
 	w.mu.Lock()
 	if !w.haveKnown || count == w.known {
@@ -203,7 +203,7 @@ func (sess *Session) countSeen(count uint32, at time.Time) bool {
 	}
 	w.mu.Unlock()
 
-	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolOnlineChange, nil, "previous", ev.Previous, "current", ev.Current, "plcTime", ev.At)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolOnlineChange, nil, "previous", ev.Previous, "current", ev.Current, "plcTime", ev.At)
 	sess.tellVersion(ReasonOnlineChange)
 	// A kick, not a send: a full shell queue must not stall the reader.
 	sh := sess.sh.Load()
@@ -430,7 +430,7 @@ func (sess *Session) checkSymbolsInUse(ctx context.Context, inUse []symbolInUse,
 	}
 	sess.resubscribeChanged(ctx, changed, removed)
 	// After the re-subscribe, so the ended subscriptions no longer hold them.
-	sess.releaseRetiredHandles(sess.client.Load(), retired)
+	sess.releaseRetiredHandles(sess.client.Load(), retired) //nolint:contextcheck // retired handles are released after this call returns
 	return differed, nil
 }
 
@@ -458,7 +458,9 @@ func mapSet(m map[string]bool, key string) map[string]bool {
 
 // symbolsInUse lists subscribed symbols and cached symbols holding a handle,
 // with the datatypes they reach.
-func (sess *Session) symbolsInUse(requested []string) (inUse []symbolInUse, types map[string]SymbolUploadDataType, fullTable bool) {
+func (sess *Session) symbolsInUse(requested []string) ([]symbolInUse, map[string]SymbolUploadDataType, bool) {
+	var inUse []symbolInUse
+	var types map[string]SymbolUploadDataType
 	subscribed := map[string]string{}
 	for _, name := range requested {
 		subscribed[symbolKey(name)] = name
@@ -585,7 +587,7 @@ func (sess *Session) resubscribeChanged(ctx context.Context, changed []symbolInU
 		keys = append(keys, subKey(k))
 	}
 	if len(keys) > 0 {
-		sess.subscriptionsChanged(keys, false)
+		sess.subscriptionsChanged(ctx, keys, false)
 	}
 }
 

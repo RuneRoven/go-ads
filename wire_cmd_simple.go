@@ -12,12 +12,14 @@ import (
 // Cache-aware Session methods (ReadFromSymbol etc.) in sym_access.go call these.
 
 // Read issues ADS Read (cmd 2) against the given index group/offset.
-func (c *Client) Read(ctx context.Context, group uint32, offset uint32, length uint32) (data []byte, err error) {
+func (c *Client) Read(ctx context.Context, group uint32, offset uint32, length uint32) ([]byte, error) {
 	return c.readOn(ctx, c.target, group, offset, length)
 }
 
 // readOn is Read addressed to target, such as another port of the same device.
-func (c *Client) readOn(ctx context.Context, target AMSAddress, group uint32, offset uint32, length uint32) (data []byte, err error) {
+func (c *Client) readOn(ctx context.Context, target AMSAddress, group uint32, offset uint32, length uint32) ([]byte, error) {
+	var data []byte
+	var err error
 	request := new(bytes.Buffer)
 	type readCommandPacket struct {
 		Group  uint32
@@ -39,7 +41,7 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group uint32, of
 	resp, err := c.sendRequestTo(ctx, target, CommandIDRead, request.Bytes())
 	if err != nil {
 		c.logger.Log(ctx, slog.LevelDebug, "send request failed", "error", err)
-		return
+		return data, err
 	}
 
 	// Check the result error code
@@ -55,7 +57,7 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group uint32, of
 	}
 	if response.Error > 0 {
 		err = coded(CodeRequestRefused, "Read", response.Error)
-		return
+		return data, err
 	}
 	// Body must hold the declared Length; reject undersized rather than pass a truncated
 	// or padded payload through.
@@ -109,7 +111,9 @@ func (c *Client) Write(ctx context.Context, group uint32, offset uint32, data []
 
 // WriteRead issues ADS ReadWrite (cmd 9): writes send and reads back up to
 // readLength bytes in a single round-trip.
-func (c *Client) WriteRead(ctx context.Context, group uint32, offset uint32, readLength uint32, send []byte) (data []byte, err error) {
+func (c *Client) WriteRead(ctx context.Context, group uint32, offset uint32, readLength uint32, send []byte) ([]byte, error) {
+	var data []byte
+	var err error
 	request := new(bytes.Buffer)
 	type writeReadCommandPacket struct {
 		Group       uint32
@@ -141,7 +145,7 @@ func (c *Client) WriteRead(ctx context.Context, group uint32, offset uint32, rea
 	// Try to send the request
 	resp, err := c.sendRequest(ctx, CommandIDReadWrite, request.Bytes())
 	if err != nil {
-		return
+		return data, err
 	}
 
 	// Check the result error code
@@ -167,7 +171,7 @@ type States struct {
 }
 
 // ReadState issues ADS ReadState (cmd 4) and returns the PLC's ADS+device state.
-func (c *Client) ReadState(ctx context.Context) (response States, err error) {
+func (c *Client) ReadState(ctx context.Context) (States, error) {
 	return c.readStateOn(ctx, c.target)
 }
 
@@ -180,12 +184,14 @@ func (c *Client) ReadStateOnPort(ctx context.Context, port Port) (States, error)
 	return c.readStateOn(ctx, target)
 }
 
-func (c *Client) readStateOn(ctx context.Context, target AMSAddress) (response States, err error) {
+func (c *Client) readStateOn(ctx context.Context, target AMSAddress) (States, error) {
+	var response States
+	var err error
 	// Try to send the request
 	resp, err := c.sendRequestTo(ctx, target, CommandIDReadState, []byte{})
 	if err != nil {
 		c.logger.Log(ctx, slog.LevelDebug, "error during read state", "error", err)
-		return
+		return response, err
 	}
 	type readStateResponse struct {
 		Error ReturnCode
@@ -217,11 +223,13 @@ type DeviceInfo struct {
 }
 
 // ReadDeviceInfo issues ADS ReadDeviceInfo (cmd 1).
-func (c *Client) ReadDeviceInfo(ctx context.Context) (response DeviceInfo, err error) {
+func (c *Client) ReadDeviceInfo(ctx context.Context) (DeviceInfo, error) {
+	var response DeviceInfo
+	var err error
 	// Try to send the request
 	resp, err := c.sendRequest(ctx, CommandIDReadDeviceInfo, []byte{})
 	if err != nil {
-		return
+		return response, err
 	}
 
 	// Check the response length
@@ -239,7 +247,7 @@ func (c *Client) ReadDeviceInfo(ctx context.Context) (response DeviceInfo, err e
 	}
 	if deviceInfoResponse.Error > 0 {
 		err = coded(CodeRequestRefused, "ReadDeviceInfo", deviceInfoResponse.Error)
-		return
+		return response, err
 	}
 
 	return deviceInfoResponse.DeviceInfo, nil

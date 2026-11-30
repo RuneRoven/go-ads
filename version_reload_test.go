@@ -56,7 +56,7 @@ func TestAutoReload_VersionChangeResubscribesOnlyChangedSymbols(t *testing.T) {
 	f.adds = nil
 	f.mu.Unlock()
 
-	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	waitReloadDone(t, sess)
 
 	f.mu.Lock()
@@ -185,7 +185,7 @@ func TestAutoReload_WaitsForRun(t *testing.T) {
 	sess.recordRuntimeState(ADSStateRun)
 	sess.recordRuntimeState(ADSStateConfig)
 
-	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	waitReloadDone(t, sess)
 	if l := readdedLengths(f); len(l) != 0 {
 		t.Fatalf("re-added %v outside RUN, want nothing yet", l)
@@ -214,7 +214,7 @@ func TestAutoReload_LeavingRunParksARunningReload(t *testing.T) {
 	sess.recordRuntimeState(ADSStateRun)
 
 	f.plc.refuse.Store(true)
-	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	time.Sleep(300 * time.Millisecond) // the first pass failed in RUN: a retry is due
 	sess.recordRuntimeState(ADSStateConfig)
 	for deadline := time.Now().Add(2 * time.Second); sess.reloadInProgress.Load(); time.Sleep(10 * time.Millisecond) {
@@ -242,7 +242,7 @@ func TestAutoReload_RetriesAFailedCheck(t *testing.T) {
 	subscribeAB(t, sess, f)
 
 	f.plc.refuse.Store(true)
-	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	time.Sleep(300 * time.Millisecond)
 	f.plc.refuse.Store(false)
 	waitReloadDone(t, sess)

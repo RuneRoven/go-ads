@@ -36,7 +36,9 @@ func (c *Client) AddDeviceNotification(
 	transmissionMode TransMode,
 	maxDelay time.Duration,
 	cycleTime time.Duration,
-) (handle uint32, err error) {
+) (uint32, error) {
+	var handle uint32
+	var err error
 	request := new(bytes.Buffer)
 	type addDeviceNotificationCommandPacket struct {
 		Group            uint32
@@ -73,7 +75,7 @@ func (c *Client) AddDeviceNotification(
 	}
 	resp, err := c.sendRequest(ctx, CommandIDAddDeviceNotification, request.Bytes())
 	if err != nil {
-		return
+		return handle, err
 	}
 	respBuffer := bytes.NewBuffer(resp)
 	notificationResponse := addDeviceNotificationResponse{}
@@ -178,7 +180,7 @@ func (sess *Session) handleNotification(ctx context.Context, handle uint32, time
 func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestamp uint64, content []byte, buffer bool) {
 	// The heartbeat is ours, not the caller's: consume it before the
 	// unknown-handle path can mistake it for a leaked subscription.
-	if sess.consumeHeartbeat(handle, content) || sess.consumeOnlineChange(handle, timestamp, content) {
+	if sess.consumeHeartbeat(ctx, handle, content) || sess.consumeOnlineChange(ctx, handle, timestamp, content) {
 		return
 	}
 	// notifications.lock: handle lookup + symbol pointer/channel snapshot.
@@ -261,10 +263,10 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 		sess.cache.lock.Unlock()
 		sess.logger.Debug("notification terminal 0-byte sample (symbol removed post-online-change)",
 			"handle", handle, "symbol", fullName, "dataType", dataType, "expectedLength", length)
-		sess.handleStaleDetection(ReturnCodeDeviceSymbolNoFound)
+		sess.handleStaleDetection(ctx, ReturnCodeDeviceSymbolNoFound)
 		return
 	}
-	value, err := live.parse(content, 0, sess.cache.datatypes)
+	value, err := live.parse(ctx, content, 0, sess.cache.datatypes)
 	if err != nil {
 		sess.cache.lock.Unlock()
 		// During an online-change check a sample can still be sized for the type the
@@ -689,7 +691,7 @@ func (sess *Session) registerBeat(ctx context.Context) (uint32, error) {
 
 // consumeHeartbeat records a beat. Returns true when the sample was the heartbeat
 // and must not reach the caller.
-func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
+func (sess *Session) consumeHeartbeat(ctx context.Context, handle uint32, content []byte) bool {
 	if handle != 0 && handle == sess.notifications.firstBeatHandle.Load() {
 		sess.notifications.firstBeatBeats.Add(1)
 		return true
@@ -704,8 +706,8 @@ func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
 		// Record before acting, or every later beat re-detects the change: under
 		// SymbolVersionIgnore, a markAllHandlesStale and a callback goroutine per interval.
 		if known, changed := sess.symbolVersionSeen(content[0]); changed {
-			logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolVersionChanged, nil, "via", "heartbeat", "old", known, "new", content[0])
-			sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+			logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolVersionChanged, nil, "via", "heartbeat", "old", known, "new", content[0])
+			sess.handleStaleDetection(ctx, ReturnCodeDeviceSymbolVersionInvalid)
 		}
 	}
 	return true
@@ -713,7 +715,9 @@ func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
 
 // symbolVersionSeen records a version read from the PLC and reports the prior one and whether it
 // changed; recording first stops later reads re-detecting the same change.
-func (sess *Session) symbolVersionSeen(v uint8) (known uint8, changed bool) {
+func (sess *Session) symbolVersionSeen(v uint8) (uint8, bool) {
+	var known uint8
+	var changed bool
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
 	known = sess.cache.symbolVersion

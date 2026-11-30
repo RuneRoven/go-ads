@@ -51,7 +51,8 @@ func (g *logGate) forget(gen uint64, key string) {
 
 // every reports whether key may log at now, at most once per interval, and how
 // many lines it held back since the last one. now must carry a monotonic reading.
-func (g *logGate) every(key string, interval time.Duration, now time.Time) (ok bool, held int) {
+func (g *logGate) every(key string, interval time.Duration, now time.Time) (bool, int) {
+	var held int
 	if g == nil {
 		return true, 0
 	}

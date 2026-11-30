@@ -45,8 +45,8 @@ func (sess *Session) dialTCP() (net.Conn, error) {
 type sessionLifecycle struct {
 	// parentCtx is NewSession's ctx; ctx, its child, lives until Close and is the
 	// parent of every connection's context. All three are set once.
-	parentCtx context.Context
-	ctx       context.Context
+	parentCtx context.Context //nolint:containedctx // NewSession's; set once
+	ctx       context.Context //nolint:containedctx // the session's lifetime; set once
 	shutdown  context.CancelFunc
 
 	// unservedCooldown pauses reconnects after N dials that connected but got no reply: the router
@@ -286,7 +286,8 @@ type AMSEndpoint struct {
 // resolve an incomplete remote.AMS over UDP -- the port then follows the TC major
 // version, so several runtimes means setting it explicitly. Local NetID and AMS
 // port default so sessions cannot collide on the PLC's handle table.
-func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) (sess *Session, err error) {
+func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) (*Session, error) { //nolint:contextcheck // a nil ctx from the caller
+	var sess *Session
 	if remote.IP == "" {
 		return nil, newError(CodeConfigInvalidArgument, "NewSession", fmt.Errorf("remote.IP %q", remote.IP))
 	}
@@ -364,12 +365,12 @@ func (sess *Session) discoverTarget(ctx context.Context) error {
 		return newError(CodeTargetDiscoveryFailed, "NewSession", fmt.Errorf(
 			"set remote.AMS if the device does not answer the identify service: %w", err))
 	}
-	return sess.applyDiscoveredIdentity(id)
+	return sess.applyDiscoveredIdentity(ctx, id)
 }
 
 // applyDiscoveredIdentity fills the missing target halves from a probe result; split
 // from the round-trip so it is testable without a device.
-func (sess *Session) applyDiscoveredIdentity(id RemoteIdentity) error {
+func (sess *Session) applyDiscoveredIdentity(ctx context.Context, id RemoteIdentity) error {
 	if sess.target.NetID == [6]byte{} {
 		sess.target.NetID = id.AMS.NetID
 	}
@@ -385,7 +386,7 @@ func (sess *Session) applyDiscoveredIdentity(id RemoteIdentity) error {
 		// override it.
 		sess.target.Port = id.RuntimePort()
 	}
-	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeTargetDiscovered, nil, "host", sess.ip,
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeTargetDiscovered, nil, "host", sess.ip,
 		"netID", sess.target.NetIDString(),
 		"port", sess.target.Port,
 		"hostName", id.HostName,
@@ -410,12 +411,12 @@ func (sess *Session) verifyTarget(ctx context.Context) error {
 			"target", sess.target.NetIDString())
 		return nil
 	}
-	return sess.applyTargetCheck(id)
+	return sess.applyTargetCheck(ctx, id)
 }
 
 // applyTargetCheck decides what a verification result means. Split from the
 // round-trip so the policy is testable without a device.
-func (sess *Session) applyTargetCheck(id RemoteIdentity) error {
+func (sess *Session) applyTargetCheck(ctx context.Context, id RemoteIdentity) error {
 	if id.AMS.NetID == sess.target.NetID {
 		sess.logger.Debug("target NetID confirmed by device",
 			"host", sess.ip, "netID", sess.target.NetIDString(),
@@ -428,7 +429,7 @@ func (sess *Session) applyTargetCheck(id RemoteIdentity) error {
 		return newError(CodeTargetNetIDMismatch, "NewSession", fmt.Errorf("configured %s, %s (%s, TwinCAT %s) reports %s",
 			sess.target.NetIDString(), sess.ip, id.HostName, id.Version(), id.AMS.NetIDString()))
 	}
-	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeTargetNetIDMismatch, nil, "host", sess.ip, "configured", sess.target.NetIDString(), "reported", id.AMS.NetIDString(), "hostName", id.HostName, "twinCAT", id.Version())
+	logCode(ctx, sess.logger, slog.LevelWarn, CodeTargetNetIDMismatch, nil, "host", sess.ip, "configured", sess.target.NetIDString(), "reported", id.AMS.NetIDString(), "hostName", id.HostName, "twinCAT", id.Version())
 	return nil
 }
 
@@ -448,7 +449,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	// Before dialing: some devices answer only on a connection they open to us, so the
 	// listener must be up before the first request. See WithAmsPeerListen.
 	if sess.peerListenPort != 0 {
-		if lerr := sess.startPeerListener(); lerr != nil {
+		if lerr := sess.startPeerListener(); lerr != nil { //nolint:contextcheck // the peer listener outlives this call; it ends with the session
 			return lerr
 		}
 	}
@@ -547,7 +548,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	// For a device known to answer on a connection it opens, bind before probing: otherwise every
 	// session pays the probe timeout and activation budget (~18s vs ~18ms) and registers needlessly.
 	if !sess.peerFallbackDisabled && isKnownPeerRouteHost(sess.peerRouteCacheKey()) {
-		if err := sess.startPeerListener(); err != nil {
+		if err := sess.startPeerListener(); err != nil { //nolint:contextcheck // the peer listener outlives this call; it ends with the session
 			// Warn: a port conflict an operator must resolve (usually a local TwinCAT router
 			// owning 48898); it must not be swallowed.
 			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "host", sess.ip)
@@ -556,7 +557,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 		}
 	}
 	if local {
-		if err := sess.localHandshake(); err != nil {
+		if err := sess.localHandshake(ctx); err != nil {
 			return err
 		}
 	}
@@ -665,7 +666,7 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 	}
 	// From here the runtime state is polled. Connect still succeeds against a
 	// runtime in CONFIG; the poll lets the symbol calls say so.
-	sess.startRuntimeStateWatch()
+	sess.startRuntimeStateWatch() //nolint:contextcheck // the shell goroutine outlives this call; it ends with the session
 	return nil
 }
 
@@ -728,7 +729,8 @@ func (sess *Session) awaitRouterAwake(ctx context.Context) error {
 
 // ensureRouteOnConnect probes and registers a missing route; true means the caller reconnects.
 // A transport probe failure redials instead of registering: a slot conflict looks like no route.
-func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResume) (registered bool, err error) {
+func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResume) (bool, error) {
+	var err error
 	if sess.isClosed() {
 		return false, errSessionClosed
 	}
@@ -868,7 +870,9 @@ func (sess *Session) routeActivationTotal() time.Duration {
 
 // routeActivationBudget returns the total wait and the per-probe timeout derived from it, so a
 // shortened total stays coherent: a larger fixed probe timeout would let one attempt overrun.
-func (sess *Session) routeActivationBudget() (total time.Duration, probe time.Duration) {
+func (sess *Session) routeActivationBudget() (time.Duration, time.Duration) {
+	var total time.Duration
+	var probe time.Duration
 	total = sess.route.activationTimeout
 	if total <= 0 {
 		total = defaultRouteActivationTimeout
@@ -937,9 +941,9 @@ func (sess *Session) waitDuringActivation(ctx context.Context, d time.Duration) 
 
 // redialForRoute replaces the socket for a route step that asked for one (only the conn
 // table dials). ondrop stays off: the route step re-arms it when it ends.
-func (sess *Session) redialForRoute(gen uint64) error {
+func (sess *Session) redialForRoute(ctx context.Context, gen uint64) error {
 	sess.dialGen.Store(gen)
-	if err := sess.dialAndStart(); err != nil {
+	if err := sess.dialAndStart(ctx); err != nil {
 		return err
 	}
 	if c := sess.client.Load(); c != nil {
@@ -992,7 +996,7 @@ func (sess *Session) awaitRouteActive(ctx context.Context, deadline time.Time) (
 		stateCancel()
 		if serr == nil && state != ADSStateRun {
 			sess.route.routeProbeFailures.Store(0)
-			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state), "probeAttempts", attempt)
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state), "probeAttempts", attempt)
 			// CodeRuntimeNotRunning, not (0, nil): the route is proven but no version was read, and a
 			// fake 0 disables online-change detection and skips the liveness block.
 			return 0, newError(CodeRuntimeNotRunning, "", fmt.Errorf("route is served; ADS state %d", uint16(state)))
@@ -1023,7 +1027,9 @@ func (sess *Session) probeRouteVersion(ctx context.Context) (uint8, error) {
 
 // handleStaleDetection runs the online-change strategy for an R-CACHE-009 code; true if handled.
 // Callback is async (R-SES-007). Ignore keeps the error, Close ends it, AutoReload reloads.
-func (sess *Session) handleStaleDetection(rc ReturnCode) (stale bool, reason Reason) {
+func (sess *Session) handleStaleDetection(ctx context.Context, rc ReturnCode) (bool, Reason) {
+	var stale bool
+	var reason Reason
 	stale, reason = detectStaleCache(rc)
 	if !stale {
 		return false, ""
@@ -1033,7 +1039,7 @@ func (sess *Session) handleStaleDetection(rc ReturnCode) (stale bool, reason Rea
 	if ok, _ := sess.gate.every("staleCache", orphanReportInterval, time.Now()); ok {
 		level = slog.LevelWarn
 	}
-	logCode(context.Background(), sess.logger, level, CodeSymbolStaleDetected, rc, "reason", reason, "strategy", sess.versionStrategy)
+	logCode(ctx, sess.logger, level, CodeSymbolStaleDetected, rc, "reason", reason, "strategy", sess.versionStrategy)
 	switch sess.versionStrategy {
 	case SymbolVersionIgnore:
 		// Mark all active handles stale: each next sample carries Update.Stale=true with this
@@ -1042,13 +1048,13 @@ func (sess *Session) handleStaleDetection(rc ReturnCode) (stale bool, reason Rea
 		sess.tellVersion(reason)
 	case SymbolVersionClose:
 		sess.tellVersion(reason)
-		go sess.closeOnStaleDetection(reason)
+		go sess.closeOnStaleDetection(ctx, reason)
 	case SymbolVersionAutoReload:
 		// CAS gates both the reload goroutine AND the callback so N concurrent triggers fire
 		// one callback total (R-SES-011 "once per detection").
 		if sess.reloadInProgress.CompareAndSwap(false, true) {
 			sess.tellVersion(reason)
-			sess.startAutoReload(reason)
+			sess.startAutoReload(reason) //nolint:contextcheck // the reload outlives the call that detected the change
 		}
 	default:
 	}
@@ -1100,13 +1106,13 @@ func (sess *Session) markAllHandlesStale(reason Reason) {
 
 // closeOnStaleDetection ends the session under SymbolVersionClose in its own goroutine so the
 // calling Read/Write does not block. Fires onDisconnect before Close so observers see it.
-func (sess *Session) closeOnStaleDetection(reason Reason) {
-	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolStaleClose, nil, "reason", reason)
+func (sess *Session) closeOnStaleDetection(ctx context.Context, reason Reason) {
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolStaleClose, nil, "reason", reason)
 	if !sess.isClosed() {
 		sess.tellDisconnect()
 	}
-	if err := sess.Close(); err != nil {
-		logCode(context.Background(), sess.logger, slog.LevelError, CodeSessionCloseFailed, nil, "err", err)
+	if err := sess.closeWith(context.WithoutCancel(ctx)); err != nil {
+		logCode(ctx, sess.logger, slog.LevelError, CodeSessionCloseFailed, err)
 	}
 }
 
@@ -1144,7 +1150,7 @@ func (sess *Session) startAutoReload(reason Reason) {
 // past the cap it degrades to Ignore.
 func (sh *shell) autoReload(reason Reason) {
 	sess := sh.sess
-	if sess.parkReloadOutsideRun() {
+	if sess.parkReloadOutsideRun(context.Background()) {
 		sess.reloadInProgress.Store(false)
 		return
 	}
@@ -1173,7 +1179,7 @@ func (sess *Session) autoReloadPass(ctx context.Context, snap *staleSnapshot) er
 		return nil
 	}
 	if _, err := sess.checkSymbolsInUse(ctx, snap.inUse, snap.types, snap.fullTable); err != nil {
-		if sess.parkReloadOutsideRun() {
+		if sess.parkReloadOutsideRun(ctx) {
 			return errReloadParked
 		}
 		return err
@@ -1196,12 +1202,12 @@ func (sess *Session) newStaleSnapshot(requested []string) *staleSnapshot {
 
 // parkReloadOutsideRun defers the reload to the next RUN when the PLC is known
 // to be elsewhere: outside RUN the runtime port is gone and every lookup fails.
-func (sess *Session) parkReloadOutsideRun() bool {
+func (sess *Session) parkReloadOutsideRun(ctx context.Context) bool {
 	if st, known := sess.knownRuntimeState(); !known || st == ADSStateRun {
 		return false
 	}
 	sess.reloadOnRun.Store(true)
-	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolReloadWaitingRun, nil)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolReloadWaitingRun, nil)
 	return true
 }
 
@@ -1214,7 +1220,7 @@ func (sess *Session) reloadSymbolsAndResubscribe(ctx context.Context) error {
 		sess.emit(Event{Kind: EventSymbolsReloaded, Err: newError(CodeSymbolReloadFailed, "reloading symbols", err)})
 		return coded(CodeSymbolReloadFailed, "reload", err)
 	}
-	sess.subscriptionsChanged(nil, true)
+	sess.subscriptionsChanged(ctx, nil, true)
 	sess.emit(Event{Kind: EventSymbolsReloaded})
 	return nil
 }
@@ -1269,9 +1275,9 @@ func (sess *Session) releasePLCResources(wasDisconnected bool) {
 	released, err := sess.client.Load().releaseHandles(sess.currentLifecycleCtx(), symHandles)
 	switch {
 	case err != nil:
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionCloseReleaseCut, err, "released", released, "remaining", len(symHandles)-released)
+		logCode(sess.lifecycle.ctx, sess.logger, slog.LevelWarn, CodeSessionCloseReleaseCut, err, "released", released, "remaining", len(symHandles)-released)
 	case released < len(symHandles):
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleasePartial, nil, "released", released, "refused", len(symHandles)-released)
+		logCode(sess.lifecycle.ctx, sess.logger, slog.LevelWarn, CodeNotifReleasePartial, nil, "released", released, "refused", len(symHandles)-released)
 	default:
 		sess.logger.Debug("releasePLCResources: symbol handles released", "released", released)
 	}
@@ -1306,18 +1312,23 @@ func (sess *Session) shutdownTransport(wasDisconnected bool) {
 // runs once and a repeat call only re-waits finished workers. Implements
 // io.Closer.
 func (sess *Session) Close() error {
+	return sess.closeWith(context.Background())
+}
+
+// closeWith is Close under ctx; a caller that holds one passes it without its cancel.
+func (sess *Session) closeWith(ctx context.Context) error {
 	// Capture transport-disconnected state BEFORE the FSM moves to Closed, after which
 	// isDisconnected() is false even if the transport was already gone.
 	wasDisconnected := sess.isDisconnected()
-	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSessionCloseStarted, nil)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSessionCloseStarted, nil)
 	// While the session still runs workers and requests: the conn table closes,
 	// and subs binds a subscribe in flight, then releases all it holds.
-	sess.closeConnTable()
+	sess.closeConnTable(ctx)
 	// The conn table or a give-up may have set Closed already; only Close waits
 	// for the workers.
 	sess.lifecycle.state.set(SessionStateClosed)
 	sess.markClosed()
-	sess.shutdownTransport(wasDisconnected)
+	sess.shutdownTransport(wasDisconnected) //nolint:contextcheck // Close's cleanup must not take a caller's cancel
 	// After the socket close, so work in flight aborts. shellOnce puts a starting
 	// shell's Add before this Wait; only the shell adds after that.
 	sess.shellOnce.Do(func() {})
@@ -1332,7 +1343,7 @@ func (sess *Session) Close() error {
 		c.closePeerConns()
 		c.waitGroup.Wait()
 	}
-	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSessionCloseDone, nil)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSessionCloseDone, nil)
 	return nil
 }
 
@@ -1542,7 +1553,7 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 					}
 					return newError(CodeSymbolGoneAfterReconnect, "WithStrictReconnect", fmt.Errorf("symbol %q, attempt %d/%d: %w", name, sess.lifecycle.strictReconnectFailures, sess.lifecycle.strictReconnectMaxAttempts, err))
 				}
-				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "symbol", name)
+				logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "symbol", name)
 			}
 		}
 
@@ -1563,7 +1574,7 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 
 // dialAndStart dials and starts a Client for the new connection, for Connect's
 // post-route redial and the conn table's dial step.
-func (sess *Session) dialAndStart() error {
+func (sess *Session) dialAndStart(ctx context.Context) error {
 	newConn, err := sess.dialTCP()
 	if err != nil {
 		return err
@@ -1577,7 +1588,7 @@ func (sess *Session) dialAndStart() error {
 	// The local port at INFO, on every dial this path makes: correlating a drop
 	// against a packet capture needs the port of the connection that died.
 	if port := c.localPort(); port != 0 {
-		logCode(context.Background(), sess.logger, slog.LevelInfo, CodeTCPConnected, nil, "localPort", port, "ip", sess.ip, "port", sess.port)
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeTCPConnected, nil, "localPort", port, "ip", sess.ip, "port", sess.port)
 	}
 	return nil
 }
@@ -1647,7 +1658,7 @@ func isKnownPeerRouteHost(key string) bool {
 
 // Returns rescued=true when a request succeeded after the listener came up, and
 // then remembers the host so the next connect listens before probing.
-func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why error) {
+func (sess *Session) tryPeerFallback(ctx context.Context) (bool, error) {
 	if sess.peerFallbackDisabled {
 		return false, newError(CodeRoutePeerRoute, "WithoutAmsPeerFallback", nil)
 	}
@@ -1655,7 +1666,7 @@ func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why err
 	listening := sess.peerLn != nil
 	sess.peerMu.Unlock()
 	if !listening {
-		if err := sess.startPeerListener(); err != nil {
+		if err := sess.startPeerListener(); err != nil { //nolint:contextcheck // the peer listener outlives this call; it ends with the session
 			return false, err
 		}
 		logCode(ctx, sess.logger, slog.LevelInfo, CodeRoutePeerWait, nil, "port", sess.peerListenPortOrDefault())
@@ -1782,8 +1793,8 @@ func (sess *Session) releasePeerListener() {
 
 // localHandshake performs the local-mode AMSAddress probe used after dial when
 // isLocal is true. Updates sess.source on success.
-func (sess *Session) localHandshake() error {
-	resp, err := sess.client.Load().send([]byte{0, 16, 2, 0, 0, 0, 0, 0})
+func (sess *Session) localHandshake(ctx context.Context) error {
+	resp, err := sess.client.Load().send(ctx, []byte{0, 16, 2, 0, 0, 0, 0, 0})
 	if err != nil {
 		return coded(CodeSessionLocalHandshakeFailed, "localHandshake", err)
 	}
@@ -1792,7 +1803,7 @@ func (sess *Session) localHandshake() error {
 	if err := binary.Read(buf, binary.LittleEndian, &result); err != nil {
 		return coded(CodeSessionLocalHandshakeFailed, "localHandshake", err)
 	}
-	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSessionLocalHandshake, nil, "result", result)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSessionLocalHandshake, nil, "result", result)
 	sess.sourceMu.Lock()
 	sess.source = result
 	sess.sourceMu.Unlock()
@@ -1910,7 +1921,7 @@ func (sess *Session) loadSymbols(ctx context.Context) error {
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "loadSymbols", err)
 	}
-	datatypes, err := parseUploadSymbolInfoDataTypes(datatypesResponse, sess.logger)
+	datatypes, err := parseUploadSymbolInfoDataTypes(ctx, datatypesResponse, sess.logger)
 	if err != nil {
 		return coded(CodeSymbolDatatypeDecodeFailed, "loadSymbols", err)
 	}
@@ -1918,7 +1929,7 @@ func (sess *Session) loadSymbols(ctx context.Context) error {
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "loadSymbols", err)
 	}
-	symbols, err := parseUploadSymbolInfoSymbols(symbolsResponse, datatypes, sess.logger)
+	symbols, err := parseUploadSymbolInfoSymbols(ctx, symbolsResponse, datatypes, sess.logger)
 	if err != nil {
 		return coded(CodeSymbolDatatypeDecodeFailed, "loadSymbols", err)
 	}
@@ -1926,7 +1937,7 @@ func (sess *Session) loadSymbols(ctx context.Context) error {
 	// Invalidate Handle on every old symbol before the swap, so a holder of an old pointer fails
 	// fast and re-resolves instead of using a handle the PLC may have reassigned.
 	retired := retireHandles(sess.cache.symbols)
-	defer sess.releaseRetiredHandles(c, retired)
+	defer sess.releaseRetiredHandles(c, retired) //nolint:contextcheck // retired handles are released after this call returns
 	sess.cache.datatypes = datatypes
 	sess.cache.missingTypes = nil
 	// Stamp the session logger onto every symbol as the cache takes ownership, so later parse or
@@ -1953,7 +1964,7 @@ func (sess *Session) AddRoute(ctx context.Context, routeName string, username st
 	// so cancellation unblocks AddRoute while the socket drains in the background.
 	done := make(chan error, 1)
 	go func() {
-		done <- addRemoteRouteFrom(sess.logger, sess.localBindIP, sess.ip, sess.effectiveRouterPort(), netID, routeName, hostIP, username, password)
+		done <- addRemoteRouteFrom(ctx, sess.logger, sess.localBindIP, sess.ip, sess.effectiveRouterPort(), netID, routeName, hostIP, username, password)
 	}()
 	select {
 	case err := <-done:
@@ -2017,7 +2028,7 @@ func (sess *Session) readRuntimeState(ctx context.Context, quiet bool) (ADSState
 	if err != nil {
 		return ADSStateInvalid, err
 	}
-	sess.recordRuntimeState(state.ADSState)
+	sess.recordRuntimeState(state.ADSState) //nolint:contextcheck // the shell goroutine outlives this call; it ends with the session
 	return state.ADSState, nil
 }
 

@@ -55,7 +55,7 @@ func TestParseSumReadResponse_LengthOverflow(t *testing.T) {
 	)
 	requests := []SumReadRequest{{Length: 4}}
 
-	results, err := conn.client.Load().parseSumReadResponse(resp, 1, requests)
+	results, err := conn.client.Load().parseSumReadResponse(context.Background(), resp, 1, requests)
 	if err != nil {
 		t.Fatalf("unexpected outer error: %v", err)
 	}
@@ -85,7 +85,7 @@ func TestParseSumReadResponse_TruncationLogsError(t *testing.T) {
 	)
 	requests := []SumReadRequest{{Length: 8}, {Length: 4}}
 
-	results, err := conn.client.Load().parseSumReadResponse(resp, 2, requests)
+	results, err := conn.client.Load().parseSumReadResponse(context.Background(), resp, 2, requests)
 	if err != nil {
 		t.Fatalf("unexpected outer error: %v", err)
 	}
@@ -121,7 +121,7 @@ func TestParseSumReadResponse_PerItemOversize(t *testing.T) {
 	)
 	requests := []SumReadRequest{{Length: 4}, {Length: 4}}
 
-	results, err := conn.client.Load().parseSumReadResponse(resp, 2, requests)
+	results, err := conn.client.Load().parseSumReadResponse(context.Background(), resp, 2, requests)
 	if err != nil {
 		t.Fatalf("unexpected outer error: %v", err)
 	}
@@ -142,7 +142,7 @@ func TestParseSumReadResponse_PerItemOversize(t *testing.T) {
 // touches the network.
 // Validates: R-NOT-015.
 func TestBestEffortDeleteNotifications_Empty(t *testing.T) {
-	conn := &Session{logger: getDefaultLogger()}
+	conn := &Session{lifecycle: newTestLifecycle(), logger: getDefaultLogger()}
 	conn.client.Store(&Client{logger: conn.logger})
 	got := conn.bestEffortDeleteNotifications(context.Background(), nil)
 	if got != 0 {
@@ -513,7 +513,7 @@ func TestParseSumReadResponse_ErroredItemAdvancesOffset(t *testing.T) {
 	)
 	requests := []SumReadRequest{{Length: 4}, {Length: 4}, {Length: 4}}
 
-	results, err := conn.client.Load().parseSumReadResponse(resp, 3, requests)
+	results, err := conn.client.Load().parseSumReadResponse(context.Background(), resp, 3, requests)
 	if err != nil {
 		t.Fatalf("unexpected outer error: %v", err)
 	}
@@ -553,7 +553,7 @@ func TestParseSumReadResponse_ErroredItemOverflowsRemaining(t *testing.T) {
 	)
 	requests := []SumReadRequest{{Length: 4}, {Length: 4}}
 
-	results, err := conn.client.Load().parseSumReadResponse(resp, 2, requests)
+	results, err := conn.client.Load().parseSumReadResponse(context.Background(), resp, 2, requests)
 	if err != nil {
 		t.Fatalf("unexpected outer error: %v", err)
 	}

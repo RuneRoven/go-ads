@@ -62,7 +62,7 @@ func TestCallbacks_EventsInOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var got eventLog
 		cb := newCallbacks(got.add, slog.New(slog.DiscardHandler))
-		go cb.run()
+		go cb.run(t.Context())
 		want := make([]EventKind, 0, 10)
 		for i := range 10 {
 			k := EventKind(1 + i%int(EventSubscriptionsDormant))
@@ -89,7 +89,7 @@ func TestCallbacks_CoalesceWhenFull(t *testing.T) {
 			}
 			got.add(ev)
 		}, slog.New(slog.DiscardHandler))
-		go cb.run()
+		go cb.run(t.Context())
 		cb.enqueue(Event{Kind: EventReconnecting})
 		synctest.Wait() // the callback now blocks
 		for range callbackQueue {
@@ -122,7 +122,7 @@ func TestCallbacks_SlowCallbackWarns(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		logs := &testLogHandler{}
 		cb := newCallbacks(func(Event) { time.Sleep(callbackSlow + time.Second) }, slog.New(logs))
-		go cb.run()
+		go cb.run(t.Context())
 		cb.enqueue(Event{Kind: EventReconnected})
 		time.Sleep(callbackSlow + 2*time.Second)
 		synctest.Wait()
@@ -162,7 +162,7 @@ func TestCallbacks_DisconnectBeforeReconnect(t *testing.T) {
 		var mu sync.Mutex
 		var order []string
 		note := func(s string) { mu.Lock(); order = append(order, s); mu.Unlock() }
-		sess := &Session{logger: slog.New(slog.DiscardHandler)}
+		sess := &Session{logger: slog.New(slog.DiscardHandler), lifecycle: &sessionLifecycle{ctx: t.Context()}}
 		sess.onDisconnect = func() { time.Sleep(10 * time.Millisecond); note("down") }
 		sess.onReconnect = func() { note("up") }
 		for range 3 {
@@ -187,7 +187,7 @@ func TestCallbacks_VersionCallbacksCoalescePerReason(t *testing.T) {
 		release := make(chan struct{})
 		var mu sync.Mutex
 		calls := map[Reason]int{}
-		sess := &Session{logger: slog.New(slog.DiscardHandler)}
+		sess := &Session{logger: slog.New(slog.DiscardHandler), lifecycle: &sessionLifecycle{ctx: t.Context()}}
 		sess.versionCallback = func(r Reason) {
 			if r == ReasonReloadCapExhausted {
 				<-release
@@ -223,7 +223,7 @@ func TestCallbacks_QueuedBeforeStopIsDelivered(t *testing.T) {
 			}
 			got.add(ev)
 		}, slog.New(slog.DiscardHandler))
-		go cb.run()
+		go cb.run(t.Context())
 		cb.enqueue(Event{Kind: EventReconnecting})
 		synctest.Wait()
 		cb.enqueue(Event{Kind: EventReconnected})

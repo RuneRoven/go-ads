@@ -32,7 +32,7 @@ func (sess *Session) writeToSymbol(ctx context.Context, symbolName string, value
 	// symbol.Children, and writeToNode walks it.
 	sess.cache.lock.Lock()
 	handle := symbol.Handle
-	data, err := symbol.writeToNode(value, sess.cache.datatypes)
+	data, err := symbol.writeToNode(ctx, value, sess.cache.datatypes)
 	sess.cache.lock.Unlock()
 	if err != nil {
 		return newError(CodeValueUnserializable, "WriteToSymbol", fmt.Errorf("%q: %w", symbolName, err))
@@ -44,7 +44,7 @@ func (sess *Session) writeToSymbol(ctx context.Context, symbolName string, value
 		// Online-change detection (R-CACHE-009).
 		var rc ReturnCode
 		if errors.As(err, &rc) {
-			sess.handleStaleDetection(rc)
+			sess.handleStaleDetection(ctx, rc)
 		}
 		return coded(CodeWriteItemFailed, "WriteToSymbol", fmt.Errorf("%q: %w", symbolName, err))
 	}
@@ -58,7 +58,7 @@ func (sess *Session) writeToSymbol(ctx context.Context, symbolName string, value
 	}
 	sess.cache.lock.Unlock()
 
-	sess.logger.Log(context.Background(), LevelTrace, "wrote to symbol",
+	sess.logger.Log(ctx, LevelTrace, "wrote to symbol",
 		"symbol", symbolName,
 		"value", value)
 	return nil
@@ -98,7 +98,7 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 		// Online-change detection (R-CACHE-009).
 		var rc ReturnCode
 		if errors.As(err, &rc) {
-			sess.handleStaleDetection(rc)
+			sess.handleStaleDetection(ctx, rc)
 		}
 		// If a reconnect happened during our operation, retry once with fresh handles
 		sess.waitForReconnect()
@@ -111,14 +111,14 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 	// R-CACHE-009: cached symbol.Length differing from the payload length means an online change;
 	// parse() would fail without a ReturnCode and bypass handleStaleDetection. Return a ReturnCode.
 	if data != nil && length > 0 && uint32(len(data)) != length {
-		sess.handleStaleDetection(ReturnCodeDeviceInvalidSize)
+		sess.handleStaleDetection(ctx, ReturnCodeDeviceInvalidSize)
 		return "", newError(CodeSymbolStaleDetected, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, ReturnCodeDeviceInvalidSize))
 	}
 
 	// parse() mutates symbol fields (Value, Valid, etc.) so it must
 	// run under lock to avoid racing with handleNotification.
 	sess.cache.lock.Lock()
-	value, err := symbol.parse(data, 0, datatypes)
+	value, err := symbol.parse(ctx, data, 0, datatypes)
 	if err != nil {
 		sess.cache.lock.Unlock()
 		return "", newError(CodeValueUnparsable, "ReadFromSymbol", fmt.Errorf("%q: %w", symbolName, err))
@@ -127,7 +127,7 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 	symbol.Value = value
 	sess.cache.lock.Unlock()
 
-	sess.logger.Log(context.Background(), LevelTrace, "Read from symbol",
+	sess.logger.Log(ctx, LevelTrace, "Read from symbol",
 		"symbol", symbolName,
 		"Value", value)
 
@@ -136,7 +136,7 @@ func (sess *Session) readFromSymbolRetry(ctx context.Context, symbolName string,
 
 // symbolSumAddress returns the group and offset for a symbol in a sum command. Prefers the handle:
 // process-image group/offset fails in sum reads on some TwinCAT. Caller MUST hold cache.lock.
-func symbolSumAddress(sym *symbol) (group uint32, offset uint32) {
+func symbolSumAddress(sym *symbol) (uint32, uint32) {
 	if sym.Handle != 0 {
 		return uint32(GroupSymbolValueByHandle), sym.Handle
 	}
@@ -235,7 +235,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		if v.Error == ReturnCodeNoErrors && len(v.Data) == 1 {
 			if known, changed := sess.symbolVersionSeen(v.Data[0]); changed {
 				logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolVersionChanged, nil, "via", "read", "old", known, "new", v.Data[0])
-				sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+				sess.handleStaleDetection(ctx, ReturnCodeDeviceSymbolVersionInvalid)
 				if sess.versionStrategy == SymbolVersionAutoReload && retriesLeft > 0 {
 					// These values may come from handles the download gave to other
 					// variables: wait for the reload and read again.
@@ -251,7 +251,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		c := results[len(infos)]
 		results = results[:len(infos)]
 		if c.Error == ReturnCodeNoErrors && uint32(len(c.Data)) >= counterSize &&
-			sess.countSeen(counterValue(c.Data, counterSize), time.Now()) {
+			sess.countSeen(ctx, counterValue(c.Data, counterSize), time.Now()) {
 			// Read before the check: wait for it and read again, once.
 			if err := sess.awaitOnlineChangeCheck(ctx); err != nil {
 				return nil, err
@@ -270,7 +270,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			continue
 		}
 		if stale, _ := detectStaleCache(r.Error); stale {
-			sess.handleStaleDetection(r.Error)
+			sess.handleStaleDetection(ctx, r.Error)
 			break
 		}
 	}
@@ -298,7 +298,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeSymbolCacheStranded, "", nil)})
 			continue
 		}
-		value, err := live.parse(result.Data, 0, sess.cache.datatypes)
+		value, err := live.parse(ctx, result.Data, 0, sess.cache.datatypes)
 		if err != nil {
 			sess.logger.Debug("error parsing symbol in batch read", "error", err, "symbol", infos[i].name)
 			failed = append(failed, BatchItemError{
@@ -375,7 +375,7 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 		}
 
 		sess.cache.lock.Lock()
-		data, err := symbol.writeToNode(value, datatypes)
+		data, err := symbol.writeToNode(ctx, value, datatypes)
 		sess.cache.lock.Unlock()
 		if err != nil {
 			sess.logger.Debug("error serializing symbol for batch write", "error", err, "symbol", name)
@@ -413,7 +413,7 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 			continue
 		}
 		if stale, _ := detectStaleCache(r.Error); stale {
-			sess.handleStaleDetection(r.Error)
+			sess.handleStaleDetection(ctx, r.Error)
 			break
 		}
 	}

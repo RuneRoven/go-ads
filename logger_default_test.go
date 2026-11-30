@@ -64,7 +64,7 @@ func TestDefaultClient_WritesNothing(t *testing.T) {
 
 func TestWithLogger_ReceivesCodeAndCategory(t *testing.T) {
 	logs := &testLogHandler{}
-	sess := &Session{logger: getDefaultLogger()}
+	sess := &Session{lifecycle: newTestLifecycle(), logger: getDefaultLogger()}
 	WithLogger(slog.New(logs))(sess)
 	WithLocalBindIP("not an ip")(sess)
 

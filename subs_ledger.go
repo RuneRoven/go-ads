@@ -34,7 +34,10 @@ func newSubsLedger() subsLedger {
 }
 
 // counts reports the requested set by status, for events and logs.
-func (m *subsLedger) counts() (requested int, live int, pending int, failed int) {
+func (m *subsLedger) counts() (int, int, int, int) {
+	var live int
+	var pending int
+	var failed int
 	for _, r := range m.requested {
 		switch r.status {
 		case subLive:

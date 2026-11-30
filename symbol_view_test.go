@@ -470,7 +470,7 @@ func TestWarnUnresolvedBaseType_SubscribeThenReadWarnsOnce(t *testing.T) {
 	}
 
 	// Subscribe-time call.
-	sess.warnUnresolvedBaseType(name)
+	sess.warnUnresolvedBaseType(context.Background(), name)
 	if n := logs.countByAttr("code", string(CodeSymbolBaseTypeUnresolved)); n != 1 {
 		t.Fatalf("warnings after subscribe = %d, want 1", n)
 	}
@@ -499,7 +499,7 @@ func TestWarnUnresolvedBaseType_QuietOnceTheTableArrives(t *testing.T) {
 	}
 	sess.cache.datatypes = map[string]SymbolUploadDataType{"E_State": {DataType: "DINT"}}
 
-	sess.warnUnresolvedBaseType(name)
+	sess.warnUnresolvedBaseType(context.Background(), name)
 	if n := logs.countByAttr("code", string(CodeSymbolBaseTypeUnresolved)); n != 0 {
 		t.Errorf("warned %d times although the datatype table resolves this symbol", n)
 	}
@@ -637,10 +637,10 @@ func TestWriteToSymbol_RacesNoChildrenRebuild(t *testing.T) {
 	datatypes := map[string]SymbolUploadDataType{
 		typeName: {
 			Name: typeName, DataType: "DINT", DatatypeEntry: datatypeEntry{Size: 8, ArrayDim: 1},
-			Children: makeArrayChildren([]datatypeArrayInfo{{LBound: 0, Elements: 2}}, "DINT", 8, nil),
+			Children: makeArrayChildren(context.Background(), []datatypeArrayInfo{{LBound: 0, Elements: 2}}, "DINT", 8, nil),
 		},
 	}
-	sym := addSymbol(symbolUploadSymbol{Name: "MAIN.a", DataType: typeName, SymbolEntry: symbolEntry{Size: 8}}, datatypes, nil)
+	sym := addSymbol(context.Background(), symbolUploadSymbol{Name: "MAIN.a", DataType: typeName, SymbolEntry: symbolEntry{Size: 8}}, datatypes, nil)
 	sym.Handle = 0x1234
 	sess.cache.lock.Lock()
 	sess.cache.symbols[symbolKey("MAIN.a")] = sym
@@ -652,7 +652,7 @@ func TestWriteToSymbol_RacesNoChildrenRebuild(t *testing.T) {
 		defer close(done)
 		for range 200 {
 			sess.cache.lock.Lock()
-			sess.rebuildSymbolChildrenLocked()
+			sess.rebuildSymbolChildrenLocked(context.Background())
 			sess.cache.lock.Unlock()
 		}
 	}()

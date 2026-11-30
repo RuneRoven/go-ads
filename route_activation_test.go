@@ -79,7 +79,7 @@ func TestRouteActivationBudget(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sess := &Session{route: &routeManager{activationTimeout: tt.configured}}
+			sess := &Session{lifecycle: newTestLifecycle(), route: &routeManager{activationTimeout: tt.configured}}
 			total, probe := sess.routeActivationBudget()
 			if total != tt.wantTotal {
 				t.Errorf("total = %v, want %v", total, tt.wantTotal)
@@ -127,7 +127,7 @@ func activationTestSession(t *testing.T, srv *scriptableServer, budget time.Dura
 	t.Helper()
 	sess := newDialableTestSession(t, srv.host, srv.port, 0)
 	sess.route = &routeManager{name: "go-ads-test", activationTimeout: budget}
-	if err := sess.dialAndStart(); err != nil {
+	if err := sess.dialAndStart(context.Background()); err != nil {
 		t.Fatalf("dialAndStart: %v", err)
 	}
 	t.Cleanup(func() { sess.markClosed() })
@@ -215,7 +215,7 @@ func TestRouteStep_ResumesActivationOnTheNewConnection(t *testing.T) {
 	srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
 		return ReturnCodeNoErrors, []byte{9}
 	})
-	if err := sess.redialForRoute(2); err != nil {
+	if err := sess.redialForRoute(context.Background(), 2); err != nil {
 		t.Fatalf("redialForRoute: %v", err)
 	}
 	resume := routeResume{Phase: routePhaseActivate, Deadline: time.Now().Add(3 * time.Second)}

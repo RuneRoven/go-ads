@@ -24,10 +24,18 @@ var detailFuncs = map[string]Code{
 	"parse":                 CodeValueUnparsable,
 	"sizeErr":               CodeValueUnparsable,
 	"writeToNode":           CodeValueUnserializable,
+	"parseAlias":            CodeValueUnparsable,
+	"writeStruct":           CodeValueUnserializable,
+	"checkMembers":          CodeValueUnserializable,
+	"writeType":             CodeValueUnserializable,
+	"encodePrimitive":       CodeValueUnserializable,
+	"encodeTimeType":        CodeValueUnserializable,
+	"encodeString":          CodeValueUnserializable,
+	"encodeWString":         CodeValueUnserializable,
 	"decodeNotification":    CodeNotifDecodeFailed,
-	"identifyRemoteFrom":    CodeTargetDiscoveryFailed, // codes every return in a defer
+	"identifyRemoteRaw":     CodeTargetDiscoveryFailed, // codes every return in its wrapper
 	"parseIdentifyResponse": CodeTargetDiscoveryFailed,
-	"addRemoteRouteFrom":    CodeRouteRegisterFailed, // codes every return in a defer
+	"addRemoteRouteFrom":    CodeRouteRegisterFailed, // codes every return in its wrapper
 	"parseRouteResponse":    CodeRouteRegisterFailed,
 }
 

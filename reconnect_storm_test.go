@@ -22,7 +22,7 @@ func TestPublishWiredClient_PublishesBeforeStartingWorkers(t *testing.T) {
 	defer srv.stop()
 
 	sess := newDialableTestSession(t, srv.host, srv.port, 0)
-	if err := sess.dialAndStart(); err != nil {
+	if err := sess.dialAndStart(context.Background()); err != nil {
 		t.Fatalf("dialAndStart: %v", err)
 	}
 	t.Cleanup(func() { sess.markClosed() })
@@ -48,12 +48,12 @@ func TestRedialForRoute_LeavesOndropDisarmed(t *testing.T) {
 	defer srv.stop()
 
 	sess := newDialableTestSession(t, srv.host, srv.port, 0)
-	if err := sess.dialAndStart(); err != nil {
+	if err := sess.dialAndStart(context.Background()); err != nil {
 		t.Fatalf("dialAndStart: %v", err)
 	}
 	t.Cleanup(func() { sess.markClosed() })
 
-	if err := sess.redialForRoute(1); err != nil {
+	if err := sess.redialForRoute(context.Background(), 1); err != nil {
 		t.Fatalf("redialForRoute: %v", err)
 	}
 	c := sess.client.Load()
@@ -136,7 +136,7 @@ func TestLogDropVerdict_CarriesTheLocalPortAndFrameCounts(t *testing.T) {
 	logs := &testLogHandler{}
 	sess := newDialableTestSession(t, srv.host, srv.port, 0)
 	sess.logger = slog.New(logs)
-	if err := sess.dialAndStart(); err != nil {
+	if err := sess.dialAndStart(context.Background()); err != nil {
 		t.Fatalf("dialAndStart: %v", err)
 	}
 	t.Cleanup(func() { sess.markClosed() })

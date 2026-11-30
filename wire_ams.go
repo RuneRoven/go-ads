@@ -64,7 +64,9 @@ func EncodeAMSHeader(h AMSHeader) []byte {
 // ParseNetID converts a dotted-notation NetID string (e.g. "192.168.1.1.1.1")
 // to a 6-byte array. Returns an error if the string is malformed (wrong
 // number of parts or non-numeric values).
-func ParseNetID(source string) (result [6]byte, err error) {
+func ParseNetID(source string) ([6]byte, error) {
+	var result [6]byte
+	var err error
 	parts := strings.Split(source, ".")
 	if len(parts) != 6 {
 		return result, invalidArg("invalid NetID %q: expected 6 dot-separated parts, got %d", source, len(parts))
@@ -76,7 +78,7 @@ func ParseNetID(source string) (result [6]byte, err error) {
 		}
 		result[i] = byte(value)
 	}
-	return
+	return result, err
 }
 
 // NewAMSAddress parses a dotted-notation NetID string plus a uint16 port

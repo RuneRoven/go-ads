@@ -261,7 +261,7 @@ func (sh *shell) runRuntime(a action) {
 		sess.cache.lock.Unlock()
 		sess.forgetOnlineChangeWatch()
 	case actRuntimeOff:
-		logCode(context.Background(), sess.logger, slog.LevelInfo, CodeRuntimeStateUnavailable, nil, "port", uint32(PortSystemService), "attempts", a.Refusals)
+		logCode(sess.lifecycle.ctx, sess.logger, slog.LevelInfo, CodeRuntimeStateUnavailable, nil, "port", uint32(PortSystemService), "attempts", a.Refusals)
 	case actLogUnexpected:
 		sess.logger.Debug("state table: unexpected event", "reason", a.Reason)
 	default:

@@ -115,7 +115,7 @@ func (p *tcpProxy) restore() {
 	p.t.Logf("[proxy] link restored")
 }
 
-func (p *tcpProxy) stats() (accepted int64, toPLC int64, toClient int64) {
+func (p *tcpProxy) stats() (int64, int64, int64) {
 	return p.accepted.Load(), p.toPLC.Load(), p.toClient.Load()
 }
 

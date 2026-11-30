@@ -2,6 +2,7 @@ package ads
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"log/slog"
@@ -17,7 +18,7 @@ import (
 // Validates: R-SYM-002.
 func TestMakeArrayChildren_CapsExcessiveElements(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: 0, Elements: 10_000_000}} // 10M
-	got := makeArrayChildren(levels, "INT", 20_000_000, nil)
+	got := makeArrayChildren(context.Background(), levels, "INT", 20_000_000, nil)
 	if got == nil {
 		t.Fatalf("expected non-nil empty map on cap-exceeded, got nil")
 	}
@@ -31,7 +32,7 @@ func TestMakeArrayChildren_CapsExcessiveElements(t *testing.T) {
 // Validates: R-SYM-002.
 func TestMakeArrayChildren_RejectsOverflowBound(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: math.MaxInt32 - 0x0F, Elements: 0x20}} // upper bound past MaxInt32
-	got := makeArrayChildren(levels, "INT", 64, nil)
+	got := makeArrayChildren(context.Background(), levels, "INT", 64, nil)
 	if got == nil {
 		t.Fatalf("expected non-nil empty map on overflow, got nil")
 	}
@@ -44,7 +45,7 @@ func TestMakeArrayChildren_RejectsOverflowBound(t *testing.T) {
 // elements [-9] to [9], laid out from -9 upwards.
 func TestMakeArrayChildren_NegativeLowerBound(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: uint32(0xFFFFFFF7), Elements: 19}}
-	got := makeArrayChildren(levels, "DINT", 76, nil)
+	got := makeArrayChildren(context.Background(), levels, "DINT", 76, nil)
 	if len(got) != 19 {
 		t.Fatalf("got %d children, want 19", len(got))
 	}
@@ -67,15 +68,15 @@ func TestParseNegativeBoundArray(t *testing.T) {
 	datatypes := map[string]SymbolUploadDataType{
 		typeName: {
 			Name: typeName, DataType: "DINT", DatatypeEntry: datatypeEntry{Size: 76, ArrayDim: 1},
-			Children: makeArrayChildren([]datatypeArrayInfo{{LBound: uint32(0xFFFFFFF7), Elements: 19}}, "DINT", 76, nil),
+			Children: makeArrayChildren(context.Background(), []datatypeArrayInfo{{LBound: uint32(0xFFFFFFF7), Elements: 19}}, "DINT", 76, nil),
 		},
 	}
-	sym := addSymbol(symbolUploadSymbol{Name: "MAIN.a", DataType: typeName, SymbolEntry: symbolEntry{Size: 76}}, datatypes, nil)
+	sym := addSymbol(context.Background(), symbolUploadSymbol{Name: "MAIN.a", DataType: typeName, SymbolEntry: symbolEntry{Size: 76}}, datatypes, nil)
 	data := make([]byte, 76)
 	for i := 0; i < 19; i++ {
 		binary.LittleEndian.PutUint32(data[i*4:], uint32(int32(i-9)))
 	}
-	if _, err := sym.parse(data, 0, datatypes); err != nil {
+	if _, err := sym.parse(context.Background(), data, 0, datatypes); err != nil {
 		t.Fatal(err)
 	}
 	for i := -9; i <= 9; i++ {
@@ -99,7 +100,7 @@ func TestParseNegativeBoundArray(t *testing.T) {
 // Pins makeArrayChildren happy-path output keys ("[0]".."[3]") for a 4-element array.
 func TestMakeArrayChildren_HappyPath(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: 0, Elements: 4}}
-	got := makeArrayChildren(levels, "INT", 8, nil) // 8 bytes / 4 = 2 bytes each
+	got := makeArrayChildren(context.Background(), levels, "INT", 8, nil) // 8 bytes / 4 = 2 bytes each
 	if len(got) != 4 {
 		t.Errorf("expected 4 children, got %d", len(got))
 	}
@@ -116,7 +117,7 @@ func TestMakeArrayChildren_HappyPath(t *testing.T) {
 // Validates: NO-SPEC (regression guard, awaiting spec backfill).
 // Pins empty-buffer parse → empty map, no error.
 func TestParseUploadSymbolInfoDataTypes_Empty(t *testing.T) {
-	datatypes, err := parseUploadSymbolInfoDataTypes([]byte{}, nil)
+	datatypes, err := parseUploadSymbolInfoDataTypes(context.Background(), []byte{}, nil)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -130,7 +131,7 @@ func TestParseUploadSymbolInfoDataTypes_Empty(t *testing.T) {
 // Validates: NO-SPEC (regression guard, awaiting spec backfill).
 // Pins empty-buffer symbol-list parse → empty map, no error.
 func TestParseUploadSymbolInfoSymbols_Empty(t *testing.T) {
-	symbols, err := parseUploadSymbolInfoSymbols([]byte{}, nil, nil)
+	symbols, err := parseUploadSymbolInfoSymbols(context.Background(), []byte{}, nil, nil)
 	if err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
@@ -149,7 +150,7 @@ func TestAddOffsetEmptySegmentName(t *testing.T) {
 			"": {Name: "", DataType: "INT", DatatypeEntry: datatypeEntry{Size: 2}},
 		},
 	}
-	children := dt.addOffset(parent, nil, 0, nil)
+	children := dt.addOffset(context.Background(), parent, nil, 0, nil)
 	// Empty segment name should be skipped (F-06 fix)
 	if len(children) != 0 {
 		t.Errorf("expected 0 children for empty segment name, got %d", len(children))
@@ -164,7 +165,7 @@ func TestAddOffsetFullNameWithDot(t *testing.T) {
 			"speed": {Name: "speed", DataType: "INT", DatatypeEntry: datatypeEntry{Size: 2, Offs: 0}},
 		},
 	}
-	children := dt.addOffset(parent, nil, 0, nil)
+	children := dt.addOffset(context.Background(), parent, nil, 0, nil)
 	child, ok := children["speed"]
 	if !ok {
 		t.Fatal("expected child 'speed'")
@@ -184,7 +185,7 @@ func TestAddOffsetArrayFullName(t *testing.T) {
 			"[1]": {Name: "[1]", DataType: "INT", DatatypeEntry: datatypeEntry{Size: 2, Offs: 2}},
 		},
 	}
-	children := dt.addOffset(parent, nil, 0, nil)
+	children := dt.addOffset(context.Background(), parent, nil, 0, nil)
 	child0, ok := children["[0]"]
 	if !ok {
 		t.Fatal("expected child '[0]'")
@@ -233,14 +234,14 @@ func TestParseEnumNestedInStruct(t *testing.T) {
 			DataType: "ST_Motor", Length: 8, Group: 0x4040,
 		}
 		dt := datatypes["ST_Motor"]
-		motorSym.Children = dt.addOffset(motorSym, datatypes, motorSym.Group, nil)
+		motorSym.Children = dt.addOffset(context.Background(), motorSym, datatypes, motorSym.Group, nil)
 
 		// Wire data: state=2 (Running, DINT), speed=1500 (INT)
 		data := make([]byte, 8)
 		binary.LittleEndian.PutUint32(data[0:4], 2)
 		binary.LittleEndian.PutUint16(data[4:6], 1500)
 
-		value, err := motorSym.parse(data, 0, datatypes)
+		value, err := motorSym.parse(context.Background(), data, 0, datatypes)
 		if err != nil {
 			t.Fatalf("parse error: %v", err)
 		}
@@ -298,13 +299,13 @@ func TestParseEnumNestedInStruct(t *testing.T) {
 			DataType: "ST_Motor", Length: 8, Group: 0x4040,
 		}
 		dt := datatypes["ST_Motor"]
-		motorSym.Children = dt.addOffset(motorSym, datatypes, motorSym.Group, nil)
+		motorSym.Children = dt.addOffset(context.Background(), motorSym, datatypes, motorSym.Group, nil)
 
 		data := make([]byte, 8)
 		binary.LittleEndian.PutUint32(data[0:4], 4) // ERROR=4
 		binary.LittleEndian.PutUint16(data[4:6], 750)
 
-		value, err := motorSym.parse(data, 0, datatypes)
+		value, err := motorSym.parse(context.Background(), data, 0, datatypes)
 		if err != nil {
 			t.Fatalf("parse error: %v", err)
 		}
@@ -343,7 +344,7 @@ func TestParseEnumWithoutDatatypes(t *testing.T) {
 				Length:   tt.size,
 			}
 			// Pass nil datatypes — simulates on-demand mode
-			value, err := sym.parse(tt.data, 0, nil)
+			value, err := sym.parse(context.Background(), tt.data, 0, nil)
 			if err != nil {
 				t.Fatalf("parse error: %v", err)
 			}
@@ -371,7 +372,7 @@ func TestParseEnumWithoutDatatypes(t *testing.T) {
 				DataType: tt.dataType,
 				Length:   tt.size,
 			}
-			_, err := sym.parse(make([]byte, tt.size), 0, nil)
+			_, err := sym.parse(context.Background(), make([]byte, tt.size), 0, nil)
 			if err == nil {
 				t.Fatalf("expected parse to refuse %d-byte inference, got nil", tt.size)
 			}
@@ -384,7 +385,7 @@ func TestParseEnumWithoutDatatypes(t *testing.T) {
 			Name: "weird", FullName: "MAIN.weird",
 			DataType: "UNKNOWN_TYPE", Length: 3,
 		}
-		_, err := sym.parse([]byte{1, 2, 3}, 0, nil)
+		_, err := sym.parse(context.Background(), []byte{1, 2, 3}, 0, nil)
 		if err == nil {
 			t.Fatal("expected error for 3-byte unknown type")
 		}
@@ -432,7 +433,7 @@ func TestArrayTypedefNotMistakenForEnum(t *testing.T) {
 		Offset:   0,
 	}
 	dt := datatypes["ST_WithArray"]
-	parent.Children = dt.addOffset(parent, datatypes, parent.Group, nil)
+	parent.Children = dt.addOffset(context.Background(), parent, datatypes, parent.Group, nil)
 
 	// "values" child must have array element children expanded
 	valuesChild, ok := parent.Children["values"]
@@ -450,7 +451,7 @@ func TestArrayTypedefNotMistakenForEnum(t *testing.T) {
 	binary.LittleEndian.PutUint16(data[4:6], 30)
 	binary.LittleEndian.PutUint16(data[6:8], 3)
 
-	value, err := parent.parse(data, 0, datatypes)
+	value, err := parent.parse(context.Background(), data, 0, datatypes)
 	if err != nil {
 		t.Fatalf("parse error: %v", err)
 	}
@@ -503,7 +504,7 @@ func TestAddChildrenNoDuplicates(t *testing.T) {
 // Pins 1-D 3-element array child generation (keys "[0]".."[2]").
 func TestMakeArrayChildren(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: 0, Elements: 3}}
-	children := makeArrayChildren(levels, "INT", 6, nil)
+	children := makeArrayChildren(context.Background(), levels, "INT", 6, nil)
 	if len(children) != 3 {
 		t.Fatalf("expected 3 children, got %d", len(children))
 	}
@@ -526,7 +527,7 @@ func TestMakeArrayChildren(t *testing.T) {
 // Validates: NO-SPEC (regression guard, awaiting spec backfill).
 // Pins makeArrayChildren on nil levels → empty map.
 func TestMakeArrayChildrenEmpty(t *testing.T) {
-	children := makeArrayChildren(nil, "INT", 6, nil)
+	children := makeArrayChildren(context.Background(), nil, "INT", 6, nil)
 	if len(children) != 0 {
 		t.Errorf("expected 0 children for empty levels, got %d", len(children))
 	}
@@ -536,7 +537,7 @@ func TestMakeArrayChildrenEmpty(t *testing.T) {
 // Pins makeArrayChildren key indexing offset by LBound (LBound=5 → "[5]","[6]").
 func TestMakeArrayChildrenNonZeroLBound(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: 5, Elements: 2}}
-	children := makeArrayChildren(levels, "BYTE", 2, nil)
+	children := makeArrayChildren(context.Background(), levels, "BYTE", 2, nil)
 	if _, ok := children["[5]"]; !ok {
 		t.Error("expected child '[5]'")
 	}
@@ -549,7 +550,7 @@ func TestMakeArrayChildrenNonZeroLBound(t *testing.T) {
 // out with the last index fastest.
 func TestMakeArrayChildren_2D(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: 0, Elements: 2}, {LBound: 0, Elements: 3}}
-	children := makeArrayChildren(levels, "INT", 12, nil)
+	children := makeArrayChildren(context.Background(), levels, "INT", 12, nil)
 	if len(children) != 6 {
 		t.Fatalf("got %d children, want 6", len(children))
 	}
@@ -579,10 +580,10 @@ func TestAddSymbol_2DArrayParses(t *testing.T) {
 			Name:          typeName,
 			DataType:      "INT",
 			DatatypeEntry: datatypeEntry{Size: 18, ArrayDim: 2},
-			Children:      makeArrayChildren(levels, "INT", 18, nil),
+			Children:      makeArrayChildren(context.Background(), levels, "INT", 18, nil),
 		},
 	}
-	sym := addSymbol(symbolUploadSymbol{
+	sym := addSymbol(context.Background(), symbolUploadSymbol{
 		Name:        "MAIN.a",
 		DataType:    typeName,
 		SymbolEntry: symbolEntry{Size: 18},
@@ -592,7 +593,7 @@ func TestAddSymbol_2DArrayParses(t *testing.T) {
 	for i := range 9 {
 		binary.LittleEndian.PutUint16(data[i*2:], uint16(i))
 	}
-	if _, err := sym.parse(data, 0, datatypes); err != nil {
+	if _, err := sym.parse(context.Background(), data, 0, datatypes); err != nil {
 		t.Fatalf("parse: %v", err)
 	}
 	for row := range 3 {
@@ -610,7 +611,7 @@ func TestAddSymbol_2DArrayParses(t *testing.T) {
 			}
 		}
 	}
-	got := sym.getJSON()
+	got := sym.getJSON(context.Background())
 	if !strings.Contains(got, `"\"[1,2]\"":5`) {
 		t.Errorf("JSON %s lacks element [1,2] = 5", got)
 	}
@@ -619,7 +620,7 @@ func TestAddSymbol_2DArrayParses(t *testing.T) {
 // Negative bounds in several dimensions: [-1..0, 1..2] names [-1,1] first.
 func TestMakeArrayChildren_NegativeMultiDim(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: uint32(0xFFFFFFFF), Elements: 2}, {LBound: 1, Elements: 2}}
-	children := makeArrayChildren(levels, "INT", 8, nil)
+	children := makeArrayChildren(context.Background(), levels, "INT", 8, nil)
 	want := map[string]uint32{"[-1,1]": 0, "[-1,2]": 2, "[0,1]": 4, "[0,2]": 6}
 	if len(children) != len(want) {
 		t.Fatalf("got %d children, want %d", len(children), len(want))
@@ -634,7 +635,7 @@ func TestMakeArrayChildren_NegativeMultiDim(t *testing.T) {
 // A 3-D array is one flat level too: [i,j,k], one BYTE each.
 func TestMakeArrayChildren_3D(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: 0, Elements: 2}, {LBound: 0, Elements: 2}, {LBound: 0, Elements: 2}}
-	children := makeArrayChildren(levels, "BYTE", 8, nil)
+	children := makeArrayChildren(context.Background(), levels, "BYTE", 8, nil)
 	if len(children) != 8 {
 		t.Fatalf("got %d children, want 8", len(children))
 	}
@@ -647,7 +648,7 @@ func TestMakeArrayChildren_3D(t *testing.T) {
 func TestMakeArrayChildren_WarnsOnUnevenSize(t *testing.T) {
 	var buf bytes.Buffer
 	lg := slog.New(slog.NewTextHandler(&buf, nil))
-	makeArrayChildren([]datatypeArrayInfo{{LBound: 0, Elements: 3}}, "INT", 7, lg)
+	makeArrayChildren(context.Background(), []datatypeArrayInfo{{LBound: 0, Elements: 3}}, "INT", 7, lg)
 	if !strings.Contains(buf.String(), "code="+string(CodeSymbolArrayUneven)) {
 		t.Errorf("no warning for 7 bytes over 3 elements; log: %q", buf.String())
 	}
@@ -656,7 +657,7 @@ func TestMakeArrayChildren_WarnsOnUnevenSize(t *testing.T) {
 // The element cap applies to all dimensions together, not each alone.
 func TestMakeArrayChildren_CapsTotalElements(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: 0, Elements: 2000}, {LBound: 0, Elements: 2000}}
-	if got := makeArrayChildren(levels, "BYTE", 4_000_000, nil); len(got) != 0 {
+	if got := makeArrayChildren(context.Background(), levels, "BYTE", 4_000_000, nil); len(got) != 0 {
 		t.Errorf("got %d children for 4M elements, want none", len(got))
 	}
 }
@@ -665,7 +666,7 @@ func TestMakeArrayChildren_CapsTotalElements(t *testing.T) {
 // Pins zero-length array → empty children map.
 func TestMakeArrayChildren_ZeroElements(t *testing.T) {
 	levels := []datatypeArrayInfo{{LBound: 0, Elements: 0}}
-	children := makeArrayChildren(levels, "INT", 0, nil)
+	children := makeArrayChildren(context.Background(), levels, "INT", 0, nil)
 	if len(children) != 0 {
 		t.Errorf("expected 0 children for zero elements, got %d", len(children))
 	}
@@ -707,7 +708,7 @@ func TestInferBaseType(t *testing.T) {
 // Pins Sym.GetJSON for plain INT scalar (raw numeric literal, no quoting).
 func TestGetJSON(t *testing.T) {
 	sym := &symbol{DataType: "INT", Length: 2, Value: "42"}
-	json := sym.getJSON()
+	json := sym.getJSON(context.Background())
 	if json != "42" {
 		t.Errorf("got %q, want %q", json, "42")
 	}
@@ -717,7 +718,7 @@ func TestGetJSON(t *testing.T) {
 // Pins BOOL JSON encoding (raw "true"/"false", no quoting).
 func TestGetJSONBool(t *testing.T) {
 	sym := &symbol{DataType: "BOOL", Length: 1, Value: "true"}
-	json := sym.getJSON()
+	json := sym.getJSON(context.Background())
 	if json != "true" {
 		t.Errorf("got %q, want %q", json, "true")
 	}
@@ -727,7 +728,7 @@ func TestGetJSONBool(t *testing.T) {
 // Pins STRING JSON quoting (value wrapped in double-quotes).
 func TestGetJSONString(t *testing.T) {
 	sym := &symbol{DataType: "STRING", Length: 20, Value: "hello"}
-	json := sym.getJSON()
+	json := sym.getJSON(context.Background())
 	if json != `"hello"` {
 		t.Errorf("got %q, want %q", json, `"hello"`)
 	}
@@ -741,7 +742,7 @@ func TestGetJSONStruct(t *testing.T) {
 		Name: "s", FullName: "s", DataType: "ST_S", Length: 2,
 		Children: map[string]*symbol{"x": child},
 	}
-	json := parent.getJSON()
+	json := parent.getJSON(context.Background())
 	if !strings.Contains(json, "10") {
 		t.Errorf("expected JSON to contain value 10, got %q", json)
 	}
@@ -751,7 +752,7 @@ func TestGetJSONStruct(t *testing.T) {
 // Pins empty STRING value → JSON empty-quoted string `""`.
 func TestGetJSON_EmptyValue(t *testing.T) {
 	sym := &symbol{DataType: "STRING", Length: 10, Value: ""}
-	json := sym.getJSON()
+	json := sym.getJSON(context.Background())
 	if json != `""` {
 		t.Errorf("got %q, want %q", json, `""`)
 	}
@@ -763,7 +764,7 @@ func TestGetJSON_EmptyValue(t *testing.T) {
 func TestGetJSON_LINTPrecision(t *testing.T) {
 	const big = "1152921504606846976" // 2^60, unrepresentable exactly in float64
 	sym := &symbol{DataType: "LINT", Length: 8, Value: big}
-	got := sym.getJSON()
+	got := sym.getJSON(context.Background())
 	if got != big {
 		t.Errorf("LINT precision lost: got %s, want %s", got, big)
 	}
@@ -774,7 +775,7 @@ func TestGetJSON_LINTPrecision(t *testing.T) {
 func TestGetJSON_ULINTPrecision(t *testing.T) {
 	const big = "18446744073709551615" // uint64 max
 	sym := &symbol{DataType: "ULINT", Length: 8, Value: big}
-	got := sym.getJSON()
+	got := sym.getJSON(context.Background())
 	if got != big {
 		t.Errorf("ULINT precision lost: got %s, want %s", got, big)
 	}
@@ -783,7 +784,7 @@ func TestGetJSON_ULINTPrecision(t *testing.T) {
 // REAL stays float64-encoded (decimal point in output).
 func TestGetJSON_REALAsFloat(t *testing.T) {
 	sym := &symbol{DataType: "REAL", Length: 4, Value: "3.5"}
-	got := sym.getJSON()
+	got := sym.getJSON(context.Background())
 	if got != "3.5" {
 		t.Errorf("REAL: got %s, want 3.5", got)
 	}
@@ -797,7 +798,7 @@ func TestGetJSON_WSTRINGAsString(t *testing.T) {
 		DataType: "WSTRING",
 		Value:    "Hello World",
 	}
-	got := sym.getJSON()
+	got := sym.getJSON(context.Background())
 	if got != `"Hello World"` {
 		t.Errorf("expected WSTRING as JSON string, got %s", got)
 	}
@@ -849,7 +850,7 @@ func TestParseUploadSymbolInfoSymbols_SingleSymbol(t *testing.T) {
 	buf = append(buf, comment...)
 	buf = append(buf, 0) // null terminator
 
-	symbols, err := parseUploadSymbolInfoSymbols(buf, nil, nil)
+	symbols, err := parseUploadSymbolInfoSymbols(context.Background(), buf, nil, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -877,7 +878,7 @@ func TestParseUploadSymbolInfoSymbols_SingleSymbol(t *testing.T) {
 // Validates: R-CMD-007.
 func TestParseUploadSymbolInfoSymbols_TruncatedEntry(t *testing.T) {
 	// Only 10 bytes — not enough for a symbolEntry header
-	_, err := parseUploadSymbolInfoSymbols([]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, nil, nil)
+	_, err := parseUploadSymbolInfoSymbols(context.Background(), []byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, nil, nil)
 	if err == nil {
 		t.Error("expected error for truncated data")
 	}
@@ -1025,7 +1026,7 @@ func TestAddOffsetDepthCap(t *testing.T) {
 	parent := &symbol{Name: "root", FullName: "root", Length: 4}
 	// Should NOT stack-overflow even though the cycle would otherwise recurse
 	// indefinitely.
-	children := cyclic.addOffset(parent, datatypes, 0x4020, nil)
+	children := cyclic.addOffset(context.Background(), parent, datatypes, 0x4020, nil)
 	if len(children) == 0 {
 		t.Fatal("expected at least one child before depth cap fired")
 	}
@@ -1055,7 +1056,7 @@ func TestParseUploadSymbolInfoSymbols_EntryLengthTooShort(t *testing.T) {
 	buf.WriteByte(0)         // null terminator
 	buf.WriteByte(0)         // comment null terminator
 
-	_, err := parseUploadSymbolInfoSymbols(buf.Bytes(), nil, nil)
+	_, err := parseUploadSymbolInfoSymbols(context.Background(), buf.Bytes(), nil, nil)
 	if err == nil {
 		t.Fatal("expected error for EntryLength shorter than bytes consumed, got nil")
 	}
@@ -1085,7 +1086,7 @@ func TestAddOffsetChildBaseType(t *testing.T) {
 	}
 
 	parent := &symbol{Name: "outer", FullName: "MAIN.outer", DataType: "ST_Outer", Length: 93}
-	children := dt.addOffset(parent, datatypes, 0x4040, nil)
+	children := dt.addOffset(context.Background(), parent, datatypes, 0x4040, nil)
 
 	want := map[string]ADSDataType{
 		"bError":   ADSTBool,
@@ -1137,7 +1138,7 @@ func TestBaseTypeName_StructMemberWithTableLoaded(t *testing.T) {
 	}
 	sess.cache.datatypes = datatypes
 
-	root := addSymbol(symbolUploadSymbol{
+	root := addSymbol(context.Background(), symbolUploadSymbol{
 		Name:        "MAIN.stStatus",
 		DataType:    "ST_Status",
 		SymbolEntry: symbolEntry{Size: 93, DataType: uint32(ADSTBigType)},

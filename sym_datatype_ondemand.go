@@ -29,7 +29,9 @@ func needsTypeLookup(dt string) bool {
 
 // dataTypesByName fetches datatype definitions by name (0xF011), maxTypeBatch per
 // SumReadWrite. Names the PLC does not know come back in missing.
-func (c *Client) dataTypesByName(ctx context.Context, names []string) (found map[string]SymbolUploadDataType, missing []string, err error) {
+func (c *Client) dataTypesByName(ctx context.Context, names []string) (map[string]SymbolUploadDataType, []string, error) {
+	var found map[string]SymbolUploadDataType
+	var missing []string
 	found = make(map[string]SymbolUploadDataType, len(names))
 	for start := 0; start < len(names); start += maxTypeBatch {
 		chunk := names[start:min(start+maxTypeBatch, len(names))]
@@ -56,7 +58,7 @@ func (c *Client) fetchTypes(ctx context.Context, names []string, found map[strin
 			for i, it := range items {
 				switch {
 				case it.code == ReturnCodeNoErrors:
-					c.addParsedType(found, names[i], it.data, missing)
+					c.addParsedType(ctx, found, names[i], it.data, missing)
 				case it.code == ReturnCodeDeviceInvalidSize:
 					single = append(single, names[i])
 				case isTransientDeviceCode(it.code):
@@ -71,7 +73,7 @@ func (c *Client) fetchTypes(ctx context.Context, names []string, found map[strin
 		b, err := c.WriteRead(ctx, 0xF011, 0, typeSingleReserve, append([]byte(name), 0))
 		switch {
 		case err == nil:
-			c.addParsedType(found, name, b, missing)
+			c.addParsedType(ctx, found, name, b, missing)
 		case isDeviceVerdict(err):
 			*missing = append(*missing, name)
 		default:
@@ -91,8 +93,8 @@ func (c *Client) typeChunk(ctx context.Context, names []string) ([]sumRWItem, er
 
 // addParsedType decodes one 0xF011 answer; it has the same layout as a bulk
 // datatype table entry.
-func (c *Client) addParsedType(found map[string]SymbolUploadDataType, name string, b []byte, missing *[]string) {
-	parsed, err := parseUploadSymbolInfoDataTypes(b, c.logger)
+func (c *Client) addParsedType(ctx context.Context, found map[string]SymbolUploadDataType, name string, b []byte, missing *[]string) {
+	parsed, err := parseUploadSymbolInfoDataTypes(ctx, b, c.logger)
 	if err != nil || len(parsed) == 0 {
 		c.logger.Debug("datatype answer did not parse", "type", name, "error", err)
 		*missing = append(*missing, name)
@@ -172,7 +174,7 @@ func (sess *Session) ensureTypes(ctx context.Context, syms []*symbol) error {
 			continue
 		}
 		if dt, ok := sess.cache.datatypes[sym.DataType]; ok && !isEnumDataType(&dt) {
-			sym.Children = dt.addOffset(sym, sess.cache.datatypes, sym.Group, sess.logger)
+			sym.Children = dt.addOffset(ctx, sym, sess.cache.datatypes, sym.Group, sess.logger)
 		}
 	}
 	return nil

@@ -852,7 +852,7 @@ func TestTearDownAndReset_ReleasesWaitersImmediately(t *testing.T) {
 
 	sess := newDialableTestSession(t, srv.host, srv.port, 1)
 	sess.requestTimeout = 30 * time.Second // far longer than this test may take
-	if err := sess.dialAndStart(); err != nil {
+	if err := sess.dialAndStart(context.Background()); err != nil {
 		t.Fatalf("dialAndStart: %v", err)
 	}
 	c := sess.client.Load()
@@ -883,7 +883,7 @@ func TestTearDownAndReset_ReleasesWaitersImmediately(t *testing.T) {
 func TestGiveUpReconnecting_TearsDownTheTransport(t *testing.T) {
 	srv := startScriptableServer(t)
 	sess := newDialableTestSession(t, srv.host, srv.port, 1)
-	if err := sess.dialAndStart(); err != nil {
+	if err := sess.dialAndStart(context.Background()); err != nil {
 		t.Fatalf("dialAndStart: %v", err)
 	}
 	c := sess.client.Load()

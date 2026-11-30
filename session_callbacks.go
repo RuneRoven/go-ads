@@ -93,8 +93,8 @@ func (c *callbacks) merge(it cbItem) bool {
 	return false
 }
 
-// run delivers queued items; after stop it delivers what was queued, then ends.
-func (c *callbacks) run() {
+// run delivers queued items, logging under the session's ctx; after stop it delivers what was queued, then ends.
+func (c *callbacks) run(ctx context.Context) {
 	defer close(c.done)
 	for range c.wake {
 		for {
@@ -110,18 +110,18 @@ func (c *callbacks) run() {
 			it := c.queue[0]
 			c.queue = c.queue[1:]
 			c.mu.Unlock()
-			c.call(it)
+			c.call(ctx, it)
 		}
 	}
 }
 
-func (c *callbacks) call(it cbItem) {
+func (c *callbacks) call(ctx context.Context, it cbItem) {
 	what := it.key
 	if it.call == nil {
 		what = it.ev.Kind.String()
 	}
 	warn := time.AfterFunc(c.slow, func() {
-		logCode(context.Background(), c.logger, slog.LevelWarn, CodeCallbackSlow, nil, "kind", what, "after", c.slow)
+		logCode(ctx, c.logger, slog.LevelWarn, CodeCallbackSlow, nil, "kind", what, "after", c.slow)
 	})
 	defer warn.Stop()
 	switch {
@@ -168,7 +168,7 @@ func (sess *Session) startCallbacks() *callbacks {
 	sess.callbacksOnce.Do(func() {
 		cb := newCallbacks(sess.onEvent, sess.logger)
 		sess.cbs.Store(cb)
-		go cb.run()
+		go cb.run(sess.lifecycle.ctx)
 	})
 	return sess.cbs.Load()
 }

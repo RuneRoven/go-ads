@@ -112,7 +112,7 @@ func (sess *Session) subsRequest(ctx context.Context, msg shellMsg) (actReply, e
 	if sess.isClosed() {
 		return actReply{}, errSessionClosed
 	}
-	sh := sess.startShell()
+	sh := sess.startShell() //nolint:contextcheck // the shell goroutine outlives this call; it ends with the session
 	if sh == nil {
 		return actReply{}, errSessionClosed
 	}
@@ -134,7 +134,7 @@ func (sess *Session) subsRequest(ctx context.Context, msg shellMsg) (actReply, e
 
 // postSettled hands ev to subs and waits until subs settles, at most
 // restoreBudget; past it the rest is done behind the caller.
-func (sess *Session) postSettled(sh *shell, ev subsEvent) error {
+func (sess *Session) postSettled(ctx context.Context, sh *shell, ev subsEvent) error {
 	if sh == nil {
 		return errSessionClosed
 	}
@@ -147,7 +147,7 @@ func (sess *Session) postSettled(sh *shell, ev subsEvent) error {
 	select {
 	case <-settle:
 	case <-budget.C:
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionRestoreSlow, nil, "budget", restoreBudget)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSessionRestoreSlow, nil, "budget", restoreBudget)
 	case <-sh.done:
 		return errSessionClosed
 	}
@@ -156,9 +156,9 @@ func (sess *Session) postSettled(sh *shell, ev subsEvent) error {
 
 // subscriptionsChanged hands the keys an online change moved to subs and waits
 // for them to be added again; nil keys with all set means every subscription.
-func (sess *Session) subscriptionsChanged(keys []subKey, all bool) {
+func (sess *Session) subscriptionsChanged(ctx context.Context, keys []subKey, all bool) {
 	if sh := sess.sh.Load(); sh != nil {
-		_ = sess.postSettled(sh, subsEvent{Kind: subsKindChanged, Keys: keys, All: all})
+		_ = sess.postSettled(ctx, sh, subsEvent{Kind: subsKindChanged, Keys: keys, All: all})
 	}
 }
 
@@ -299,7 +299,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 			bound = append(bound, r.Handle)
 			sess.replayEarlySamples(ctx, []uint32{r.Handle})
 			sess.logger.Debug("notification created", "handle", r.Handle, "symbol", p.cfg.SymbolName)
-			sess.warnUnresolvedBaseType(p.cfg.SymbolName)
+			sess.warnUnresolvedBaseType(ctx, p.cfg.SymbolName)
 		}
 	}
 	results, err := sess.client.Load().sumAddDeviceNotificationFunc(ctx, requests, onItem)
@@ -308,7 +308,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 	}
 	for _, r := range results {
 		if stale, _ := detectStaleCache(r.Error); stale {
-			sess.handleStaleDetection(r.Error) // once per chunk (R-SES-011)
+			sess.handleStaleDetection(ctx, r.Error) // once per chunk (R-SES-011)
 			break
 		}
 	}
@@ -351,10 +351,10 @@ const closeSubsGrace = 10 * time.Second
 
 // closeConnTable closes the conn table, which closes subs first; its own
 // budget bounds the wait, this one only guards against a stuck shell.
-func (sess *Session) closeConnTable() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*closeSubsGrace)
+func (sess *Session) closeConnTable(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, 2*closeSubsGrace)
 	defer cancel()
 	if err := sess.connCall(ctx, connKindClose); err != nil && ctx.Err() != nil {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionCloseTimeout, nil, "grace", closeSubsGrace)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSessionCloseTimeout, nil, "grace", closeSubsGrace)
 	}
 }

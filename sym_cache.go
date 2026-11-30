@@ -155,12 +155,12 @@ type symbol struct {
 
 // warnInferenceOnce logs the inference warning once per symbol. Not atomic: callers hold
 // cache.lock; without it a race would only duplicate the warning.
-func (s *symbol) warnInferenceOnce(args ...any) {
+func (s *symbol) warnInferenceOnce(ctx context.Context, args ...any) {
 	if s.inferenceWarned {
 		return
 	}
 	s.inferenceWarned = true
-	logCode(context.Background(), s.log(), slog.LevelWarn, CodeSymbolBaseTypeInferred, nil, args...)
+	logCode(ctx, s.log(), slog.LevelWarn, CodeSymbolBaseTypeInferred, nil, args...)
 }
 
 // logOr returns lg, or the package default when it is nil (test fixtures, or a parse that
@@ -270,21 +270,21 @@ func (v SymbolView) BaseTypeName() string {
 	}
 	// Unresolvable: warn once, naming the remedy. Deliberately no datatype fetch -- the caller may
 	// have declined that upload, and this getter has no context for I/O.
-	v.warnUnresolvedBaseType()
+	v.warnUnresolvedBaseType(context.Background())
 	return ""
 }
 
 // warnUnresolvedBaseType reports an unresolvable base type once per symbol.
-func (v SymbolView) warnUnresolvedBaseType() {
+func (v SymbolView) warnUnresolvedBaseType(ctx context.Context) {
 	if v.conn == nil {
 		return
 	}
-	v.conn.warnUnresolvedBaseType(v.FullName)
+	v.conn.warnUnresolvedBaseType(ctx, v.FullName)
 }
 
 // warnUnresolvedBaseType warns once per symbol that the base type needs the datatype table. The
 // latch lives on the cached *symbol (a SymbolView is a copy); logged after unlock.
-func (sess *Session) warnUnresolvedBaseType(symbolName string) {
+func (sess *Session) warnUnresolvedBaseType(ctx context.Context, symbolName string) {
 	sess.cache.lock.Lock()
 	sym, ok := sess.cache.symbols[symbolKey(symbolName)]
 	if !ok || sym.baseTypeWarned {
@@ -310,7 +310,7 @@ func (sess *Session) warnUnresolvedBaseType(symbolName string) {
 	sym.baseTypeWarned = true
 	sess.cache.lock.Unlock()
 
-	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, "symbol", symbolName, "dataType", dataType, "size", length)
+	logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, "symbol", symbolName, "dataType", dataType, "size", length)
 }
 
 // GetJSON serializes the cached value: nested JSON walked from the children
@@ -329,7 +329,7 @@ func (v SymbolView) GetJSON() string {
 	}
 	// parseTree reads Children + Value under cache.lock; json.Marshal runs outside it so large
 	// struct/array marshaling does not block notification handling.
-	data := sym.parseTree()
+	data := sym.parseTree(context.Background())
 	name := sym.Name
 	v.conn.cache.lock.Unlock()
 
@@ -434,8 +434,8 @@ func (s *symbol) view(conn *Session) SymbolView {
 	}
 }
 
-func parseUploadSymbolInfoSymbols(data []byte, datatypes map[string]SymbolUploadDataType, lg *slog.Logger) (symbols map[string]*symbol, err error) {
-	symbols = map[string]*symbol{}
+func parseUploadSymbolInfoSymbols(ctx context.Context, data []byte, datatypes map[string]SymbolUploadDataType, lg *slog.Logger) (map[string]*symbol, error) {
+	symbols := map[string]*symbol{}
 	buff := bytes.NewBuffer(data)
 
 	for buff.Len() > 0 {
@@ -466,7 +466,7 @@ func parseUploadSymbolInfoSymbols(data []byte, datatypes map[string]SymbolUpload
 		item.Comment = cString(comment)
 		item.SymbolEntry = result
 		endBuff := buff.Len()
-		symbol := addSymbol(item, datatypes, lg)
+		symbol := addSymbol(ctx, item, datatypes, lg)
 
 		symbols[symbolKey(item.Name)] = symbol
 		addChildren(symbol, symbols)
@@ -480,7 +480,7 @@ func parseUploadSymbolInfoSymbols(data []byte, datatypes map[string]SymbolUpload
 			buff.Next(skip)
 		}
 	}
-	return
+	return symbols, nil
 }
 
 func addChildren(s *symbol, symbols map[string]*symbol) {
@@ -492,7 +492,7 @@ func addChildren(s *symbol, symbols map[string]*symbol) {
 	}
 }
 
-func addSymbol(uploadSym symbolUploadSymbol, datatypes map[string]SymbolUploadDataType, lg *slog.Logger) *symbol {
+func addSymbol(ctx context.Context, uploadSym symbolUploadSymbol, datatypes map[string]SymbolUploadDataType, lg *slog.Logger) *symbol {
 	flags := SymbolFlag(uploadSym.SymbolEntry.Flags)
 	sym := &symbol{
 		Name:           uploadSym.Name,
@@ -510,7 +510,7 @@ func addSymbol(uploadSym symbolUploadSymbol, datatypes map[string]SymbolUploadDa
 
 	dt, ok := datatypes[uploadSym.DataType]
 	if ok {
-		sym.Children = dt.addOffset(sym, datatypes, sym.Group, lg)
+		sym.Children = dt.addOffset(ctx, sym, datatypes, sym.Group, lg)
 	}
 
 	return sym
@@ -520,15 +520,15 @@ func addSymbol(uploadSym symbolUploadSymbol, datatypes map[string]SymbolUploadDa
 // IEC 61131-3 but not enforced over the wire).
 const addOffsetMaxDepth = 256
 
-func (data *SymbolUploadDataType) addOffset(parent *symbol, datatypes map[string]SymbolUploadDataType, group uint32, lg *slog.Logger) (children map[string]*symbol) {
-	return data.addOffsetDepth(parent, datatypes, group, 0, lg)
+func (data *SymbolUploadDataType) addOffset(ctx context.Context, parent *symbol, datatypes map[string]SymbolUploadDataType, group uint32, lg *slog.Logger) map[string]*symbol {
+	return data.addOffsetDepth(ctx, parent, datatypes, group, 0, lg)
 }
 
-func (data *SymbolUploadDataType) addOffsetDepth(parent *symbol, datatypes map[string]SymbolUploadDataType, group uint32, depth int, lg *slog.Logger) (children map[string]*symbol) {
-	children = map[string]*symbol{}
+func (data *SymbolUploadDataType) addOffsetDepth(ctx context.Context, parent *symbol, datatypes map[string]SymbolUploadDataType, group uint32, depth int, lg *slog.Logger) map[string]*symbol {
+	children := map[string]*symbol{}
 	if depth >= addOffsetMaxDepth {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolTypeCycle, nil, "parent", parent.FullName, "datatype", data.DataType, "max_depth", addOffsetMaxDepth)
-		return
+		logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolTypeCycle, nil, "parent", parent.FullName, "datatype", data.DataType, "max_depth", addOffsetMaxDepth)
+		return children
 	}
 
 	for key, segment := range data.Children {
@@ -563,13 +563,13 @@ func (data *SymbolUploadDataType) addOffsetDepth(parent *symbol, datatypes map[s
 
 		// Skip enum types: their children are constants, and they parse as their base type (e.g. INT).
 		if dt, ok := datatypes[segment.DataType]; ok && !isEnumDataType(&dt) {
-			child.Children = dt.addOffsetDepth(&child, datatypes, child.Group, depth+1, lg)
+			child.Children = dt.addOffsetDepth(ctx, &child, datatypes, child.Group, depth+1, lg)
 		}
 
 		children[key] = &child
 	}
 
-	return
+	return children
 }
 
 // isEnumDataType reports whether dt is an enum: parseable base type, children (constants) and
@@ -580,35 +580,35 @@ func isEnumDataType(dt *SymbolUploadDataType) bool {
 		slices.Contains(parseableTypes, dt.DataType)
 }
 
-func parseUploadSymbolInfoDataTypes(data []byte, lg *slog.Logger) (datatypes map[string]SymbolUploadDataType, err error) {
+func parseUploadSymbolInfoDataTypes(ctx context.Context, data []byte, lg *slog.Logger) (map[string]SymbolUploadDataType, error) {
 	buff := bytes.NewBuffer(data)
-	datatypes = make(map[string]SymbolUploadDataType)
+	datatypes := make(map[string]SymbolUploadDataType)
 	for buff.Len() > 0 {
-		header, err := decodeSymbolUploadDataType(buff, "", lg)
+		header, err := decodeSymbolUploadDataType(ctx, buff, "", lg)
 		if err != nil {
 			return nil, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 		}
 		datatypes[header.Name] = header
 	}
-	return
+	return datatypes, nil
 }
 
-func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logger) (header SymbolUploadDataType, err error) {
+func decodeSymbolUploadDataType(ctx context.Context, data *bytes.Buffer, parent string, lg *slog.Logger) (SymbolUploadDataType, error) {
 	result := datatypeEntry{}
-	header = SymbolUploadDataType{}
+	header := SymbolUploadDataType{}
 
 	totalSize := data.Len()
 
 	if totalSize < 48 {
-		err = newError(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("%q: entry under 48 bytes", parent))
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, hexAttr("data", data.Bytes()))
-		return
+		err := newError(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("%q: entry under 48 bytes", parent))
+		logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, hexAttr("data", data.Bytes()))
+		return header, err
 	}
 
-	err = binary.Read(data, binary.LittleEndian, &result)
+	err := binary.Read(data, binary.LittleEndian, &result)
 	if err != nil {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
-		return
+		logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
+		return header, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 	}
 	name := make([]byte, result.NameLength)
 	dt := make([]byte, result.TypeLength)
@@ -616,20 +616,20 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 
 	err = binary.Read(data, binary.LittleEndian, name)
 	if err != nil {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
-		return
+		logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
+		return header, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 	}
 	data.Next(1)
 	err = binary.Read(data, binary.LittleEndian, dt)
 	if err != nil {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
-		return
+		logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
+		return header, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 	}
 	data.Next(1)
 	err = binary.Read(data, binary.LittleEndian, comment)
 	if err != nil {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
-		return
+		logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
+		return header, coded(CodeSymbolDatatypeDecodeFailed, "", err)
 	}
 	data.Next(1)
 
@@ -643,7 +643,7 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 
 	childLen := int(result.EntryLength) - (totalSize - data.Len())
 	if childLen <= 0 {
-		return
+		return header, nil
 	}
 	if childLen > data.Len() {
 		return header, newError(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("%q: childLen %d exceeds remaining %d bytes", header.Name, childLen, data.Len()))
@@ -671,11 +671,11 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 			}
 			arrayLevels = append(arrayLevels, arrayInfo)
 		}
-		header.Children = makeArrayChildren(arrayLevels, header.DataType, header.DatatypeEntry.Size, lg)
+		header.Children = makeArrayChildren(ctx, arrayLevels, header.DataType, header.DatatypeEntry.Size, lg)
 	} else {
 		// Children is standard variables
 		for j := 0; j < int(result.SubItems); j++ {
-			child, err := decodeSymbolUploadDataType(buff, header.Name, lg)
+			child, err := decodeSymbolUploadDataType(ctx, buff, header.Name, lg)
 			if err != nil {
 				return header, coded(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("reading subitem %d of %s: %w", j, header.Name, err))
 			}
@@ -683,17 +683,17 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 		}
 	}
 
-	return
+	return header, nil
 }
 
 // maxArrayElements caps an array's element count over all dimensions, so a
 // malformed datatype answer cannot allocate a huge map.
 const maxArrayElements = 1_000_000
 
-func makeArrayChildren(levels []datatypeArrayInfo, dt string, size uint32, lg *slog.Logger) (children map[string]*SymbolUploadDataType) {
-	children = map[string]*SymbolUploadDataType{}
+func makeArrayChildren(ctx context.Context, levels []datatypeArrayInfo, dt string, size uint32, lg *slog.Logger) map[string]*SymbolUploadDataType {
+	children := map[string]*SymbolUploadDataType{}
 	if len(levels) < 1 {
-		return
+		return children
 	}
 	// One flat level for all dimensions, named as the PLC names elements
 	// ([i,j]) and laid out with the last index fastest.
@@ -701,24 +701,24 @@ func makeArrayChildren(levels []datatypeArrayInfo, dt string, size uint32, lg *s
 	total := uint64(1)
 	for d, level := range levels {
 		if level.Elements == 0 {
-			return
+			return children
 		}
 		// The lower bound is a DINT on the wire: ARRAY[-9..9] arrives as 0xFFFFFFF7.
 		lbounds[d] = int64(int32(level.LBound))
 		if lbounds[d]+int64(level.Elements)-1 > math.MaxInt32 {
-			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "lbound", lbounds[d], "elements", level.Elements, "datatype", dt)
-			return
+			logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "lbound", lbounds[d], "elements", level.Elements, "datatype", dt)
+			return children
 		}
 		total *= uint64(level.Elements)
 		if total > maxArrayElements {
-			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "declared_elements", total, "cap", maxArrayElements, "datatype", dt)
-			return
+			logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "declared_elements", total, "cap", maxArrayElements, "datatype", dt)
+			return children
 		}
 	}
 
 	elemSize := size / uint32(total)
 	if size%uint32(total) != 0 {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayUneven, nil, "size", size, "elements", total, "datatype", dt)
+		logCode(ctx, logOr(lg), slog.LevelError, CodeSymbolArrayUneven, nil, "size", size, "elements", total, "datatype", dt)
 	}
 	idx := slices.Clone(lbounds)
 	parts := make([]string, len(idx))
@@ -739,16 +739,16 @@ func makeArrayChildren(levels []datatypeArrayInfo, dt string, size uint32, lg *s
 			idx[d] = lbounds[d]
 		}
 	}
-	return
+	return children
 }
 
 // getJSON returns the symbol's current value serialized as JSON.
 // Internal API — public access via SymbolView.GetJSON.
-func (s *symbol) getJSON() string {
-	data := s.parseTree()
+func (s *symbol) getJSON(ctx context.Context) string {
+	data := s.parseTree(ctx)
 	jsonData, err := json.Marshal(data)
 	if err != nil {
-		logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueMarshalFailed, err, "symbol", s.Name)
+		logCode(ctx, s.log(), slog.LevelWarn, CodeValueMarshalFailed, err, "symbol", s.Name)
 		return ""
 	}
 	return string(jsonData)
@@ -773,13 +773,14 @@ var (
 
 // parseTree returns a JSON-marshallable interface for the symbol subtree.
 // Internal API — public access via SymbolView.GetJSON.
-func (s *symbol) parseTree() (rData interface{}) {
+func (s *symbol) parseTree(ctx context.Context) interface{} {
+	var rData interface{}
 	if len(s.Children) == 0 {
 		switch {
 		case s.DataType == "BOOL":
 			v, err := strconv.ParseBool(s.Value)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "value", s.Value, "type", "BOOL")
+				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "value", s.Value, "type", "BOOL")
 			}
 			rData = v
 		case isInSet(s.DataType, stringsList):
@@ -787,19 +788,19 @@ func (s *symbol) parseTree() (rData interface{}) {
 		case isInSet(s.DataType, signedIntTypes):
 			v, err := strconv.ParseInt(s.Value, 10, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "signed")
+				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "signed")
 			}
 			rData = v
 		case isInSet(s.DataType, unsignedIntTypes):
 			v, err := strconv.ParseUint(s.Value, 10, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "unsigned")
+				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "unsigned")
 			}
 			rData = v
 		case isInSet(s.DataType, floatTypes):
 			v, err := strconv.ParseFloat(s.Value, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "float")
+				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "float")
 			}
 			rData = v
 		default:
@@ -807,18 +808,18 @@ func (s *symbol) parseTree() (rData interface{}) {
 			// float64 via ParseFloat.
 			v, err := strconv.ParseFloat(s.Value, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "numeric")
+				logCode(ctx, s.log(), slog.LevelWarn, CodeValueJSONDefault, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "type", "numeric")
 			}
 			rData = v
 		}
 	} else {
 		localMap := make(map[string]interface{})
 		for _, child := range s.Children {
-			localMap[jsonKey(child.Name)] = child.parseTree()
+			localMap[jsonKey(child.Name)] = child.parseTree(ctx)
 		}
 		rData = localMap
 	}
-	return
+	return rData
 }
 
 // jsonKey is a member's key in the JSON value: array indices keep literal quotes.

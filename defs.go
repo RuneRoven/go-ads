@@ -723,7 +723,7 @@ const (
 
 // detectStaleCache reports whether a PLC return code signals cache staleness from an online change
 // (R-CACHE-009 detection set, verified against Beckhoff InfoSys TC2 Utilities).
-func detectStaleCache(rc ReturnCode) (stale bool, reason Reason) {
+func detectStaleCache(rc ReturnCode) (bool, Reason) {
 	switch rc {
 	case ReturnCodeDeviceSymbolVersionInvalid: // 0x711 — Beckhoff: "online change. Create a new handle."
 		return true, ReasonSymbolVersionInvalid

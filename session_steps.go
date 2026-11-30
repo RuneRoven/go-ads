@@ -32,22 +32,22 @@ type sessSteps struct {
 func (s *sessSteps) dial(ctx context.Context, gen uint64, first bool, redial bool) error {
 	sess := s.sess
 	if redial {
-		return sess.redialForRoute(gen)
+		return sess.redialForRoute(ctx, gen)
 	}
 	if first {
 		return sess.connectDial(ctx, gen)
 	}
 	sess.lifecycle.reconnectAttempts.Add(1)
 	sess.dialGen.Store(gen)
-	if err := sess.dialAndStart(); err != nil {
+	if err := sess.dialAndStart(ctx); err != nil {
 		return err
 	}
 	if sess.isLocal {
-		if err := sess.localHandshake(); err != nil {
+		if err := sess.localHandshake(ctx); err != nil {
 			return err
 		}
 	}
-	sess.startRuntimeStateWatch()
+	sess.startRuntimeStateWatch() //nolint:contextcheck // the shell goroutine outlives this call; it ends with the session
 	return nil
 }
 
@@ -135,7 +135,7 @@ func (sess *Session) dropped(c *Client, gen uint64) {
 // connCall posts a request to the conn table and waits for its answer. A done
 // ctx stops the wait only; what the table does goes on.
 func (sess *Session) connCall(ctx context.Context, kind int) error {
-	sh := sess.startShell()
+	sh := sess.startShell() //nolint:contextcheck // the shell goroutine outlives this call; it ends with the session
 	if sh == nil {
 		return errSessionClosed
 	}

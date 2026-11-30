@@ -355,13 +355,13 @@ func TestOnDemandTypes_NotUsedWhenTableLoaded(t *testing.T) {
 	plc := newFakeTypePLC(t, srv)
 	plc.motorTypes()
 	sess, _ := newWiredTestSession(t, srv, WithSymbolVersionStrategy(SymbolVersionIgnore))
-	dts, err := parseUploadSymbolInfoDataTypes(bytes.Join([][]byte{plc.types["ST_Motor"], plc.types["ST_Inner"], plc.types["E_State"]}, nil), nil)
+	dts, err := parseUploadSymbolInfoDataTypes(context.Background(), bytes.Join([][]byte{plc.types["ST_Motor"], plc.types["ST_Inner"], plc.types["E_State"]}, nil), nil)
 	if err != nil {
 		t.Fatalf("parse types: %v", err)
 	}
 	sess.cache.lock.Lock()
 	sess.cache.datatypes = dts
-	sym := addSymbol(symbolUploadSymbol{
+	sym := addSymbol(context.Background(), symbolUploadSymbol{
 		Name: "GVL.stMotor", DataType: "ST_Motor",
 		SymbolEntry: symbolEntry{IGroup: 0x4040, IOffs: 0x100, Size: 16, DataType: uint32(ADSTBigType)},
 	}, dts, nil)

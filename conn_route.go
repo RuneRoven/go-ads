@@ -61,12 +61,12 @@ func AddRemoteRouteWithLogger(logger *slog.Logger, remoteHost string, localNetID
 	if err != nil {
 		return newError(CodeRouteRegisterFailed, "AddRemoteRoute", err)
 	}
-	return addRemoteRouteFrom(logger, nil, host, port, localNetID, routeName, computerName, username, password)
+	return addRemoteRouteFrom(context.Background(), logger, nil, host, port, localNetID, routeName, computerName, username, password)
 }
 
 // addRemoteRouteFrom is AddRemoteRouteWithLogger with an explicit UDP source IP (nil = OS).
 // TC3 records the route against the UDP source IP, not computerName: pick the right NIC.
-func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, port int, localNetID [6]byte, routeName string, computerName string, username string, password string) (err error) {
+func addRemoteRouteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP, remoteHost string, port int, localNetID [6]byte, routeName string, computerName string, username string, password string) (err error) {
 	defer func() {
 		if err != nil {
 			err = newError(CodeRouteRegisterFailed, "AddRemoteRoute", err)
@@ -75,7 +75,7 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 	if logger == nil {
 		logger = getDefaultLogger()
 	}
-	logCode(context.Background(), logger, slog.LevelInfo, CodeRouteRegistering, nil, "remoteHost", remoteHost,
+	logCode(ctx, logger, slog.LevelInfo, CodeRouteRegistering, nil, "remoteHost", remoteHost,
 		"localNetID", AMSAddress{NetID: localNetID}.NetIDString(),
 		"computerName", computerName,
 		"routeName", routeName,
@@ -149,10 +149,10 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 					"bytes", n)
 				continue
 			}
-			perr := parseRouteResponse(logger, respBuf[:n], invokeID)
+			perr := parseRouteResponse(ctx, logger, respBuf[:n], invokeID)
 			if perr == nil {
 				if attempt > 1 {
-					logCode(context.Background(), logger, slog.LevelInfo, CodeRouteRegistered, nil, "attempts", attempt)
+					logCode(ctx, logger, slog.LevelInfo, CodeRouteRegistered, nil, "attempts", attempt)
 				}
 				return nil
 			}
@@ -238,7 +238,7 @@ func appendNull(data []byte) []byte {
 
 // parseRouteResponse validates the response: cookie(4) invokeID(4) serviceId(4) AmsAddr(8)
 // tagCount(4) tags...; an invokeID other than expectedInvokeID is rejected as a spoof.
-func parseRouteResponse(logger *slog.Logger, data []byte, expectedInvokeID uint32) error {
+func parseRouteResponse(ctx context.Context, logger *slog.Logger, data []byte, expectedInvokeID uint32) error {
 	logger.Debug("route response raw bytes", hexAttr("response", data), slog.Int("length", len(data)))
 
 	if len(data) < 24 {
@@ -282,7 +282,7 @@ func parseRouteResponse(logger *slog.Logger, data []byte, expectedInvokeID uint3
 			if errCode != 0 {
 				return fmt.Errorf("route registration failed with error code: %d", errCode)
 			}
-			logCode(context.Background(), logger, slog.LevelInfo, CodeRouteRegistered, nil)
+			logCode(ctx, logger, slog.LevelInfo, CodeRouteRegistered, nil)
 			return nil
 		}
 		offset += int(tlen)

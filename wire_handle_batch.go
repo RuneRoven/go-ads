@@ -35,7 +35,8 @@ type sumRWRequest struct {
 
 // encodeSumRW builds a SumReadWrite (0xF082) request: one descriptor per
 // sub-request, then the names; readLen is what the answer can take.
-func encodeSumRW(reqs []sumRWRequest) (writeData []byte, readLen uint32) {
+func encodeSumRW(reqs []sumRWRequest) ([]byte, uint32) {
+	var readLen uint32
 	desc := make([]byte, 0, len(reqs)*16)
 	var payload []byte
 	for _, r := range reqs {

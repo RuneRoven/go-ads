@@ -23,7 +23,8 @@ import (
 
 // startStubTCPServer binds 127.0.0.1:0 and accepts connections without reading or writing,
 // keeping the sockets alive for the Client lifecycle test. The cleanup func drains the listener.
-func startStubTCPServer(t *testing.T) (host string, port int, stop func()) {
+func startStubTCPServer(t *testing.T) (string, int, func()) {
+	var stop func()
 	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
 	if err != nil {

@@ -458,7 +458,7 @@ func parseRaw(sess *Session, name string, data []byte) (string, error) {
 		return "", fmt.Errorf("%s not loaded", name)
 	}
 	probe := *sym
-	return probe.parse(data, 0, sess.cache.datatypes)
+	return probe.parse(context.Background(), data, 0, sess.cache.datatypes)
 }
 
 func subscribeAndAwaitFirst(t *testing.T, sess *Session, names []string, ch chan *Update) ([]uint32, time.Duration) {

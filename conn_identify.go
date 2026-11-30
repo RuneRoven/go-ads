@@ -81,12 +81,16 @@ func IdentifyRemoteWithLogger(ctx context.Context, logger *slog.Logger, host str
 
 // identifyRemoteFrom is IdentifyRemoteWithLogger with an explicit local source IP (nil = OS)
 // and router UDP port (routePort unless NAT-forwarded; a parameter so tests can use a stub).
-func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP, host string, port int) (id RemoteIdentity, err error) {
-	defer func() {
-		if err != nil {
-			err = newError(CodeTargetDiscoveryFailed, "IdentifyRemote", err)
-		}
-	}()
+func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP, host string, port int) (RemoteIdentity, error) {
+	id, err := identifyRemoteRaw(ctx, logger, localIP, host, port)
+	if err != nil {
+		return id, newError(CodeTargetDiscoveryFailed, "IdentifyRemote", err)
+	}
+	return id, nil
+}
+
+// identifyRemoteRaw is identifyRemoteFrom before its error gets a code.
+func identifyRemoteRaw(ctx context.Context, logger *slog.Logger, localIP net.IP, host string, port int) (RemoteIdentity, error) {
 	if logger == nil {
 		logger = getDefaultLogger()
 	}

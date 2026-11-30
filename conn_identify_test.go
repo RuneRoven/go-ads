@@ -1,6 +1,7 @@
 package ads
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"strings"
@@ -173,7 +174,7 @@ func TestBuildIdentifyPacket(t *testing.T) {
 
 // startFlakyIdentifyResponder stands in for an AMS router on a lossy network: ignores the first
 // dropFirst requests, then answers, optionally after an unrelated datagram.
-func startFlakyIdentifyResponder(t *testing.T, dropFirst int, sendStray bool) (host string, port int, stop func()) {
+func startFlakyIdentifyResponder(t *testing.T, dropFirst int, sendStray bool) (string, int, func()) {
 	t.Helper()
 	pc, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -355,8 +356,8 @@ func TestDiscoverTarget_RefusesPortWithoutVersion(t *testing.T) {
 		t.Errorf("RuntimePort() = %d, want the documented 851 default", got)
 	}
 
-	sess := &Session{ip: addr.IP.String(), logger: getDefaultLogger()}
-	err = sess.applyDiscoveredIdentity(id)
+	sess := &Session{lifecycle: newTestLifecycle(), ip: addr.IP.String(), logger: getDefaultLogger()}
+	err = sess.applyDiscoveredIdentity(context.Background(), id)
 	if err == nil {
 		t.Fatal("discovery accepted a device that reported no version and left the port to be guessed")
 	}

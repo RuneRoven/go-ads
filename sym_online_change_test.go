@@ -897,7 +897,7 @@ func TestAutoReload_DropDuringReloadLeavesItToTheReconnect(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 	srv.dropConnAfter(CommandIDReadWrite, 1) // the reload's first request
-	sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 
 	for deadline := time.Now().Add(5 * time.Second); ups.Load() == 0; time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {

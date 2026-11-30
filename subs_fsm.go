@@ -517,7 +517,7 @@ func (m *subsMachine) acceptPaused(ev subsEvent) []action {
 
 // beat runs one detector tick. It returns the keys lost and whether the loss is
 // a silence of the whole set; nil keys means nothing was lost.
-func (m *subsMachine) beat(snap beatSnapshot) (lost []subKey, silence bool, oldDropped bool) {
+func (m *subsMachine) beat(snap beatSnapshot) ([]subKey, bool, bool) {
 	if snap.Blind {
 		return nil, false, false
 	}

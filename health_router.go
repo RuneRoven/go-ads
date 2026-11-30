@@ -23,7 +23,8 @@ const (
 const routerBufferCap = 8 << 10
 
 // routerMemory reads the router's size and free memory (AMS port 1, IG 1, IO 1).
-func (c *Client) routerMemory(ctx context.Context) (maxMem uint32, avail uint32, err error) {
+func (c *Client) routerMemory(ctx context.Context) (uint32, uint32, error) {
+	var err error
 	router := c.target
 	router.Port = 1
 	data, err := c.readOn(ctx, router, 1, 1, 32)
@@ -38,7 +39,10 @@ func (c *Client) routerMemory(ctx context.Context) (maxMem uint32, avail uint32,
 
 // routerMemoryAnswered reads the router, retrying once on no answer (one lost answer is not an
 // overloaded PLC). unanswered is true only when neither read was answered.
-func (c *Client) routerMemoryAnswered(ctx context.Context) (maxMem uint32, avail uint32, unanswered bool, err error) {
+func (c *Client) routerMemoryAnswered(ctx context.Context) (uint32, uint32, bool, error) {
+	var maxMem uint32
+	var avail uint32
+	var err error
 	for range 2 {
 		maxMem, avail, err = c.routerMemory(ctx)
 		if !isUnservedError(err) || ctx.Err() != nil {

@@ -18,6 +18,7 @@ func newTargetCheckSession(t *testing.T, netID string, check TargetCheck) (*Sess
 	}
 	logs := &testLogHandler{}
 	return &Session{
+		lifecycle:   newTestLifecycle(),
 		ip:          "192.168.3.118",
 		target:      target,
 		targetCheck: check,
@@ -38,7 +39,7 @@ func identityOf(t *testing.T, netID string) RemoteIdentity {
 // operator beyond Debug.
 func TestApplyTargetCheck_Match(t *testing.T) {
 	sess, logs := newTargetCheckSession(t, "5.66.133.203.1.1", TargetCheckWarn)
-	if err := sess.applyTargetCheck(identityOf(t, "5.66.133.203.1.1")); err != nil {
+	if err := sess.applyTargetCheck(context.Background(), identityOf(t, "5.66.133.203.1.1")); err != nil {
 		t.Fatalf("applyTargetCheck on a matching NetID: %v", err)
 	}
 	if rec := logs.findByMessage("differs from"); rec != nil {
@@ -55,7 +56,7 @@ func TestApplyTargetCheck_Match(t *testing.T) {
 // same signature is produced by a legitimate routed setup.
 func TestApplyTargetCheck_MismatchWarns(t *testing.T) {
 	sess, logs := newTargetCheckSession(t, "5.1.2.3.1.1", TargetCheckWarn)
-	if err := sess.applyTargetCheck(identityOf(t, "5.66.133.203.1.1")); err != nil {
+	if err := sess.applyTargetCheck(context.Background(), identityOf(t, "5.66.133.203.1.1")); err != nil {
 		t.Fatalf("TargetCheckWarn returned an error: %v", err)
 	}
 	rec := logs.findByMessage("differs from")
@@ -79,7 +80,7 @@ func TestApplyTargetCheck_MismatchWarns(t *testing.T) {
 // reader can tell which end is wrong without further digging.
 func TestApplyTargetCheck_MismatchErrors(t *testing.T) {
 	sess, _ := newTargetCheckSession(t, "5.1.2.3.1.1", TargetCheckError)
-	err := sess.applyTargetCheck(identityOf(t, "5.66.133.203.1.1"))
+	err := sess.applyTargetCheck(context.Background(), identityOf(t, "5.66.133.203.1.1"))
 	if err == nil {
 		t.Fatal("TargetCheckError accepted a mismatch")
 	}
@@ -94,7 +95,7 @@ func TestApplyTargetCheck_MismatchErrors(t *testing.T) {
 // so strict it rejects a correct address.
 func TestApplyTargetCheck_ErrorModeAcceptsMatch(t *testing.T) {
 	sess, _ := newTargetCheckSession(t, "5.66.133.203.1.1", TargetCheckError)
-	if err := sess.applyTargetCheck(identityOf(t, "5.66.133.203.1.1")); err != nil {
+	if err := sess.applyTargetCheck(context.Background(), identityOf(t, "5.66.133.203.1.1")); err != nil {
 		t.Errorf("TargetCheckError rejected a matching NetID: %v", err)
 	}
 }
@@ -113,7 +114,7 @@ func TestWithTargetCheck(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			sess := &Session{targetCheck: TargetCheckWarn}
+			sess := &Session{lifecycle: newTestLifecycle(), targetCheck: TargetCheckWarn}
 			WithTargetCheck(tt.set)(sess)
 			if sess.targetCheck != tt.want {
 				t.Errorf("targetCheck = %d, want %d", sess.targetCheck, tt.want)

@@ -24,7 +24,7 @@ func TestParseRouteResponse_RejectsInvokeIdMismatch(t *testing.T) {
 	binary.LittleEndian.PutUint32(resp[4:], 0xCAFEBABE)                 // response invokeID
 	binary.LittleEndian.PutUint32(resp[8:], 0x80000000|routeServiceAdd) // valid serviceId
 
-	err := parseRouteResponse(logger, resp, 0xDEADBEEF) // expecting different invokeID
+	err := parseRouteResponse(context.Background(), logger, resp, 0xDEADBEEF) // expecting different invokeID
 	if err == nil {
 		t.Fatalf("expected invokeID mismatch error, got nil")
 	}
@@ -45,7 +45,7 @@ func TestParseRouteResponse_NoErrorTagRejected(t *testing.T) {
 	binary.LittleEndian.PutUint32(resp[8:], 0x80000000|routeServiceAdd)
 	// tagCount=0; no error tag → must surface as error now.
 
-	err := parseRouteResponse(logger, resp, 0x12345678)
+	err := parseRouteResponse(context.Background(), logger, resp, 0x12345678)
 	if err == nil {
 		t.Errorf("expected error for missing error tag, got nil")
 	}
@@ -148,7 +148,7 @@ func TestParseRouteResponse_Success(t *testing.T) {
 	binary.LittleEndian.PutUint16(resp[26:], 4)
 	binary.LittleEndian.PutUint32(resp[28:], 0) // success
 
-	err := parseRouteResponse(getDefaultLogger(), resp, 0)
+	err := parseRouteResponse(context.Background(), getDefaultLogger(), resp, 0)
 	if err != nil {
 		t.Errorf("expected success, got error: %v", err)
 	}
@@ -164,7 +164,7 @@ func TestParseRouteResponse_ErrorCode(t *testing.T) {
 	binary.LittleEndian.PutUint16(resp[26:], 4)
 	binary.LittleEndian.PutUint32(resp[28:], 7) // error code 7
 
-	err := parseRouteResponse(getDefaultLogger(), resp, 0)
+	err := parseRouteResponse(context.Background(), getDefaultLogger(), resp, 0)
 	if err == nil {
 		t.Error("expected error for non-zero error code")
 	}
@@ -172,7 +172,7 @@ func TestParseRouteResponse_ErrorCode(t *testing.T) {
 
 // Validates: R-ROUTE-001.
 func TestParseRouteResponse_TooShort(t *testing.T) {
-	err := parseRouteResponse(getDefaultLogger(), []byte{1, 2, 3}, 0)
+	err := parseRouteResponse(context.Background(), getDefaultLogger(), []byte{1, 2, 3}, 0)
 	if err == nil {
 		t.Error("expected error for short response")
 	}
@@ -184,7 +184,7 @@ func TestParseRouteResponse_WrongCookie(t *testing.T) {
 	binary.LittleEndian.PutUint32(resp[0:], 0xDEADBEEF) // wrong cookie
 	binary.LittleEndian.PutUint32(resp[8:], 0x80000000|routeServiceAdd)
 
-	err := parseRouteResponse(getDefaultLogger(), resp, 0)
+	err := parseRouteResponse(context.Background(), getDefaultLogger(), resp, 0)
 	if err == nil {
 		t.Error("expected error for wrong cookie")
 	}
@@ -196,7 +196,7 @@ func TestParseRouteResponse_WrongServiceID(t *testing.T) {
 	binary.LittleEndian.PutUint32(resp[0:], routeCookie)
 	binary.LittleEndian.PutUint32(resp[8:], 0x12345678) // wrong serviceId
 
-	err := parseRouteResponse(getDefaultLogger(), resp, 0)
+	err := parseRouteResponse(context.Background(), getDefaultLogger(), resp, 0)
 	if err == nil {
 		t.Error("expected error for wrong serviceId")
 	}
@@ -233,7 +233,7 @@ func TestAddRoute_RetransmitsOnALostDatagram(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 	netID := [6]byte{192, 168, 3, 52, 1, 1}
-	err := addRemoteRouteFrom(logger, nil, "127.0.0.1", router.port, netID, "go-ads-retransmit",
+	err := addRemoteRouteFrom(context.Background(), logger, nil, "127.0.0.1", router.port, netID, "go-ads-retransmit",
 		"127.0.0.1", "Administrator", "1")
 	if err != nil {
 		t.Fatalf("AddRoute gave up after one lost datagram: %v", err)
@@ -307,7 +307,7 @@ func TestAddRoute_IgnoresAnUnrelatedDatagram(t *testing.T) {
 
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 	netID := [6]byte{192, 168, 3, 52, 1, 1}
-	if err := addRemoteRouteFrom(logger, nil, "127.0.0.1", router.port, netID, "go-ads-noise",
+	if err := addRemoteRouteFrom(context.Background(), logger, nil, "127.0.0.1", router.port, netID, "go-ads-noise",
 		"127.0.0.1", "Administrator", "1"); err != nil {
 		t.Errorf("registration failed because of a datagram that was not its answer: %v", err)
 	}
@@ -329,7 +329,7 @@ func TestAddRoute_RefusalIsNotRetransmitted(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil))
 	netID := [6]byte{192, 168, 3, 52, 1, 1}
 	start := time.Now()
-	err := addRemoteRouteFrom(logger, nil, "127.0.0.1", router.port, netID, "go-ads-refused",
+	err := addRemoteRouteFrom(context.Background(), logger, nil, "127.0.0.1", router.port, netID, "go-ads-refused",
 		"127.0.0.1", "Administrator", "wrong")
 	elapsed := time.Since(start)
 
@@ -355,6 +355,7 @@ func TestAwaitRouterAwake_DeafRouterIsRetryable(t *testing.T) {
 	routerDeafGrace = 2 * time.Second
 
 	sess := &Session{
+		lifecycle:  newTestLifecycle(),
 		ip:         host,
 		routerPort: port,
 		logger:     slog.New(slog.DiscardHandler),
@@ -378,6 +379,7 @@ func TestAwaitRouterAwake_UsesTheSessionsRouterPortAndBind(t *testing.T) {
 	routerDeafGrace = 2 * time.Second
 
 	sess := &Session{
+		lifecycle:   newTestLifecycle(),
 		ip:          host,
 		routerPort:  port,
 		localBindIP: net.ParseIP(host),
@@ -396,6 +398,7 @@ func TestAwaitRouterAwake_ReturnsWhileTheRouterAnswers(t *testing.T) {
 	routerDeafGrace = 5 * time.Second
 
 	sess := &Session{
+		lifecycle:  newTestLifecycle(),
 		ip:         host,
 		routerPort: port,
 		logger:     slog.New(slog.DiscardHandler),

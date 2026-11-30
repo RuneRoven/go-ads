@@ -247,7 +247,7 @@ func TestRouterCost(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			sess := &Session{target: AMSAddress{Port: tc.port}}
+			sess := &Session{lifecycle: newTestLifecycle(), target: AMSAddress{Port: tc.port}}
 			got := sess.routerCost(SumNotificationRequest{Length: tc.size, TransmissionMode: tc.mode, CycleTime: tc.cycle, MaxDelay: tc.maxDelay})
 			if got != tc.want {
 				t.Errorf("routerCost(size %d, %s, cycle %s, maxDelay %s) = %d, want %d", tc.size, tc.mode, tc.cycle, tc.maxDelay, got, tc.want)

@@ -75,7 +75,9 @@ func fullConn(t *testing.T) *Session {
 }
 
 // readAll reads names in chunks; failed names map to their error text.
-func readAll(ctx context.Context, sess *Session, names []string) (vals map[string]string, fails map[string]string) {
+func readAll(ctx context.Context, sess *Session, names []string) (map[string]string, map[string]string) {
+	var vals map[string]string
+	var fails map[string]string
 	vals, fails = map[string]string{}, map[string]string{}
 	for start := 0; start < len(names); start += 200 {
 		chunk := names[start:min(start+200, len(names))]

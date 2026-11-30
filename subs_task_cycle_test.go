@@ -159,7 +159,7 @@ func TestWithTaskMonitor_ZeroIsOff(t *testing.T) {
 	for _, tc := range []struct {
 		in, want time.Duration
 	}{{0, 0}, {-time.Second, 0}, {time.Second, 10 * time.Second}, {time.Minute, time.Minute}} {
-		s := &Session{}
+		s := &Session{lifecycle: newTestLifecycle()}
 		WithTaskMonitor(tc.in)(s)
 		if s.taskMonitorInterval != tc.want {
 			t.Errorf("WithTaskMonitor(%v) set %v, want %v", tc.in, s.taskMonitorInterval, tc.want)

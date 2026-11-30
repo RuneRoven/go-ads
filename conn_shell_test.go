@@ -58,7 +58,7 @@ func (f *fakeSteps) closeClient(bool) {
 
 func (f *fakeSteps) servedNone() bool { return false }
 
-func (f *fakeSteps) count() (dials int, routes int, reloads int, closes int) {
+func (f *fakeSteps) count() (int, int, int, int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.dials, f.routes, f.reloads, f.closes
@@ -119,12 +119,14 @@ func (r *connShellRig) call(kind int) error {
 
 func (r *connShellRig) post(ev connEvent) { r.sh.postWait(shellMsg{conn: &ev}) }
 
-func (r *connShellRig) state() (s connState) {
+func (r *connShellRig) state() connState {
+	var s connState
 	r.sh.postWait(shellMsg{do: func(sh *shell) { s = sh.conn.state() }})
 	return s
 }
 
-func (r *connShellRig) gen() (g uint64) {
+func (r *connShellRig) gen() uint64 {
+	var g uint64
 	r.sh.postWait(shellMsg{do: func(sh *shell) { g = sh.conn.gen }})
 	return g
 }

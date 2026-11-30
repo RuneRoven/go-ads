@@ -50,7 +50,7 @@ func TestDeliverNotification_ClosedChannelDoesNotPanic(t *testing.T) {
 		}
 	}()
 
-	conn := &Session{logger: getDefaultLogger()}
+	conn := &Session{lifecycle: newTestLifecycle(), logger: getDefaultLogger()}
 	ctx := context.Background()
 	update := &Update{Variable: "x", Value: "1", TimeStamp: time.Now()}
 
@@ -61,7 +61,7 @@ func TestDeliverNotification_ClosedChannelDoesNotPanic(t *testing.T) {
 // Validates: R-NOT-006.
 func TestDeliverNotification_DeliversOnOpenChannel(t *testing.T) {
 	ch := make(chan *Update, 1)
-	conn := &Session{logger: getDefaultLogger()}
+	conn := &Session{lifecycle: newTestLifecycle(), logger: getDefaultLogger()}
 	ctx := context.Background()
 	update := &Update{Variable: "x", Value: "1", TimeStamp: time.Now()}
 
@@ -89,7 +89,7 @@ func TestDeliverNotification_DropsWhenChannelFull(t *testing.T) {
 		}
 	}()
 
-	conn := &Session{logger: getDefaultLogger()}
+	conn := &Session{lifecycle: newTestLifecycle(), logger: getDefaultLogger()}
 	ctx := context.Background()
 	update := &Update{Variable: "x", Value: "1", TimeStamp: time.Now()}
 
@@ -561,7 +561,7 @@ func TestNotification_StaleFlag_IgnoreMarksAllHandles(t *testing.T) {
 	sess.notifications.lock.Unlock()
 
 	// Trigger detection through the strategy dispatcher.
-	stale, reason := sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
+	stale, reason := sess.handleStaleDetection(context.Background(), ReturnCodeDeviceSymbolVersionInvalid)
 	if !stale {
 		t.Fatal("expected stale=true")
 	}
@@ -779,7 +779,7 @@ func TestSlowConsumer_ReportsOncePerInterval(t *testing.T) {
 	ch := make(chan *Update, 1)
 	ch <- &Update{Variable: "filler"}
 	logs := &testLogHandler{}
-	sess := &Session{logger: slog.New(logs)}
+	sess := &Session{lifecycle: newTestLifecycle(), logger: slog.New(logs)}
 	for range 50 {
 		sess.deliverNotification(context.Background(), ch, &Update{Variable: "x"}, 42, "x")
 	}

@@ -166,7 +166,7 @@ type Client struct {
 
 	// Internal cancellation for the worker goroutines. Independent of any
 	// caller context — Close cancels this to stop workers.
-	ctx       context.Context
+	ctx       context.Context //nolint:containedctx // the workers' lifetime
 	cancel    context.CancelFunc
 	waitGroup sync.WaitGroup
 
@@ -255,7 +255,7 @@ type clientConfig struct {
 	source         AMSAddress
 	requestTimeout time.Duration
 	logger         *slog.Logger
-	parent         context.Context // the Client's context is a child of it
+	parent         context.Context //nolint:containedctx // the Client's context is a child of it
 	invokeIDs      *atomic.Uint32
 }
 
@@ -804,14 +804,15 @@ func (c *Client) ReleaseHandle(ctx context.Context, handle uint32) error {
 }
 
 // send is the local-mode handshake primitive. NOT safe for concurrent use: it
-// consumes the shared systemResponse channel.
-func (c *Client) send(data []byte) ([]byte, error) {
+// consumes the shared systemResponse channel. Closing the Client cancels it too.
+func (c *Client) send(ctx context.Context, data []byte) ([]byte, error) {
 	c.tx.nextInvokeID()
 	sendCh := c.tx.sendChannel
 	sysCh := c.tx.systemResponse
 	dropped := c.dropped
-	ctx, cancel := context.WithTimeout(c.ctx, c.requestTimeout)
+	ctx, cancel := context.WithTimeout(ctx, c.requestTimeout)
 	defer cancel()
+	defer context.AfterFunc(c.ctx, cancel)() //nolint:contextcheck // a nil ctx from the caller
 	select {
 	case <-ctx.Done():
 		return nil, requestAborted(ctx.Err())
@@ -852,7 +853,7 @@ func (c *Client) sendRequest(ctx context.Context, command CommandID, data []byte
 
 // sendRequestTo is sendRequest addressed to an explicit AMS target — used to reach
 // another port on the same device (the system service) over this one connection.
-func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command CommandID, data []byte) ([]byte, error) {
+func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command CommandID, data []byte) ([]byte, error) { //nolint:contextcheck // a nil ctx from the caller
 	if c.tx.disconnected.Load() {
 		return nil, transportClosed()
 	}

@@ -47,7 +47,7 @@ func (s *taskStat) decodeCounters(b []byte) error {
 
 // loadSince returns the share of cycle time spent computing between snapshots; ok is false if
 // no cycle ran. Unknown cycle time (TC2) is measured; no CPU time (TC2.10) uses total, overstating.
-func (s *taskStat) loadSince(prev taskStat) (load float64, ok bool) {
+func (s *taskStat) loadSince(prev taskStat) (float64, bool) {
 	cycles := s.Cycles - prev.Cycles // unsigned subtraction survives one wrap
 	if cycles == 0 {
 		return 0, false

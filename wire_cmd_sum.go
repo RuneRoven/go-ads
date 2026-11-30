@@ -115,7 +115,8 @@ func (c *Client) SumRead(ctx context.Context, requests []SumReadRequest) ([]SumR
 }
 
 // encodeSumRead builds the N x 12 byte request and the Ex answer size.
-func encodeSumRead(requests []SumReadRequest) (writeData []byte, readLen uint32, err error) {
+func encodeSumRead(requests []SumReadRequest) ([]byte, uint32, error) {
+	var writeData []byte
 	n := len(requests)
 	writeData = make([]byte, n*12)
 	var totalReadLen uint64
@@ -176,7 +177,7 @@ func (c *Client) sumReadProbe(ctx context.Context, count uint32, readLen uint32,
 			if g == GroupSumupRead {
 				return c.parseSumReadPlainResponse(resp, requests)
 			}
-			return c.parseSumReadResponse(resp, int(count), requests)
+			return c.parseSumReadResponse(ctx, resp, int(count), requests)
 		}
 		if !isSumCommandUnsupportedError(err) {
 			return nil, coded(CodeRequestRefused, "SumRead", err)
@@ -200,7 +201,7 @@ func (c *Client) sumReadExec(ctx context.Context, group Group, count uint32, rea
 	if group == GroupSumupRead {
 		return c.parseSumReadPlainResponse(resp, requests)
 	}
-	return c.parseSumReadResponse(resp, int(count), requests)
+	return c.parseSumReadResponse(ctx, resp, int(count), requests)
 }
 
 // sumReadPlainLen is the 0xF080 answer size: N codes, then each item's
@@ -233,7 +234,7 @@ func (c *Client) parseSumReadPlainResponse(resp []byte, requests []SumReadReques
 
 // parseSumReadResponse parses [N × (error, length)][data] of 0xF083 and 0xF084. Beckhoff documents
 // a separate error array for 0xF083; TwinCAT 2 and 3 interleave it (PROTOCOL.md).
-func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequest) ([]SumReadResult, error) {
+func (c *Client) parseSumReadResponse(ctx context.Context, resp []byte, n int, requests []SumReadRequest) ([]SumReadResult, error) {
 	if len(resp) < n*8 {
 		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("SumRead answer is %d bytes, want at least %d", len(resp), n*8))
 	}
@@ -252,7 +253,7 @@ func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequ
 		if results[i].Error != ReturnCodeNoErrors {
 			remaining := uint32(len(resp) - dataOffset)
 			if lengths[i] > remaining {
-				logCode(context.Background(), c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "item_index", i, "declared_length", lengths[i], "bytes_remaining", remaining, "items_lost", n-i)
+				logCode(ctx, c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "item_index", i, "declared_length", lengths[i], "bytes_remaining", remaining, "items_lost", n-i)
 				for j := i; j < n; j++ {
 					results[j].Error = ReturnCodeDeviceInvalidSize
 				}
@@ -263,7 +264,7 @@ func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequ
 		}
 		// A successful read returns exactly requests[i].Length bytes; shorter shifts later offsets.
 		if lengths[i] < requests[i].Length {
-			logCode(context.Background(), c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "item_index", i, "declared_length", lengths[i], "requested_length", requests[i].Length)
+			logCode(ctx, c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "item_index", i, "declared_length", lengths[i], "requested_length", requests[i].Length)
 			for j := i; j < n; j++ {
 				results[j].Error = ReturnCodeDeviceInvalidSize
 			}
@@ -271,7 +272,7 @@ func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequ
 		}
 		// Oversize shifts later offsets even when the total fits; reject, the cascade marks the rest.
 		if lengths[i] > requests[i].Length {
-			logCode(context.Background(), c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "item_index", i, "declared_length", lengths[i], "requested_length", requests[i].Length)
+			logCode(ctx, c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "item_index", i, "declared_length", lengths[i], "requested_length", requests[i].Length)
 			for j := i; j < n; j++ {
 				results[j].Error = ReturnCodeDeviceInvalidSize
 			}
@@ -281,7 +282,7 @@ func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequ
 		remaining := uint32(len(resp) - dataOffset)
 		if lengths[i] > remaining {
 			// Offsets depend on all preceding lengths, so one truncated item makes later ones unrecoverable.
-			logCode(context.Background(), c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "items_lost", n-i, "declared_length", lengths[i], "bytes_remaining", remaining, "item_index", i)
+			logCode(ctx, c.logger, slog.LevelError, CodeReadSumResponseInvalid, nil, "items_lost", n-i, "declared_length", lengths[i], "bytes_remaining", remaining, "item_index", i)
 			for j := i; j < n; j++ {
 				results[j].Error = ReturnCodeDeviceInvalidSize
 			}

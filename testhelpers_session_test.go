@@ -1,5 +1,7 @@
 package ads
 
+import "context"
+
 // Production helpers only tests use; they drive the shell the way the tables do.
 
 // restoreSubscriptions starts a pass on a new connection and waits for it; out
@@ -10,7 +12,7 @@ func (sess *Session) restoreSubscriptions() error {
 			return err
 		}
 	}
-	return sess.postSettled(sess.startShell(), subsEvent{Kind: subsKindRestore, Gen: sess.subsGen.Add(1)})
+	return sess.postSettled(context.Background(), sess.startShell(), subsEvent{Kind: subsKindRestore, Gen: sess.subsGen.Add(1)})
 }
 
 // suspendSubscriptions parks the subscriptions for the next connection: what

@@ -284,7 +284,7 @@ func logRecordProblem(file string, level slog.Level, msg string, attrs map[strin
 }
 
 // recordSite is the function and file that wrote r.
-func recordSite(r slog.Record) (fn string, file string) {
+func recordSite(r slog.Record) (string, string) {
 	if r.PC == 0 {
 		return "", ""
 	}

@@ -69,19 +69,7 @@ linters:
     # Renames 250 exported ReturnCode* error values and 3 error types to the
     # ErrXxx / XxxError form: every caller that names one stops compiling.
     - errname
-    # Threads the caller's ctx into cleanup that must outlive it (log calls,
-    # deletes on Close, the reconnect): a cancelled call would leave handles
-    # registered on the PLC. 89 findings, nearly all of that kind.
-    - contextcheck
-    # The four contexts it finds bound goroutines their struct owns (a Client's
-    # workers, the session's connections); a done channel would say the same.
-    - containedctx
-    # Rewrites functions whose defers set the named error result; a missed one
-    # silently drops the error a deferred cleanup records.
-    - nonamedreturns
-    # Splitting the 23 functions over the limit (readFrames, Connect's steps,
-    # the soak tests) is the restructure's job; doing it here risks behaviour
-    # changes in the hottest paths without the tests that pin them.
+    # Splitting the functions over the limit is the next step.
     - gocognit
     - nestif
 
@@ -91,6 +79,9 @@ linters:
       - common-false-positives
     rules:
       - linters: [errcheck, forbidigo, wrapcheck]
+        path: _test\.go$
+      # Tests call Close and helpers without a ctx on purpose.
+      - linters: [contextcheck]
         path: _test\.go$
       # The engine has no catalog; ads codes its errors where it calls it.
       - linters: [wrapcheck]

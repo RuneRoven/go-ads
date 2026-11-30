@@ -362,13 +362,13 @@ func encodeUTF16LE(s string) []byte {
 func testWriteRoundTrip(t *testing.T, dataType string, length uint32, value string) {
 	t.Helper()
 	sym := &symbol{DataType: dataType, Length: length}
-	data, err := sym.writeToNode(value, nil)
+	data, err := sym.writeToNode(context.Background(), value, nil)
 	if err != nil {
 		t.Fatalf("writeToNode(%q, %q) error: %v", dataType, value, err)
 	}
 
 	sym2 := &symbol{DataType: dataType, Length: length}
-	parsed, err := sym2.parse(data, 0, nil)
+	parsed, err := sym2.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("parse(%q) error: %v", dataType, err)
 	}
@@ -585,4 +585,10 @@ func (b *syncBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
+}
+
+// newTestLifecycle stands in for the lifecycle NewSession sets, for a test's
+// Session literal; its goroutines log under the context it carries.
+func newTestLifecycle() *sessionLifecycle {
+	return &sessionLifecycle{ctx: context.Background()}
 }

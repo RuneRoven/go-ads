@@ -86,7 +86,7 @@ func TestGetSymbolInfoByName_TC211NulCountedInName(t *testing.T) {
 
 func TestParseUploadSymbolInfoSymbols_TC211NulCountedInName(t *testing.T) {
 	data := append(mustHex(t, tc211StructMemberReply), mustHex(t, tc211ArrayElementReply)...)
-	syms, err := parseUploadSymbolInfoSymbols(data, nil, nil)
+	syms, err := parseUploadSymbolInfoSymbols(context.Background(), data, nil, nil)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}

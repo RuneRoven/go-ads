@@ -2,6 +2,7 @@ package ads
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -21,7 +22,7 @@ func TestParse_RejectsOversizedSymbolLength(t *testing.T) {
 		DataType: "INT",
 		Length:   0xFFFFFFFF, // wildly oversized
 	}
-	_, err := sym.parse(data, 0, nil)
+	_, err := sym.parse(context.Background(), data, 0, nil)
 	if err == nil {
 		t.Fatalf("expected error for oversized symbol.Length, got nil")
 	}
@@ -39,7 +40,7 @@ func TestParse_HappyPath_INT(t *testing.T) {
 		DataType: "INT",
 		Length:   2,
 	}
-	got, err := sym.parse(data, 0, nil)
+	got, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -59,7 +60,7 @@ func TestParse_BackToBackChangesAreNotDropped(t *testing.T) {
 	}
 	for _, want := range []uint32{1, 100002, 7} {
 		data := binary.LittleEndian.AppendUint32(nil, want)
-		got, err := sym.parse(data, 0, nil)
+		got, err := sym.parse(context.Background(), data, 0, nil)
 		if err != nil {
 			t.Fatalf("parse %d: %v", want, err)
 		}
@@ -81,7 +82,7 @@ func TestWriteToNode_STRING_RejectsZeroLength(t *testing.T) {
 		DataType: "STRING",
 		Length:   0,
 	}
-	_, err := sym.writeToNode("hello", nil)
+	_, err := sym.writeToNode(context.Background(), "hello", nil)
 	if err == nil {
 		t.Fatalf("expected error for STRING with Length=0, got nil")
 	}
@@ -98,7 +99,7 @@ func TestWriteToNode_WSTRING_RejectsTooShort(t *testing.T) {
 			DataType: "WSTRING",
 			Length:   length,
 		}
-		_, err := sym.writeToNode("hi", nil)
+		_, err := sym.writeToNode(context.Background(), "hi", nil)
 		if err == nil {
 			t.Errorf("expected error for WSTRING with Length=%d, got nil", length)
 		}
@@ -114,7 +115,7 @@ func TestWriteToNode_FallsBackToInferredType(t *testing.T) {
 		DataType: "MyEnum16", // unknown user type, 2-byte enum
 		Length:   2,
 	}
-	got, err := sym.writeToNode("42", nil)
+	got, err := sym.writeToNode(context.Background(), "42", nil)
 	if err != nil {
 		t.Fatalf("expected inference fallback to succeed for 2-byte type, got error: %v", err)
 	}
@@ -137,7 +138,7 @@ func TestWriteToNode_Refuses4And8ByteInferenceWithoutDatatypes(t *testing.T) {
 			DataType: "MyUnknownType",
 			Length:   size,
 		}
-		_, err := sym.writeToNode("42", nil)
+		_, err := sym.writeToNode(context.Background(), "42", nil)
 		if err == nil {
 			t.Errorf("size=%d: expected error refusing inference (REAL/LREAL ambiguity), got nil", size)
 		}
@@ -153,7 +154,7 @@ func TestWriteToNode_RejectsUnknownTypeWithUninferableSize(t *testing.T) {
 		DataType: "MyWeirdType",
 		Length:   3, // not 1/2/4/8
 	}
-	_, err := sym.writeToNode("42", nil)
+	_, err := sym.writeToNode(context.Background(), "42", nil)
 	if err == nil {
 		t.Fatalf("expected error for size=3 unknown type, got nil")
 	}
@@ -167,7 +168,7 @@ func TestWriteToNode_STRING_HappyPath(t *testing.T) {
 		DataType: "STRING",
 		Length:   10,
 	}
-	got, err := sym.writeToNode("hello world", nil)
+	got, err := sym.writeToNode(context.Background(), "hello world", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -213,7 +214,7 @@ func TestSymbolParseBasicTypes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sym := &symbol{DataType: tt.dataType, Length: tt.length}
-			got, err := sym.parse(tt.data, 0, nil)
+			got, err := sym.parse(context.Background(), tt.data, 0, nil)
 			requireNoError(t, err)
 			assertEqual(t, got, tt.want)
 		})
@@ -223,7 +224,7 @@ func TestSymbolParseBasicTypes(t *testing.T) {
 // Validates: R-PARSE-007.
 func TestSymbolParseLREAL(t *testing.T) {
 	sym := &symbol{DataType: "LREAL", Length: 8}
-	val, err := sym.parse(leF64(3.141592653589793), 0, nil)
+	val, err := sym.parse(context.Background(), leF64(3.141592653589793), 0, nil)
 	requireNoError(t, err)
 	f, _ := strconv.ParseFloat(val, 64)
 	assertFloatApprox(t, f, 3.141592653589793, toleranceFloat64)
@@ -234,7 +235,7 @@ func TestSymbolParseUnknownType(t *testing.T) {
 	// Use size 3 which doesn't match any standard integer size,
 	// so inferBaseType won't resolve it
 	sym := &symbol{DataType: "UNKNOWN_TYPE", Length: 3}
-	_, err := sym.parse([]byte{0, 0, 0}, 0, nil)
+	_, err := sym.parse(context.Background(), []byte{0, 0, 0}, 0, nil)
 	if err == nil {
 		t.Error("expected error for unknown data type")
 	}
@@ -251,7 +252,7 @@ func TestSymbolParseArrayWithoutDatatypeTable(t *testing.T) {
 		BaseType: ADSTInt32, // element type, not the aggregate
 		Length:   40,        // 10 * 4
 	}
-	_, err := sym.parse(make([]byte, 40), 0, nil)
+	_, err := sym.parse(context.Background(), make([]byte, 40), 0, nil)
 	if err == nil {
 		t.Fatal("expected an error for an array with no datatype table")
 	}
@@ -274,7 +275,7 @@ func TestSymbolParseAliasScalarStillResolves(t *testing.T) {
 		BaseType: ADSTInt32,
 		Length:   4,
 	}
-	got, err := sym.parse([]byte{0x07, 0x00, 0x00, 0x00}, 0, nil)
+	got, err := sym.parse(context.Background(), []byte{0x07, 0x00, 0x00, 0x00}, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -350,7 +351,7 @@ func TestWriteToNodeRoundTrip(t *testing.T) {
 func TestWriteToNodeRoundTripFloat(t *testing.T) {
 	t.Run("REAL/3.14", func(t *testing.T) {
 		sym := &symbol{DataType: "REAL", Length: 4}
-		data, err := sym.writeToNode("3.14", nil)
+		data, err := sym.writeToNode(context.Background(), "3.14", nil)
 		requireNoError(t, err)
 		bits := binary.LittleEndian.Uint32(data)
 		f := math.Float32frombits(bits)
@@ -359,7 +360,7 @@ func TestWriteToNodeRoundTripFloat(t *testing.T) {
 
 	t.Run("LREAL/pi", func(t *testing.T) {
 		sym := &symbol{DataType: "LREAL", Length: 8}
-		data, err := sym.writeToNode("3.141592653589793", nil)
+		data, err := sym.writeToNode(context.Background(), "3.141592653589793", nil)
 		requireNoError(t, err)
 		bits := binary.LittleEndian.Uint64(data)
 		f := math.Float64frombits(bits)
@@ -394,7 +395,7 @@ func TestWriteToNodeStruct(t *testing.T) {
 		},
 	}
 
-	data, err := parent.writeToNode(`{"field1":"42","field2":"100"}`, nil)
+	data, err := parent.writeToNode(context.Background(), `{"field1":"42","field2":"100"}`, nil)
 	if err != nil {
 		t.Fatalf("struct writeToNode error: %v", err)
 	}
@@ -431,7 +432,7 @@ func TestWriteToNodeStructPartialFields(t *testing.T) {
 	}
 
 	// Writing only "x" would overwrite "y" on the PLC with 0, so it is refused.
-	data, err := parent.writeToNode(`{"x":"7"}`, nil)
+	data, err := parent.writeToNode(context.Background(), `{"x":"7"}`, nil)
 	if err == nil {
 		t.Fatalf("partial struct write = % x, want an error naming the missing member", data)
 	}
@@ -449,11 +450,11 @@ func TestWriteToNodeArrayRoundTripsReadJSON(t *testing.T) {
 		Children: map[string]*symbol{"[0]": e0, "[1]": e1},
 	}
 	want := []byte{7, 0, 0, 0, 9, 0, 0, 0}
-	read, err := arr.parse(want, 0, nil)
+	read, err := arr.parse(context.Background(), want, 0, nil)
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	got, err := arr.writeToNode(read, nil)
+	got, err := arr.writeToNode(context.Background(), read, nil)
 	if err != nil {
 		t.Fatalf("writeToNode(%s): %v", read, err)
 	}
@@ -468,7 +469,7 @@ func TestWriteToNodeAliasResolution(t *testing.T) {
 		"MyInt": {DataType: "INT"},
 	}
 	sym := &symbol{DataType: "MyInt", Length: 2}
-	data, err := sym.writeToNode("123", datatypes)
+	data, err := sym.writeToNode(context.Background(), "123", datatypes)
 	if err != nil {
 		t.Fatalf("alias writeToNode error: %v", err)
 	}
@@ -484,7 +485,7 @@ func TestWriteToNodeAliasResolution(t *testing.T) {
 // Validates: NO-SPEC.
 func TestWriteToNodeAliasWithoutDatatypes(t *testing.T) {
 	sym := &symbol{DataType: "MyCustomType", Length: 3}
-	_, err := sym.writeToNode("42", nil)
+	_, err := sym.writeToNode(context.Background(), "42", nil)
 	if err == nil {
 		t.Error("expected error for alias without datatypes (uninferable size)")
 	}
@@ -493,7 +494,7 @@ func TestWriteToNodeAliasWithoutDatatypes(t *testing.T) {
 // Validates: NO-SPEC.
 func TestWriteToNodeUnknownType(t *testing.T) {
 	sym := &symbol{DataType: "UNKNOWN_XYZ", Length: 3}
-	_, err := sym.writeToNode("42", map[string]SymbolUploadDataType{})
+	_, err := sym.writeToNode(context.Background(), "42", map[string]SymbolUploadDataType{})
 	if err == nil {
 		t.Error("expected error for unknown type (uninferable size)")
 	}
@@ -526,7 +527,7 @@ func TestSymbolParseDataTooShort(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sym := &symbol{DataType: tt.dataType, Length: tt.length}
-			_, err := sym.parse(tt.data, 0, nil)
+			_, err := sym.parse(context.Background(), tt.data, 0, nil)
 			if err == nil {
 				t.Errorf("expected error for %s with %d bytes", tt.dataType, len(tt.data))
 			}
@@ -538,7 +539,7 @@ func TestSymbolParseDataTooShort(t *testing.T) {
 func TestSymbolParseSizeWrong(t *testing.T) {
 	// BOOL with 2 bytes should fail (size mismatch)
 	sym := &symbol{DataType: "BOOL", Length: 2}
-	_, err := sym.parse([]byte{1, 0}, 0, nil)
+	_, err := sym.parse(context.Background(), []byte{1, 0}, 0, nil)
 	if err == nil {
 		t.Error("expected error for BOOL with wrong size")
 	}
@@ -552,7 +553,7 @@ func TestSymbolParseAliasResolution(t *testing.T) {
 	sym := &symbol{DataType: "MyAlias", Length: 2}
 	data := make([]byte, 2)
 	binary.LittleEndian.PutUint16(data, uint16(42))
-	val, err := sym.parse(data, 0, datatypes)
+	val, err := sym.parse(context.Background(), data, 0, datatypes)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -592,7 +593,7 @@ func TestWriteToNodeInvalidValues(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sym := &symbol{DataType: tt.dataType, Length: tt.length}
-			_, err := sym.writeToNode(tt.value, nil)
+			_, err := sym.writeToNode(context.Background(), tt.value, nil)
 			if err == nil {
 				t.Errorf("expected error for %s with value %q", tt.dataType, tt.value)
 			}
@@ -608,7 +609,7 @@ func TestWriteToNodeStructInvalidJSON(t *testing.T) {
 			"x": {Name: "x", FullName: "s.x", DataType: "BYTE", Length: 1, Offset: 0},
 		},
 	}
-	_, err := parent.writeToNode("not json", nil)
+	_, err := parent.writeToNode(context.Background(), "not json", nil)
 	if err == nil {
 		t.Error("expected error for invalid JSON in struct write")
 	}
@@ -621,7 +622,7 @@ func TestSymbolParseSTRING_NoNullTerminator(t *testing.T) {
 	// STRING buffer full with no null byte — should return entire buffer
 	sym := &symbol{DataType: "STRING", Length: 5}
 	data := []byte("Hello") // no null
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -635,7 +636,7 @@ func TestSymbolParseSTRING_Empty(t *testing.T) {
 	// Null byte at start — empty string
 	sym := &symbol{DataType: "STRING", Length: 10}
 	data := make([]byte, 10) // all zeros
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -649,7 +650,7 @@ func TestSymbolParseSTRING_TrailingGarbage(t *testing.T) {
 	// Null byte in middle, garbage after — should stop at null
 	sym := &symbol{DataType: "STRING", Length: 10}
 	data := []byte("Hi\x00GARBAGE")
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -661,7 +662,7 @@ func TestSymbolParseSTRING_TrailingGarbage(t *testing.T) {
 // Validates: R-PARSE-003.
 func TestWriteToNodeSTRING_PadsWithZeros(t *testing.T) {
 	sym := &symbol{DataType: "STRING", Length: 10}
-	data, err := sym.writeToNode("Hi", nil)
+	data, err := sym.writeToNode(context.Background(), "Hi", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -683,7 +684,7 @@ func TestWriteToNodeSTRING_PadsWithZeros(t *testing.T) {
 func TestWriteToNodeSTRING_ExactLength(t *testing.T) {
 	// STRING(5) → Length=6 (5 chars + null). Writing exactly 5 chars should fit.
 	sym := &symbol{DataType: "STRING", Length: 6}
-	data, err := sym.writeToNode("Hello", nil)
+	data, err := sym.writeToNode(context.Background(), "Hello", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -699,7 +700,7 @@ func TestWriteToNodeSTRING_ExactLength(t *testing.T) {
 func TestWriteToNodeSTRING_Overflow(t *testing.T) {
 	// STRING(3) → Length=4 (3 chars + null). "Hello" truncated to 3 chars + null.
 	sym := &symbol{DataType: "STRING", Length: 4}
-	data, err := sym.writeToNode("Hello", nil)
+	data, err := sym.writeToNode(context.Background(), "Hello", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -719,7 +720,7 @@ func TestSymbolParseSTRING_SpecialChars(t *testing.T) {
 	sym := &symbol{DataType: "STRING", Length: 20}
 	data := make([]byte, 20)
 	copy(data, "a/b\\c\t\n\x00")
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -762,7 +763,7 @@ func TestSymbolParseFloatSpecial(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sym := &symbol{DataType: tt.dataType, Length: tt.length}
-			val, err := sym.parse(tt.data, 0, nil)
+			val, err := sym.parse(context.Background(), tt.data, 0, nil)
 			requireNoError(t, err)
 			if tt.check != nil {
 				tt.check(t, val)
@@ -777,7 +778,7 @@ func TestSymbolParseFloatSpecial(t *testing.T) {
 func TestWriteToNodeFloatSpecial(t *testing.T) {
 	t.Run("REAL/NaN", func(t *testing.T) {
 		sym := &symbol{DataType: "REAL", Length: 4}
-		data, err := sym.writeToNode("NaN", nil)
+		data, err := sym.writeToNode(context.Background(), "NaN", nil)
 		requireNoError(t, err)
 		f := math.Float32frombits(binary.LittleEndian.Uint32(data))
 		if !math.IsNaN(float64(f)) {
@@ -787,7 +788,7 @@ func TestWriteToNodeFloatSpecial(t *testing.T) {
 
 	t.Run("REAL/+Inf", func(t *testing.T) {
 		sym := &symbol{DataType: "REAL", Length: 4}
-		data, err := sym.writeToNode("+Inf", nil)
+		data, err := sym.writeToNode(context.Background(), "+Inf", nil)
 		requireNoError(t, err)
 		f := math.Float32frombits(binary.LittleEndian.Uint32(data))
 		if !math.IsInf(float64(f), 1) {
@@ -797,7 +798,7 @@ func TestWriteToNodeFloatSpecial(t *testing.T) {
 
 	t.Run("LREAL/NaN", func(t *testing.T) {
 		sym := &symbol{DataType: "LREAL", Length: 8}
-		data, err := sym.writeToNode("NaN", nil)
+		data, err := sym.writeToNode(context.Background(), "NaN", nil)
 		requireNoError(t, err)
 		f := math.Float64frombits(binary.LittleEndian.Uint64(data))
 		if !math.IsNaN(f) {
@@ -834,7 +835,7 @@ func TestSymbolParseTemporalTypes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sym := &symbol{DataType: tt.dataType, Length: tt.length}
-			got, err := sym.parse(tt.data, 0, nil)
+			got, err := sym.parse(context.Background(), tt.data, 0, nil)
 			requireNoError(t, err)
 			assertEqual(t, got, tt.want)
 		})
@@ -874,10 +875,10 @@ func TestWriteToNodeTemporalAliases(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sym := &symbol{DataType: tt.dataType, Length: tt.length}
-			data, err := sym.writeToNode(tt.value, nil)
+			data, err := sym.writeToNode(context.Background(), tt.value, nil)
 			requireNoError(t, err)
 			sym2 := &symbol{DataType: tt.dataType, Length: tt.length}
-			val, err := sym2.parse(data, 0, nil)
+			val, err := sym2.parse(context.Background(), data, 0, nil)
 			requireNoError(t, err)
 			assertEqual(t, val, tt.value)
 		})
@@ -919,7 +920,7 @@ func TestParseNestedStructThreeLevels(t *testing.T) {
 	data[3] = 0 // padding
 	data[4] = 1
 
-	_, err := outer.parse(data, 0, nil)
+	_, err := outer.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("parse error: %v", err)
 	}
@@ -950,7 +951,7 @@ func TestWriteToNodeNestedStruct(t *testing.T) {
 		Children: map[string]*symbol{"inner": inner, "flag": outerField},
 	}
 
-	data, err := parent.writeToNode(`{"inner":{"val":"99"},"flag":"true"}`, nil)
+	data, err := parent.writeToNode(context.Background(), `{"inner":{"val":"99"},"flag":"true"}`, nil)
 	if err != nil {
 		t.Fatalf("error: %v", err)
 	}
@@ -978,7 +979,7 @@ func TestParseWSTRING_ASCII(t *testing.T) {
 	padded := make([]byte, 20)
 	copy(padded, raw)
 	sym := &symbol{DataType: "WSTRING", Length: 20}
-	val, err := sym.parse(padded, 0, nil)
+	val, err := sym.parse(context.Background(), padded, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -995,7 +996,7 @@ func TestParseWSTRING_Unicode(t *testing.T) {
 	padded := make([]byte, 20)
 	copy(padded, raw)
 	sym := &symbol{DataType: "WSTRING", Length: 20}
-	val, err := sym.parse(padded, 0, nil)
+	val, err := sym.parse(context.Background(), padded, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1017,7 +1018,7 @@ func TestParseWSTRING_NullTerminated(t *testing.T) {
 	data[6] = 0xFF
 	data[7] = 0xFF
 	sym := &symbol{DataType: "WSTRING", Length: 20}
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1032,7 +1033,7 @@ func TestParseWSTRING_NoNullTerminator(t *testing.T) {
 	text := "ABCDE"
 	raw := encodeUTF16LE(text)
 	sym := &symbol{DataType: "WSTRING", Length: uint32(len(raw))}
-	val, err := sym.parse(raw, 0, nil)
+	val, err := sym.parse(context.Background(), raw, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1046,7 +1047,7 @@ func TestParseWSTRING_Empty(t *testing.T) {
 	// Just null terminator
 	data := make([]byte, 10)
 	sym := &symbol{DataType: "WSTRING", Length: 10}
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1067,7 +1068,7 @@ func TestParseWSTRING_SurrogatePair(t *testing.T) {
 	padded := make([]byte, 10)
 	copy(padded, raw)
 	sym := &symbol{DataType: "WSTRING", Length: 10}
-	val, err := sym.parse(padded, 0, nil)
+	val, err := sym.parse(context.Background(), padded, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1079,7 +1080,7 @@ func TestParseWSTRING_SurrogatePair(t *testing.T) {
 // Validates: R-PARSE-004 / R-PARSE-007.
 func TestWriteWSTRING_ASCII(t *testing.T) {
 	sym := &symbol{DataType: "WSTRING", Length: 20}
-	data, err := sym.writeToNode("Hello", nil)
+	data, err := sym.writeToNode(context.Background(), "Hello", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1105,7 +1106,7 @@ func TestWriteWSTRING_ASCII(t *testing.T) {
 func TestWriteWSTRING_Unicode(t *testing.T) {
 	sym := &symbol{DataType: "WSTRING", Length: 20}
 	text := "日本語"
-	data, err := sym.writeToNode(text, nil)
+	data, err := sym.writeToNode(context.Background(), text, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1121,7 +1122,7 @@ func TestWriteWSTRING_Unicode(t *testing.T) {
 func TestWriteWSTRING_Truncation(t *testing.T) {
 	// Length 6 = room for 2 chars + null terminator (each 2 bytes)
 	sym := &symbol{DataType: "WSTRING", Length: 6}
-	data, err := sym.writeToNode("ABCDE", nil)
+	data, err := sym.writeToNode(context.Background(), "ABCDE", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1147,11 +1148,11 @@ func TestWriteWSTRING_RoundTrip(t *testing.T) {
 	for _, text := range texts {
 		t.Run(text, func(t *testing.T) {
 			sym := &symbol{DataType: "WSTRING", Length: 40}
-			data, err := sym.writeToNode(text, nil)
+			data, err := sym.writeToNode(context.Background(), text, nil)
 			if err != nil {
 				t.Fatalf("write error: %v", err)
 			}
-			val, err := sym.parse(data, 0, nil)
+			val, err := sym.parse(context.Background(), data, 0, nil)
 			if err != nil {
 				t.Fatalf("parse error: %v", err)
 			}
@@ -1172,7 +1173,7 @@ func TestParseBitSymbol_True(t *testing.T) {
 	// Real bit symbol: DataType=BOOL, BitValue flag set
 	sym := &symbol{DataType: "BOOL", Length: 1, Flags: SymbolFlagBitValue}
 	data := []byte{0x01}
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1185,7 +1186,7 @@ func TestParseBitSymbol_True(t *testing.T) {
 func TestParseBitSymbol_False(t *testing.T) {
 	sym := &symbol{DataType: "BOOL", Length: 1, Flags: SymbolFlagBitValue}
 	data := []byte{0x00}
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1197,7 +1198,7 @@ func TestParseBitSymbol_False(t *testing.T) {
 // Validates: R-PARSE-007.
 func TestWriteBitSymbol_True(t *testing.T) {
 	sym := &symbol{DataType: "BOOL", Length: 1, Flags: SymbolFlagBitValue}
-	data, err := sym.writeToNode("true", nil)
+	data, err := sym.writeToNode(context.Background(), "true", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1209,7 +1210,7 @@ func TestWriteBitSymbol_True(t *testing.T) {
 // Validates: R-PARSE-007.
 func TestWriteBitSymbol_False(t *testing.T) {
 	sym := &symbol{DataType: "BOOL", Length: 1, Flags: SymbolFlagBitValue}
-	data, err := sym.writeToNode("false", nil)
+	data, err := sym.writeToNode(context.Background(), "false", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1225,7 +1226,7 @@ func TestBitValueFlag_DoesNotOverrideUDINT(t *testing.T) {
 	sym := &symbol{DataType: "UDINT", Length: 4, Flags: SymbolFlagBitValue}
 	data := make([]byte, 4)
 	binary.LittleEndian.PutUint32(data, 12345)
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1239,7 +1240,7 @@ func TestBitValueFlag_DoesNotOverrideLREAL(t *testing.T) {
 	sym := &symbol{DataType: "LREAL", Length: 8, Flags: SymbolFlagBitValue}
 	data := make([]byte, 8)
 	binary.LittleEndian.PutUint64(data, math.Float64bits(3.14))
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -1326,7 +1327,7 @@ func TestParseWithBaseType_REAL(t *testing.T) {
 	data := make([]byte, 4)
 	binary.LittleEndian.PutUint32(data, math.Float32bits(3.14))
 
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("parse failed: %v", err)
 	}
@@ -1349,7 +1350,7 @@ func TestParseWithBaseType_UDINT(t *testing.T) {
 	data := make([]byte, 4)
 	binary.LittleEndian.PutUint32(data, 3000000000) // > INT32_MAX
 
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("parse failed: %v", err)
 	}
@@ -1370,7 +1371,7 @@ func TestParseWithBaseType_FallbackToInfer(t *testing.T) {
 	}
 	data := []byte{0x39, 0x05} // 1337 as INT16
 
-	val, err := sym.parse(data, 0, nil)
+	val, err := sym.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("parse failed: %v", err)
 	}
@@ -1408,7 +1409,7 @@ func TestWSTRINGSurrogatePairTruncation(t *testing.T) {
 		DataType: "WSTRING",
 		Length:   6, // 2 chars + 2-byte null = 4+2
 	}
-	data, err := sym.writeToNode(value, nil)
+	data, err := sym.writeToNode(context.Background(), value, nil)
 	if err != nil {
 		t.Fatalf("writeToNode error: %v", err)
 	}
@@ -1444,7 +1445,7 @@ func TestWriteToNode_ChildOffsetOverflow(t *testing.T) {
 		Length:   10,
 		Children: map[string]*symbol{"Field": child},
 	}
-	_, err := parent.writeToNode(`{"Field": "42"}`, nil)
+	_, err := parent.writeToNode(context.Background(), `{"Field": "42"}`, nil)
 	if err == nil {
 		t.Fatal("expected error for child Offset+Length overflow, got nil")
 	}
@@ -1469,7 +1470,7 @@ func TestWriteToNode_UsesTheADSTBaseTypeBeforeGuessing(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			sym := &symbol{Name: "x", DataType: "T_Alias", BaseType: tc.baseType, Length: tc.length}
-			got, err := sym.writeToNode(tc.value, nil)
+			got, err := sym.writeToNode(context.Background(), tc.value, nil)
 			if tc.wantErr {
 				if err == nil {
 					t.Errorf("writeToNode(%q) = % x, want an error", tc.value, got)
@@ -1496,7 +1497,7 @@ func TestWriteToNodeStructUnknownMember(t *testing.T) {
 		Children: map[string]*symbol{"x": child1, "y": child2},
 	}
 
-	data, err := parent.writeToNode(`{"x":"7","y":"1","extra":3}`, nil)
+	data, err := parent.writeToNode(context.Background(), `{"x":"7","y":"1","extra":3}`, nil)
 	if err == nil {
 		t.Fatalf("write with an unknown member = % x, want an error", data)
 	}

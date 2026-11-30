@@ -60,7 +60,9 @@ func linkLossSession(t *testing.T, p *tcpProxy, target AMSAddress) *Session {
 	return sess
 }
 
-func linkLossTarget(t *testing.T) (host string, target AMSAddress) {
+func linkLossTarget(t *testing.T) (string, AMSAddress) {
+	var host string
+	var target AMSAddress
 	t.Helper()
 	host = getEnvOrDefault("ADS_PLC_IP", "192.168.3.70")
 	targetAMS := getEnvOrDefault("ADS_TARGET_AMS", "5.3.69.134.1.1")
