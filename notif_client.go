@@ -87,7 +87,6 @@ func (c *Client) AddDeviceNotification(
 		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifAddRefused, notificationResponse.Error)
 		return 0, newError(CodeNotifAddRefused, "AddDeviceNotification", notificationResponse.Error)
 	}
-	c.logger.Log(context.Background(), LevelTrace, "added notification handler", "handle", notificationResponse.Handle)
 	return notificationResponse.Handle, nil
 }
 
@@ -279,7 +278,6 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 	}
 	sess.cache.lock.Unlock()
 
-	sess.logger.Log(context.Background(), LevelTrace, "update received", "update", value)
 	updateStruct := &Update{
 		Variable:  fullName,
 		Value:     value,
@@ -306,7 +304,6 @@ func (sess *Session) deliverNotification(ctx context.Context, ch chan<- *Update,
 	select {
 	case <-ctx.Done():
 	case ch <- update:
-		sess.logger.Debug("Successfully delivered notification", "handle", handle)
 	default:
 		if ok, held := sess.gate.every("consumerDrop", orphanReportInterval, time.Now()); ok {
 			logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifConsumerSlow, nil,
@@ -707,7 +704,7 @@ func (sess *Session) consumeHeartbeat(handle uint32, content []byte) bool {
 		// Record before acting, or every later beat re-detects the change: under
 		// SymbolVersionIgnore, a markAllHandlesStale and a callback goroutine per interval.
 		if known, changed := sess.symbolVersionSeen(content[0]); changed {
-			sess.logger.Info("symbol version changed (seen on the heartbeat)", "old", known, "new", content[0])
+			logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolVersionChanged, nil, "via", "heartbeat", "old", known, "new", content[0])
 			sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
 		}
 	}

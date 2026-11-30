@@ -385,8 +385,7 @@ func (sess *Session) applyDiscoveredIdentity(id RemoteIdentity) error {
 		// override it.
 		sess.target.Port = id.RuntimePort()
 	}
-	sess.logger.Info("discovered target AMS address",
-		"host", sess.ip,
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeTargetDiscovered, nil, "host", sess.ip,
 		"netID", sess.target.NetIDString(),
 		"port", sess.target.Port,
 		"hostName", id.HostName,
@@ -407,9 +406,8 @@ func (sess *Session) verifyTarget(ctx context.Context) error {
 	if err != nil {
 		// Info, not Debug: the operator needs to know the guard did not run.
 		// Silence here would read as "verified" at default log level.
-		sess.logger.Info("target NetID not verified — device did not answer the identify service (UDP firewalled?); continuing",
-			"host", sess.ip, "router_port", sess.effectiveRouterPort(),
-			"target", sess.target.NetIDString(), "error", err)
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeTargetUnverified, err, "host", sess.ip, "router_port", sess.effectiveRouterPort(),
+			"target", sess.target.NetIDString())
 		return nil
 	}
 	return sess.applyTargetCheck(id)
@@ -456,7 +454,6 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	}
 
 	var err error
-	sess.logger.Debug("dialing", "ip", sess.ip, "port", sess.port)
 	if local {
 		// Keep a caller-supplied NetID: a usermode runtime on this host has its own
 		// NetID behind the local router, distinct from the system's 127.0.0.1.1.1.
@@ -484,8 +481,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	// so cable unplugs trigger reconnect; TCP-level, so slow notification data is unaffected.
 	configureKeepAlive(tcpConn)
 	// Log TCP socket (transport-level only — ADS route validation happens on first ADS command)
-	sess.logger.Info("TCP socket established (ADS route not yet verified)",
-		"local", tcpConn.LocalAddr().String(),
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeTCPConnected, nil, "local", tcpConn.LocalAddr().String(),
 		"remote", tcpConn.RemoteAddr().String())
 
 	// Auto-derive source AMS NetID from local IP if source NetID is all zeros.
@@ -507,8 +503,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 				}
 			}
 			sess.source.NetID = [6]byte{ip[0], ip[1], ip[2], ip[3], 1, 1}
-			sess.logger.Info("auto-derived source AMS NetID from local IP",
-				"netid", sess.source.NetIDString())
+			logCode(ctx, sess.logger, slog.LevelInfo, CodeSourceNetIDDerived, nil, "netid", sess.source.NetIDString())
 		}
 
 		// NAT/Docker detection: compare TCP and UDP source IPs
@@ -536,8 +531,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	// Log container detection — auto-derived NetID works in containers because
 	// the PLC stores the UDP source IP (post-NAT) for routes, not the computerName tag.
 	if sess.callbackIP == "" && isRunningInContainer() {
-		sess.logger.Info("container detected — auto-derived NetID will be used for route registration",
-			"netidIP", fmt.Sprintf("%d.%d.%d.%d", sourceIP[0], sourceIP[1], sourceIP[2], sourceIP[3]))
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeSourceContainerNetID, nil, "netidIP", fmt.Sprintf("%d.%d.%d.%d", sourceIP[0], sourceIP[1], sourceIP[2], sourceIP[3]))
 	}
 
 	// Log ADS-level addressing (what matters for AMS routing, may differ from TCP)
@@ -545,12 +539,10 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	if routeHostIP == "" {
 		routeHostIP = fmt.Sprintf("%d.%d.%d.%d (from NetID, PLC will use UDP source IP)", sourceIP[0], sourceIP[1], sourceIP[2], sourceIP[3])
 	}
-	sess.logger.Info("ADS addressing",
-		"sourceNetID", sourceAddr.NetIDString(),
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSessionAddressing, nil, "sourceNetID", sourceAddr.NetIDString(),
 		"routeHostIP", routeHostIP,
 		"target", sess.target.String())
 
-	sess.logger.Log(context.Background(), LevelTrace, "connected")
 	sess.publishWiredClient(tcpConn)
 	// For a device known to answer on a connection it opens, bind before probing: otherwise every
 	// session pays the probe timeout and activation budget (~18s vs ~18ms) and registers needlessly.
@@ -560,7 +552,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 			// owning 48898); it must not be swallowed.
 			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "host", sess.ip)
 		} else {
-			sess.logger.Info("device is known to answer on its own connection; listening before probing", "host", sess.ip)
+			logCode(ctx, sess.logger, slog.LevelInfo, CodeRoutePeerListenFirst, nil, "host", sess.ip)
 		}
 	}
 	if local {
@@ -597,7 +589,7 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 			if registered {
 				// The PLC may reset connections from a NetID it did not know: a fresh one, then wait.
 				sess.lifecycle.reconnectAttempts.Add(1)
-				sess.logger.Info("route registered; reconnecting before waiting for it to be served")
+				sess.logger.Debug("route registered; reconnecting before waiting for it to be served")
 				return &routeRedial{Phase: routePhaseActivate, Since: time.Now(), Free: true, Err: errRouteRegistered}
 			}
 		}
@@ -713,8 +705,7 @@ func (sess *Session) awaitRouterAwake(ctx context.Context) error {
 		cancel()
 		if err == nil {
 			if attempt > 1 {
-				sess.logger.Info("the PLC's AMS router is answering again",
-					"waited", time.Since(deadline.Add(-routerDeafGrace)).Round(time.Second))
+				logCode(ctx, sess.logger, slog.LevelInfo, CodeRouterAnsweringAgain, nil, "waited", time.Since(deadline.Add(-routerDeafGrace)).Round(time.Second))
 			}
 			return nil
 		}
@@ -725,8 +716,7 @@ func (sess *Session) awaitRouterAwake(ctx context.Context) error {
 			return newError(CodeRouterUnresponsive, "", fmt.Errorf("no identify answer in %v", routerDeafGrace))
 		}
 		if attempt == 1 {
-			sess.logger.Info("the PLC's AMS router is not answering; waiting for it rather than assuming the route is missing",
-				"grace", routerDeafGrace, "error", err)
+			logCode(ctx, sess.logger, slog.LevelInfo, CodeRouterWaiting, err, "grace", routerDeafGrace)
 		}
 		select {
 		case <-time.After(routerAwakePoll):
@@ -761,7 +751,7 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 		// The table redialed for us: probe again while the grace lasts.
 		_, probeErr = sess.probeRouteVersion(ctx)
 		if probeErr == nil {
-			sess.logger.Info("route already exists on PLC (confirmed after retry)")
+			logCode(ctx, sess.logger, slog.LevelInfo, CodeRouteExists, nil)
 			sess.route.routeProbeFailures.Store(0)
 			return false, nil
 		}
@@ -771,7 +761,7 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 	} else {
 		// Force mode → always register
 		if sess.route.forceRouteRegistration {
-			sess.logger.Info("registering route (force mode)")
+			sess.logger.Debug("registering route (force mode)")
 			err = sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password))
 			if err == nil {
 				sess.route.markRegistered()
@@ -781,7 +771,7 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 
 		_, probeErr = sess.probeRouteVersion(ctx)
 		if probeErr == nil {
-			sess.logger.Info("route already exists on PLC, skipping registration")
+			logCode(ctx, sess.logger, slog.LevelInfo, CodeRouteExists, nil)
 			sess.route.routeProbeFailures.Store(0)
 			return false, nil
 		}
@@ -799,7 +789,7 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 			}
 			// The router is alive, so the route is intact and only the TCP path fails: re-probe
 			// for the grace on fresh connections instead of re-registering.
-			sess.logger.Info("route probe failed at transport layer; retrying rather than registering a route the PLC may already hold",
+			sess.logger.Debug("route probe failed at transport layer; retrying rather than registering a route the PLC may already hold",
 				"error", probeErr, "delay", routeProbeRetryDelay, "grace", routeProbeGrace)
 			return false, &routeRedial{Phase: routePhaseProbe, Since: time.Now(), Err: probeErr}
 		}
@@ -808,11 +798,11 @@ func (sess *Session) ensureRouteOnConnect(ctx context.Context, resume routeResum
 	// Definite probe failure → register, unless this session did so recently.
 	sess.route.routeProbeFailures.Add(1)
 	if !sess.route.mayRegister() {
-		sess.logger.Info("route probe failed but this session already registered the route; not registering again",
+		sess.logger.Debug("route probe failed but this session already registered the route; not registering again",
 			"error", probeErr)
 		return false, nil
 	}
-	sess.logger.Info("route probe failed, registering route", "error", probeErr)
+	sess.logger.Debug("route probe failed, registering route", "error", probeErr)
 	err = sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password))
 	if err == nil {
 		sess.route.markRegistered()
@@ -991,7 +981,7 @@ func (sess *Session) awaitRouteActive(ctx context.Context, deadline time.Time) (
 		if lastErr == nil {
 			sess.route.routeProbeFailures.Store(0)
 			if attempt > 1 {
-				sess.logger.Info("route active after registration", "probeAttempts", attempt)
+				logCode(ctx, sess.logger, slog.LevelInfo, CodeRouteActive, nil, "probeAttempts", attempt)
 			}
 			return version, nil
 		}
@@ -1111,7 +1101,7 @@ func (sess *Session) markAllHandlesStale(reason Reason) {
 // closeOnStaleDetection ends the session under SymbolVersionClose in its own goroutine so the
 // calling Read/Write does not block. Fires onDisconnect before Close so observers see it.
 func (sess *Session) closeOnStaleDetection(reason Reason) {
-	sess.logger.Info("Close strategy fired on stale-cache detection", "reason", reason)
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolStaleClose, nil, "reason", reason)
 	if !sess.isClosed() {
 		sess.tellDisconnect()
 	}
@@ -1195,7 +1185,7 @@ func (sess *Session) autoReloadPass(ctx context.Context, snap *staleSnapshot) er
 // dead number can return for another variable (R-CACHE-004). Runs on the shell.
 func (sess *Session) newStaleSnapshot(requested []string) *staleSnapshot {
 	sess.markAllHandlesStale(ReasonReloadInProgress)
-	sess.logger.Info("auto-reload starting")
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolReloadStarted, nil)
 	sess.bumpEpoch()
 	inUse, types, fullTable := sess.symbolsInUse(requested)
 	sess.cache.lock.Lock()
@@ -1211,7 +1201,7 @@ func (sess *Session) parkReloadOutsideRun() bool {
 		return false
 	}
 	sess.reloadOnRun.Store(true)
-	sess.logger.Info("auto-reload waits for the PLC to return to RUN")
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolReloadWaitingRun, nil)
 	return true
 }
 
@@ -1250,13 +1240,13 @@ func (sess *Session) releasePLCResources(wasDisconnected bool) {
 	}
 	if len(handles) > 0 {
 		deleted := sess.bestEffortDeleteNotifications(sess.currentLifecycleCtx(), handles)
-		sess.logger.Info("releasePLCResources: best-effort notification cleanup",
+		sess.logger.Debug("releasePLCResources: best-effort notification cleanup",
 			"requested", len(handles), "deleted", deleted,
 			"wasDisconnected", wasDisconnected)
 	}
 
 	if wasDisconnected {
-		sess.logger.Info("already disconnected, skipping handle cleanup")
+		sess.logger.Debug("already disconnected, skipping handle cleanup")
 		return
 	}
 	// Collect symbol handles under lock, then release without holding the lock.
@@ -1319,7 +1309,7 @@ func (sess *Session) Close() error {
 	// Capture transport-disconnected state BEFORE the FSM moves to Closed, after which
 	// isDisconnected() is false even if the transport was already gone.
 	wasDisconnected := sess.isDisconnected()
-	sess.logger.Info("Close called, shutting down")
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSessionCloseStarted, nil)
 	// While the session still runs workers and requests: the conn table closes,
 	// and subs binds a subscribe in flight, then releases all it holds.
 	sess.closeConnTable()
@@ -1335,7 +1325,6 @@ func (sess *Session) Close() error {
 	if cb := sess.cbs.Load(); cb != nil {
 		cb.stop()
 	}
-	sess.logger.Info("Waiting for workers to close")
 	if c := sess.client.Load(); c != nil {
 		// Repeated from shutdownTransport on purpose: a reconnect in flight may have swapped in a
 		// different *Client, and waiting on one with open sockets never returns.
@@ -1343,7 +1332,7 @@ func (sess *Session) Close() error {
 		c.closePeerConns()
 		c.waitGroup.Wait()
 	}
-	sess.logger.Info("Close DONE")
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSessionCloseDone, nil)
 	return nil
 }
 
@@ -1450,7 +1439,7 @@ func (sess *Session) ensureRoute(ctx context.Context, resume routeResume) error 
 			_, err := sess.awaitRouteActive(ctx, time.Time{})
 			return err
 		}
-		sess.logger.Info("registering route (forced/fallback)", "probeFailures", probeFailures)
+		sess.logger.Debug("registering route (forced/fallback)", "probeFailures", probeFailures)
 		if err := sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password)); err != nil {
 			return coded(CodeRouteRegisterFailed, "ensureRoute", err)
 		}
@@ -1483,7 +1472,7 @@ func (sess *Session) ensureRoute(ctx context.Context, resume routeResume) error 
 		_, err := sess.awaitRouteActive(ctx, time.Time{})
 		return err
 	}
-	sess.logger.Info("route probe failed, registering route", "error", probeErr, "probeFailures", failuresAfter)
+	sess.logger.Debug("route probe failed, registering route", "error", probeErr, "probeFailures", failuresAfter)
 	if err := sess.AddRoute(ctx, sess.route.name, sess.route.username, string(sess.route.password)); err != nil {
 		return coded(CodeRouteRegisterFailed, "ensureRoute", err)
 	}
@@ -1588,7 +1577,7 @@ func (sess *Session) dialAndStart() error {
 	// The local port at INFO, on every dial this path makes: correlating a drop
 	// against a packet capture needs the port of the connection that died.
 	if port := c.localPort(); port != 0 {
-		sess.logger.Info("dialed the PLC", "localPort", port, "ip", sess.ip, "port", sess.port)
+		logCode(context.Background(), sess.logger, slog.LevelInfo, CodeTCPConnected, nil, "localPort", port, "ip", sess.ip, "port", sess.port)
 	}
 	return nil
 }
@@ -1669,8 +1658,7 @@ func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why err
 		if err := sess.startPeerListener(); err != nil {
 			return false, err
 		}
-		sess.logger.Info("PLC answered nothing on our connection; listening for one it may open to us",
-			"port", sess.peerListenPortOrDefault())
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeRoutePeerWait, nil, "port", sess.peerListenPortOrDefault())
 	}
 	// Probe either way: returning early when a listener existed denied probes to WithAmsPeerListen
 	// callers and broke the fast path for pre-bound known devices.
@@ -1734,7 +1722,7 @@ func (sess *Session) startPeerListener() error {
 			"port %d (a local TwinCAT router or another ADS client may own it): %w", port, err))
 	}
 	sess.peerLn = ln
-	sess.logger.Info("listening for inbound PLC connections (peer-route support)", "port", port)
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeRoutePeerListening, nil, "port", port)
 	sess.peerWG.Add(1)
 	go sess.peerAcceptLoop(ln)
 	return nil
@@ -1804,7 +1792,7 @@ func (sess *Session) localHandshake() error {
 	if err := binary.Read(buf, binary.LittleEndian, &result); err != nil {
 		return coded(CodeSessionLocalHandshakeFailed, "localHandshake", err)
 	}
-	sess.logger.Info("local mode handshake result", "result", result)
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSessionLocalHandshake, nil, "result", result)
 	sess.sourceMu.Lock()
 	sess.source = result
 	sess.sourceMu.Unlock()

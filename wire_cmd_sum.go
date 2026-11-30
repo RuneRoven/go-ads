@@ -172,7 +172,7 @@ func (c *Client) sumReadProbe(ctx context.Context, count uint32, readLen uint32,
 		resp, err := c.WriteRead(ctx, uint32(g), count, n, writeData)
 		if err == nil {
 			c.capabilities.sumReadCmd.Store(uint32(g))
-			c.logger.Info("SumRead command chosen", "group", fmt.Sprintf("0x%X", uint32(g)))
+			logCode(ctx, c.logger, slog.LevelInfo, CodeCapabilitySumChosen, nil, "group", fmt.Sprintf("0x%X", uint32(g)))
 			if g == GroupSumupRead {
 				return c.parseSumReadPlainResponse(resp, requests)
 			}
@@ -181,7 +181,7 @@ func (c *Client) sumReadProbe(ctx context.Context, count uint32, readLen uint32,
 		if !isSumCommandUnsupportedError(err) {
 			return nil, coded(CodeRequestRefused, "SumRead", err)
 		}
-		c.logger.Info("SumRead command not supported, trying the next", "group", fmt.Sprintf("0x%X", uint32(g)), "error", err)
+		c.logger.Debug("SumRead command not supported, trying the next", "group", fmt.Sprintf("0x%X", uint32(g)), "error", err)
 	}
 	logCode(ctx, c.logger, slog.LevelInfo, CodeCapabilitySumUnsupported, nil, "command", "SumRead")
 	c.capabilities.sumReadCmd.Store(1)
@@ -602,8 +602,7 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 		// Downgrade v2 modes for older PLCs that don't support them
 		transMode := downgradeTransMode(req.TransmissionMode)
 		if transMode != req.TransmissionMode {
-			c.logger.Info("downgraded transmission mode for older PLC",
-				"from", req.TransmissionMode.String(),
+			logCode(ctx, c.logger, slog.LevelInfo, CodeCapabilityTransModeDowngraded, nil, "from", req.TransmissionMode.String(),
 				"to", transMode.String(),
 				"index", i)
 		}

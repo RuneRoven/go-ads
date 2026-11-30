@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
-	"io"
 	"log/slog"
 	"net"
 	"strconv"
@@ -358,7 +357,7 @@ func TestAwaitRouterAwake_DeafRouterIsRetryable(t *testing.T) {
 	sess := &Session{
 		ip:         host,
 		routerPort: port,
-		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:     slog.New(slog.DiscardHandler),
 	}
 	start := time.Now()
 	err := sess.awaitRouterAwake(context.Background())
@@ -382,7 +381,7 @@ func TestAwaitRouterAwake_UsesTheSessionsRouterPortAndBind(t *testing.T) {
 		ip:          host,
 		routerPort:  port,
 		localBindIP: net.ParseIP(host),
-		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:      slog.New(slog.DiscardHandler),
 	}
 	if err := sess.awaitRouterAwake(context.Background()); err != nil {
 		t.Fatalf("the router answers on port %d but the probe got %v", port, err)
@@ -399,7 +398,7 @@ func TestAwaitRouterAwake_ReturnsWhileTheRouterAnswers(t *testing.T) {
 	sess := &Session{
 		ip:         host,
 		routerPort: port,
-		logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+		logger:     slog.New(slog.DiscardHandler),
 	}
 	start := time.Now()
 	if err := sess.awaitRouterAwake(context.Background()); err != nil {

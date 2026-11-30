@@ -96,7 +96,7 @@ func (sh *shell) runConn(a action) {
 	case actCheckApplied:
 		sess.onlineChangeApplied(a.Counted)
 		if a.Stale {
-			sess.logger.Info("auto-reload complete")
+			logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolReloadDone, nil)
 			sess.tellReconnect()
 		}
 	case actCloseClient:
@@ -220,7 +220,7 @@ func (sh *shell) connPublished(state SessionState) {
 		sess.forgetPeerRouteHostIfUnused()
 	} else {
 		sh.reconnectLog.reset()
-		sess.logger.Info("reconnect successful", "attempts", sh.conn.tookAttempts, "flapCount", sh.conn.flap)
+		logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSessionReconnected, nil, "attempts", sh.conn.tookAttempts, "flapCount", sh.conn.flap)
 	}
 	sh.startDiagnostics()
 	sh.watchCounter()

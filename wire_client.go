@@ -456,8 +456,7 @@ func (c *Client) AcceptPeerConn(conn net.Conn) {
 	c.waitGroup.Add(1)
 	c.peerMu.Unlock()
 
-	c.logger.Info("adopted an inbound connection from the PLC (peer-route behavior)",
-		"remote", conn.RemoteAddr().String())
+	logCode(context.Background(), c.logger, slog.LevelInfo, CodeRoutePeerAdopted, nil, "remote", conn.RemoteAddr().String())
 	go func() {
 		defer c.waitGroup.Done()
 		// This reader owns the socket: readFrames returns without closing conn, so
@@ -505,7 +504,6 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 	for {
 		select {
 		case <-c.ctx.Done():
-			c.logger.Info("exit listen")
 			return
 		default:
 		}
@@ -666,7 +664,6 @@ func (c *Client) recvWorker() {
 }
 
 func (c *Client) handleReceive(ctx context.Context, data []byte) {
-	c.logger.Log(context.Background(), LevelTrace, "in read")
 	if len(data) < 32 {
 		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "bytes", len(data))
 		return
@@ -677,7 +674,6 @@ func (c *Client) handleReceive(ctx context.Context, data []byte) {
 		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, err)
 		return
 	}
-	c.logger.Log(context.Background(), LevelTrace, "header info", "header", header)
 	adsData := data[32:]
 	if len(adsData) != int(header.Length) {
 		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil,
@@ -690,19 +686,16 @@ func (c *Client) handleReceive(ctx context.Context, data []byte) {
 			logCode(ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err)
 		}
 	default:
-		c.logger.Log(context.Background(), LevelTrace, "default receive")
 		c.tx.activeRequestLock.Lock()
 		response, ok := c.tx.activeRequests[header.InvokeID]
 		c.tx.activeRequestLock.Unlock()
 		if ok {
 			select {
 			case <-ctx.Done():
-				c.logger.Info("receive channel timed out",
+				c.logger.Debug("receive channel timed out",
 					"id", header.InvokeID, "command", header.Command)
 				return
 			case response <- amsReply{data: adsData, amsErr: ReturnCode(header.ErrorCode)}:
-				c.logger.Log(context.Background(), LevelTrace, "Successfully delivered answer",
-					"id", header.InvokeID, "command", header.Command)
 			}
 		} else {
 			// Stale invokeID, expected after reconnect cleanup or shutdown. Always Debug:
@@ -727,10 +720,8 @@ func (c *Client) transmitWorker() {
 	for {
 		select {
 		case <-c.ctx.Done():
-			c.logger.Debug("Exit transmitWorker")
 			return
 		case data := <-c.tx.sendChannel:
-			c.logger.Log(context.Background(), LevelTrace, fmt.Sprintf("Sending %d bytes", len(data)))
 			// Bound the write: without a deadline a wedged link blocks here for the kernel
 			// retry period (~15 min) and never reports a drop. Same budget as a request.
 			if err := conn.SetWriteDeadline(time.Now().Add(c.requestTimeout)); err != nil {
@@ -875,8 +866,6 @@ func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command C
 		delete(c.tx.activeRequests, id)
 		c.tx.activeRequestLock.Unlock()
 	}()
-	c.logger.Log(context.Background(), LevelTrace, "encoding packet",
-		"command", command, "data", data, "id", id)
 
 	pack, err := c.encodeTo(target, command, data, id)
 	if err != nil {
@@ -945,7 +934,7 @@ func (c *Client) requestAbortedLog(ctx context.Context) error {
 		logCode(ctx, c.logger, c.transportFaultLevel(), CodeRequestTimeout, ctx.Err())
 		return err
 	}
-	c.logger.Info("sendRequest aborted due to shutdown")
+	c.logger.Debug("sendRequest aborted due to shutdown")
 	return err
 }
 

@@ -100,7 +100,7 @@ func TestPeerRoute_DisabledStillFailsClearly(t *testing.T) {
 	}
 	// The fallback must have RUN and failed, not been skipped: "Connect failed" alone passes with
 	// tryPeerFallback gutted. Evidence is the bind log line, since a failed Connect releases peerLn.
-	if rec := logs.findByMessage("listening for inbound PLC connections"); rec == nil {
+	if rec := logs.findByMessage(codeText(CodeRoutePeerListening)); rec == nil {
 		t.Error("no listener was ever bound: the fallback did not run, so this test would pass with it deleted")
 	}
 	if !errors.Is(err, CodeRouteSilent) {
@@ -218,7 +218,7 @@ func TestPeerRoute_HealthyDeviceDropsTheRememberedHost(t *testing.T) {
 	first, firstLogs := connect(t)
 	// The seeded entry must actually have cost this session a bound port, or the
 	// assertion below would hold with the whole mechanism deleted.
-	if firstLogs.findByMessage("device is known to answer on its own connection") == nil {
+	if firstLogs.findByMessage(codeText(CodeRoutePeerListenFirst)) == nil {
 		t.Fatal("the seeded entry was never acted on, so this test proves nothing about invalidating it")
 	}
 	if isKnownPeerRouteHost(key) {

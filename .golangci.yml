@@ -51,6 +51,7 @@ linters:
     - prealloc
     - predeclared
     - reassign
+    - sloglint
     - recvcheck
     - revive
     - staticcheck
@@ -136,6 +137,10 @@ linters:
         - errors.Join(
         - fmt.Errorf(
         - errors.New(
+    # Log messages are constants; data goes in attributes, never in the text.
+    sloglint:
+      static-msg: true
+      no-mixed-args: true
     govet:
       enable-all: true
       disable:

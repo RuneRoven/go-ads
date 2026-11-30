@@ -185,13 +185,14 @@ func errorsDoc() string {
 	var b strings.Builder
 	b.WriteString("# Error and warning codes\n\n")
 	b.WriteString("Generated from `errcodes.go`; do not edit. Every error the library returns is an `*ads.Error`")
-	b.WriteString(" with one of these codes; match it with `errors.Is(err, ads.CodeX)`. Every Warn and Error log")
-	b.WriteString(" record carries the attributes `code` and `category`.\n\n")
+	b.WriteString(" with one of these codes; match it with `errors.Is(err, ads.CodeX)`. Every Info, Warn and Error")
+	b.WriteString(" log record carries the attributes `code` and `category`.\n\n")
 	b.WriteString("| Category | Who acts |\n|---|---|\n")
 	b.WriteString("| transient | nobody: a retry or reconnect fixes it, unless it persists |\n")
 	b.WriteString("| config | the user: wrong configuration, such as a NetID, port or symbol name |\n")
 	b.WriteString("| plc | the PLC owner: overloaded, not in RUN, or misconfigured on its side |\n")
-	b.WriteString("| bug | the library authors |\n\n")
+	b.WriteString("| bug | the library authors |\n")
+	b.WriteString("| event | nobody: normal operation, logged at Info |\n\n")
 	b.WriteString("| Code | Category | Meaning | Hint | Also matches |\n|---|---|---|---|---|\n")
 	codes := make([]string, 0, len(catalog))
 	for c := range catalog {

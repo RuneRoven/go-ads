@@ -234,7 +234,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		results = results[:len(results)-1]
 		if v.Error == ReturnCodeNoErrors && len(v.Data) == 1 {
 			if known, changed := sess.symbolVersionSeen(v.Data[0]); changed {
-				sess.logger.Info("symbol version changed (seen on a read)", "old", known, "new", v.Data[0])
+				logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolVersionChanged, nil, "via", "read", "old", known, "new", v.Data[0])
 				sess.handleStaleDetection(ReturnCodeDeviceSymbolVersionInvalid)
 				if sess.versionStrategy == SymbolVersionAutoReload && retriesLeft > 0 {
 					// These values may come from handles the download gave to other

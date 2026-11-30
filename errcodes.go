@@ -14,6 +14,7 @@ const (
 	CategoryConfig    Category = "config"    // wrong configuration; the user acts
 	CategoryPLC       Category = "plc"       // the PLC is overloaded, not in RUN or misconfigured
 	CategoryBug       Category = "bug"       // a defect in this library
+	CategoryEvent     Category = "event"     // normal operation; nobody acts
 )
 
 // The catalog: every code the library returns or logs. ERRORS.md is generated
@@ -170,6 +171,43 @@ const (
 	CodeCapabilityNoOnlineChangeCounter Code = "ads.capability.no_online_change_counter"
 )
 
+// Events: normal operation, logged at Info. Nobody has to act.
+const (
+	CodeTCPConnected                  Code = "ams.tcp.connected"
+	CodeTargetDiscovered              Code = "ams.target.discovered"
+	CodeTargetUnverified              Code = "ams.target.unverified"
+	CodeSourceNetIDDerived            Code = "ams.source.netid_derived"
+	CodeSourceContainerNetID          Code = "ams.source.container_netid"
+	CodeRouterWaiting                 Code = "ams.router.waiting"
+	CodeRouterAnsweringAgain          Code = "ams.router.answering_again"
+	CodeRouteRegistering              Code = "ams.route.registering"
+	CodeRouteRegistered               Code = "ams.route.registered"
+	CodeRouteExists                   Code = "ams.route.exists"
+	CodeRouteActive                   Code = "ams.route.active"
+	CodeRoutePeerListenFirst          Code = "ams.route.peer_listen_first"
+	CodeRoutePeerWait                 Code = "ams.route.peer_wait"
+	CodeRoutePeerListening            Code = "ams.route.peer_listening"
+	CodeRoutePeerAdopted              Code = "ams.route.peer_adopted"
+	CodeSessionAddressing             Code = "ads.session.addressing"
+	CodeSessionReconnected            Code = "ads.session.reconnected"
+	CodeSessionLocalHandshake         Code = "ads.session.local_handshake"
+	CodeSessionCloseStarted           Code = "ads.session.close_started"
+	CodeSessionCloseDone              Code = "ads.session.close_done"
+	CodeRuntimeStateChanged           Code = "ads.runtime.state_changed"
+	CodeSymbolVersionChanged          Code = "ads.symbol.version_changed"
+	CodeSymbolStaleClose              Code = "ads.symbol.stale_close"
+	CodeSymbolReloadStarted           Code = "ads.symbol.reload_started"
+	CodeSymbolReloadWaitingRun        Code = "ads.symbol.reload_waiting_run"
+	CodeSymbolReloadDone              Code = "ads.symbol.reload_done"
+	CodeSymbolLoaded                  Code = "ads.symbol.loaded"
+	CodeSymbolDatatypesLoaded         Code = "ads.symbol.datatypes_loaded"
+	CodeSymbolRefreshed               Code = "ads.symbol.refreshed"
+	CodeSymbolOnlineChange            Code = "ads.symbol.online_change"
+	CodeSymbolOnlineChangeChecked     Code = "ads.symbol.online_change_checked"
+	CodeCapabilitySumChosen           Code = "ads.capability.sum_chosen"
+	CodeCapabilityTransModeDowngraded Code = "ads.capability.transmode_downgraded"
+)
+
 // codeDef is a code's fixed properties.
 type codeDef struct {
 	category Category
@@ -323,4 +361,37 @@ var catalog = map[Code]codeDef{
 	CodeNotifRiskRouterFill:             {category: CategoryConfig, doc: "subscriptions that sample faster than the first task with a long MaxDelay can fill the PLC's router", hint: "in tests 200 such subscriptions at CycleTime 0 with MaxDelay 100 ms filled a CX7000's router until a power cycle; use a CycleTime of at least the first task's, a MaxDelay of 20 ms or less, or fewer subscriptions"},
 	CodeNotifRiskFastFirstTask:          {category: CategoryConfig, doc: "subscriptions with maxDelay 0 on a PLC whose first task runs faster than 1 ms may stop", hint: "in tests the PLC delivered for about a second and then deleted such subscriptions itself; a maxDelay of 10 ms or more kept every sample"},
 	CodeCapabilityNoOnlineChangeCounter: {category: CategoryPLC, doc: "the PLC has no online-change counter: a change of a variable's type can deliver wrong values until the symbols are checked again", hint: "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download"},
+	CodeTCPConnected:                    {category: CategoryEvent, doc: "the TCP connection to the PLC is open; the ADS route is not yet verified"},
+	CodeTargetDiscovered:                {category: CategoryEvent, doc: "discovered the target's AMS address"},
+	CodeTargetUnverified:                {category: CategoryEvent, doc: "the target NetID was not verified: the device did not answer the identify service; continuing"},
+	CodeSourceNetIDDerived:              {category: CategoryEvent, doc: "derived the source AMS NetID from the local IP"},
+	CodeSourceContainerNetID:            {category: CategoryEvent, doc: "running in a container; the derived NetID is used for route registration"},
+	CodeRouterWaiting:                   {category: CategoryEvent, doc: "the PLC's AMS router is not answering; waiting for it rather than assuming the route is missing"},
+	CodeRouterAnsweringAgain:            {category: CategoryEvent, doc: "the PLC's AMS router is answering again"},
+	CodeRouteRegistering:                {category: CategoryEvent, doc: "registering a route on the PLC"},
+	CodeRouteRegistered:                 {category: CategoryEvent, doc: "the PLC registered the route"},
+	CodeRouteExists:                     {category: CategoryEvent, doc: "the route already exists on the PLC; not registering"},
+	CodeRouteActive:                     {category: CategoryEvent, doc: "the route is served after registration"},
+	CodeRoutePeerListenFirst:            {category: CategoryEvent, doc: "the device answers on its own connection; listening before probing"},
+	CodeRoutePeerWait:                   {category: CategoryEvent, doc: "the PLC answered nothing on our connection; listening for one it may open to us"},
+	CodeRoutePeerListening:              {category: CategoryEvent, doc: "listening for inbound PLC connections"},
+	CodeRoutePeerAdopted:                {category: CategoryEvent, doc: "adopted an inbound connection from the PLC"},
+	CodeSessionAddressing:               {category: CategoryEvent, doc: "the session's ADS source and target addresses"},
+	CodeSessionReconnected:              {category: CategoryEvent, doc: "reconnected to the PLC"},
+	CodeSessionLocalHandshake:           {category: CategoryEvent, doc: "the handshake with the local AMS router finished"},
+	CodeSessionCloseStarted:             {category: CategoryEvent, doc: "Close called; shutting down"},
+	CodeSessionCloseDone:                {category: CategoryEvent, doc: "Close finished"},
+	CodeRuntimeStateChanged:             {category: CategoryEvent, doc: "the PLC runtime state changed"},
+	CodeSymbolVersionChanged:            {category: CategoryEvent, doc: "the PLC's symbol version changed"},
+	CodeSymbolStaleClose:                {category: CategoryEvent, doc: "stale symbols detected; the Close strategy closes the session"},
+	CodeSymbolReloadStarted:             {category: CategoryEvent, doc: "reloading symbols"},
+	CodeSymbolReloadWaitingRun:          {category: CategoryEvent, doc: "the symbol reload waits for the PLC to return to RUN"},
+	CodeSymbolReloadDone:                {category: CategoryEvent, doc: "symbols reloaded"},
+	CodeSymbolLoaded:                    {category: CategoryEvent, doc: "symbol list loaded"},
+	CodeSymbolDatatypesLoaded:           {category: CategoryEvent, doc: "datatypes loaded"},
+	CodeSymbolRefreshed:                 {category: CategoryEvent, doc: "symbols refreshed"},
+	CodeSymbolOnlineChange:              {category: CategoryEvent, doc: "PLC online change detected; samples are flagged and reads wait until the symbols in use are checked"},
+	CodeSymbolOnlineChangeChecked:       {category: CategoryEvent, doc: "symbols checked after the online change"},
+	CodeCapabilitySumChosen:             {category: CategoryEvent, doc: "SumRead command chosen"},
+	CodeCapabilityTransModeDowngraded:   {category: CategoryEvent, doc: "downgraded the notification transmission mode for an older PLC"},
 }

@@ -98,7 +98,7 @@ func (s *sessSteps) closeClient(first bool) {
 		localPort := c.localPort()
 		_ = c.Close() // releases blocked requests, adopted sockets and the workers
 		if localPort != 0 {
-			sess.logger.Info("closed the TCP connection for a session reset", "localPort", localPort)
+			sess.logger.Debug("closed the TCP connection for a session reset", "localPort", localPort)
 		}
 	}
 }

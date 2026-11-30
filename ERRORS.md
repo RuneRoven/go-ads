@@ -1,6 +1,6 @@
 # Error and warning codes
 
-Generated from `errcodes.go`; do not edit. Every error the library returns is an `*ads.Error` with one of these codes; match it with `errors.Is(err, ads.CodeX)`. Every Warn and Error log record carries the attributes `code` and `category`.
+Generated from `errcodes.go`; do not edit. Every error the library returns is an `*ads.Error` with one of these codes; match it with `errors.Is(err, ads.CodeX)`. Every Info, Warn and Error log record carries the attributes `code` and `category`.
 
 | Category | Who acts |
 |---|---|
@@ -8,13 +8,16 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | config | the user: wrong configuration, such as a NetID, port or symbol name |
 | plc | the PLC owner: overloaded, not in RUN, or misconfigured on its side |
 | bug | the library authors |
+| event | nobody: normal operation, logged at Info |
 
 | Code | Category | Meaning | Hint | Also matches |
 |---|---|---|---|---|
 | `ads.callback.slow` | config | an event callback runs long; later events wait for it |  |  |
 | `ads.capability.chunked_unsupported` | plc | chunked download unsupported; fallback |  |  |
 | `ads.capability.no_online_change_counter` | plc | the PLC has no online-change counter: a change of a variable's type can deliver wrong values until the symbols are checked again | TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download |  |
+| `ads.capability.sum_chosen` | event | SumRead command chosen |  |  |
 | `ads.capability.sum_unsupported` | plc | sum command unsupported; falling back |  |  |
+| `ads.capability.transmode_downgraded` | event | downgraded the notification transmission mode for an older PLC |  |  |
 | `ads.config.invalid_argument` | config | bad API argument |  |  |
 | `ads.config.option_clamped` | config | option value clamped to the ADS limit |  |  |
 | `ads.config.option_rejected` | config | invalid option ignored; the previous value is kept |  |  |
@@ -76,23 +79,29 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.read.sum_response_invalid` | bug | sum response lengths inconsistent |  |  |
 | `ads.runtime.cpu_near_limit` | plc | PLC real-time CPU load is near its configured limit |  |  |
 | `ads.runtime.not_running` | plc | PLC runtime not in RUN (CONFIG/STOP); waiting for it | in CONFIG the runtime port does not exist, so those calls cannot succeed | `ErrRuntimeNotRunning` |
+| `ads.runtime.state_changed` | event | the PLC runtime state changed |  |  |
 | `ads.runtime.state_unavailable` | plc | system service gives no runtime state |  |  |
 | `ads.runtime.task_load_high` | plc | a PLC task uses most of its cycle |  |  |
 | `ads.runtime.task_overrun` | plc | a PLC task overran its cycle | the task did not finish within its cycle; on the PLC's first task this also delays notifications |  |
 | `ads.runtime.task_stats_failed` | transient | task statistics could not be read |  |  |
 | `ads.runtime.task_stats_unsupported` | plc | no task statistics exposed |  | `(task statistics unsupported)` |
+| `ads.session.addressing` | event | the session's ADS source and target addresses |  |  |
+| `ads.session.close_done` | event | Close finished |  |  |
 | `ads.session.close_failed` | bug | Close returned an error in the stale-detection path |  |  |
 | `ads.session.close_release_cut` | transient | Close stopped releasing notification handles before all were released |  |  |
+| `ads.session.close_started` | event | Close called; shutting down |  |  |
 | `ads.session.close_timeout` | transient | Close went on before the PLC resources were released |  |  |
 | `ads.session.closed` | transient | session closed while an operation ran |  | `ErrDisconnected`, `ErrTransportClosed` |
 | `ads.session.disconnected` | transient | the session lost its connection; no data is read until it reconnects |  | `ErrDisconnected` |
 | `ads.session.flapping` | plc | the connection keeps dropping soon after each reconnect; cooling down before the next |  |  |
 | `ads.session.handshake_unbalanced` | bug | handshake counter imbalance |  |  |
+| `ads.session.local_handshake` | event | the handshake with the local AMS router finished |  |  |
 | `ads.session.local_handshake_failed` | config | the handshake with the local AMS router failed |  |  |
 | `ads.session.not_connected` | config | call before Connect |  | `ErrDisconnected` |
 | `ads.session.reconnect_exhausted` | transient | reconnect attempts exhausted; the session is closed |  |  |
 | `ads.session.reconnect_failed` | transient | a reconnect attempt failed; retrying |  |  |
 | `ads.session.reconnect_takeover` | bug | leftover Reconnecting state adopted |  |  |
+| `ads.session.reconnected` | event | reconnected to the PLC |  |  |
 | `ads.session.restore_slow` | plc | the session is ready before all subscriptions were restored |  |  |
 | `ads.symbol.array_invalid` | bug | array dimensions invalid or inconsistent |  |  |
 | `ads.symbol.array_uneven` | bug | the array size is not a whole number of elements; member offsets may be wrong |  |  |
@@ -102,17 +111,27 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.symbol.changed_unsignalled` | transient | symbols changed on the PLC without an online-change signal; re-subscribed them, and values read before may have been wrong |  |  |
 | `ads.symbol.check_failed_reload` | transient | checking the symbols after an online change kept failing; reloading all symbols and re-subscribing |  |  |
 | `ads.symbol.datatype_decode_failed` | bug | a datatype or symbol table entry could not be decoded |  |  |
+| `ads.symbol.datatypes_loaded` | event | datatypes loaded |  |  |
 | `ads.symbol.gone_after_reconnect` | config | a subscribed symbol is missing after reconnect; skipped |  |  |
 | `ads.symbol.handle_release_failed` | transient | symbol handle release failed |  |  |
 | `ads.symbol.load_failed` | transient | symbols or datatypes could not be loaded from the PLC |  |  |
+| `ads.symbol.loaded` | event | symbol list loaded |  |  |
 | `ads.symbol.lookup_failed` | by return code | the PLC refused a symbol lookup by name |  |  |
 | `ads.symbol.not_found` | config | symbol name unknown to PLC |  | `ErrBatchSymbolUnresolved` |
 | `ads.symbol.not_loaded` | config | call needs LoadSymbols first |  |  |
+| `ads.symbol.online_change` | event | PLC online change detected; samples are flagged and reads wait until the symbols in use are checked |  |  |
+| `ads.symbol.online_change_checked` | event | symbols checked after the online change |  |  |
+| `ads.symbol.refreshed` | event | symbols refreshed |  |  |
 | `ads.symbol.reload_cap_exhausted` | plc | too many reloads in the window; falling back to Ignore |  |  |
+| `ads.symbol.reload_done` | event | symbols reloaded |  |  |
 | `ads.symbol.reload_failed` | transient | the online-change check and the full reload both failed; symbols stay as they were |  |  |
+| `ads.symbol.reload_started` | event | reloading symbols |  |  |
+| `ads.symbol.reload_waiting_run` | event | the symbol reload waits for the PLC to return to RUN |  |  |
 | `ads.symbol.removed_by_online_change` | plc | an online change removed a subscribed symbol; it stays requested and returns if the symbol does |  |  |
+| `ads.symbol.stale_close` | event | stale symbols detected; the Close strategy closes the session |  |  |
 | `ads.symbol.stale_detected` | transient | the PLC reports the cached symbols as stale |  |  |
 | `ads.symbol.type_cycle` | bug | type/children depth cap hit |  |  |
+| `ads.symbol.version_changed` | event | the PLC's symbol version changed |  |  |
 | `ads.symbol.version_read_failed` | transient | symbol version read failed; continuing |  |  |
 | `ads.value.invalid_text` | bug | cached value text not parseable for type |  |  |
 | `ads.value.json_default` | bug | a cached value could not be converted to JSON; a zero value is used instead |  |  |
@@ -130,12 +149,21 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ams.request.refused` | by return code | the PLC refused the request |  |  |
 | `ams.request.timeout` | transient | no reply within requestTimeout |  |  |
 | `ams.route.activation_failed` | config | route registered but never served |  |  |
+| `ams.route.active` | event | the route is served after registration |  |  |
+| `ams.route.exists` | event | the route already exists on the PLC; not registering |  |  |
 | `ams.route.not_served` | config | reset before any frame (route/NetID/port/credentials/eviction) | a reset right after TCP connect means one of: no route on the PLC for sourceNetID, targetNetID does not exist on this PLC, rejected route credentials, targetPort addresses no running runtime (851 on TwinCAT 3, 801 on TwinCAT 2), or another client on this host IP took the router's single per-host TCP slot | `ErrRouteNotServed` |
+| `ams.route.peer_adopted` | event | adopted an inbound connection from the PLC |  |  |
 | `ams.route.peer_listen_failed` | config | the inbound AMS port could not be bound; a device that needs it may time out every request | pass WithAmsPeerListen(port) to use a different port, or WithoutAmsPeerFallback() to opt out |  |
+| `ams.route.peer_listen_first` | event | the device answers on its own connection; listening before probing |  |  |
+| `ams.route.peer_listening` | event | listening for inbound PLC connections |  |  |
 | `ams.route.peer_route` | config | PLC answers only on its own inbound connection | the device treats its route to this host as a peer route. Its route table most likely holds more than one entry for this source NetID; a client that cannot accept the inbound connection sees every request time out |  |
+| `ams.route.peer_wait` | event | the PLC answered nothing on our connection; listening for one it may open to us |  |  |
 | `ams.route.register_failed` | config | UDP route registration refused or unanswered |  |  |
+| `ams.route.registered` | event | the PLC registered the route |  |  |
+| `ams.route.registering` | event | registering a route on the PLC |  |  |
 | `ams.route.silent` | config | the PLC accepted the connection but answered neither GetSymbolVersion nor ReadState; backing off before trying again | a stale or duplicate route entry for this source NetID, or another client using this IP, can hold a TwinCAT router in this state |  |
 | `ams.route.source_ip_mismatch` | config | TCP and UDP source IPs differ (NAT, Docker or VPN?) | set WithHostIP() to the IP the PLC can reach |  |
+| `ams.router.answering_again` | event | the PLC's AMS router is answering again |  |  |
 | `ams.router.mailbox_full` | plc | the PLC's AMS router mailbox is full and refused a request; the PLC is not keeping up | usually too many notifications or too short cycle times for this CPU; on small PLCs the router may stay full until the runtime restarts |  |
 | `ams.router.memory_falling` | plc | the PLC router's free memory is falling fast while subscriptions run | a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll |  |
 | `ams.router.memory_low` | plc | subscribing would leave the PLC router below its reserve; not subscribing all | on TwinCAT 2 a full router stopped the whole runtime in tests and only a power cycle recovered it; subscribe fewer symbols, or structs and arrays instead of their members, or poll | `ErrRouterMemoryLow` |
@@ -143,11 +171,17 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ams.router.memory_quarter` | plc | the PLC router has less than a quarter of its memory free | a notification load the PLC cannot send piles up in its router; on TwinCAT 2 a full router stopped the whole runtime in tests. Subscribe fewer symbols, set a MaxDelay, avoid CycleTime 0, or poll |  |
 | `ams.router.memory_unreadable` | plc | the PLC router's memory could not be read; subscriptions are not checked against it |  |  |
 | `ams.router.unresponsive` | transient | the PLC answered neither router read; it is overloaded or unreachable | an overloaded PLC stops answering requests shortly before it drops every subscription; subscribe again once it answers | `ErrRouterUnresponsive` |
+| `ams.router.waiting` | event | the PLC's AMS router is not answering; waiting for it rather than assuming the route is missing |  |  |
+| `ams.source.container_netid` | event | running in a container; the derived NetID is used for route registration |  |  |
+| `ams.source.netid_derived` | event | derived the source AMS NetID from the local IP |  |  |
+| `ams.target.discovered` | event | discovered the target's AMS address |  |  |
 | `ams.target.discovery_failed` | config | target address could not be discovered |  |  |
 | `ams.target.netid_mismatch` | config | the configured target NetID differs from the one the device reports | usually a wrong or stale target NetID; legitimate when this host is a router and the target sits behind it |  |
 | `ams.target.port_not_found` | config | AMS port not served. In CONFIG this is plc: see ads.runtime.not_running |  |  |
 | `ams.target.unreachable` | config | router does not know the target NetID |  |  |
+| `ams.target.unverified` | event | the target NetID was not verified: the device did not answer the identify service; continuing |  |  |
 | `ams.tcp.closed` | transient | request on a closed transport |  | `ErrTransportClosed` |
+| `ams.tcp.connected` | event | the TCP connection to the PLC is open; the ADS route is not yet verified |  |  |
 | `ams.tcp.dial_failed` | transient | TCP connect to the PLC failed |  |  |
 | `ams.tcp.dropped_established` | transient | the PLC closed a connection that had carried frames | the connection had carried AMS frames, so the route was served: suspect another client on this host IP taking the router's single per-host TCP slot, a runtime restart or CONFIG toggle, or the network path (VPN or subnet router) | `ErrEstablishedDropped` |
 | `ams.tcp.link_silent` | transient | no frame arrived on either socket for N windows; reconnecting | re-subscribing cannot fix a link that is gone, and retrying on it keeps TCP from noticing |  |

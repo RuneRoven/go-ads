@@ -636,6 +636,7 @@ func (g *gateOnLog) open() { g.w.relOnce.Do(func() { close(g.w.release) }) }
 // and signals without blocking when another goroutine logs `signal`.
 func newGateOnLog(t *testing.T, match string, signal string) *gateOnLog {
 	g := &gateOnLog{
+		//nolint:sloglint // a handler that formats records, as a real one does
 		inner: slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: slog.LevelWarn}),
 		w: &gateWatch{
 			match:    match,
@@ -958,7 +959,7 @@ func TestConnect_ResetDuringLivenessProbeSpawnsNoRivalReconnect(t *testing.T) {
 
 	// "attempting reconnect" is logged before the rival's closeClient, so gating on it
 	// parks the rival at the start of the damage.
-	gate := newGateOnLog(t, "attempting reconnect", "reconnect successful")
+	gate := newGateOnLog(t, "attempting reconnect", codeText(CodeSessionReconnected))
 
 	var disconnects atomic.Int64
 	sess, err := NewSession(context.Background(),
@@ -1048,7 +1049,7 @@ func TestReconnect_DropDuringTheTailIsNotErased(t *testing.T) {
 	sess := newDialableTestSession(t, srv.host, srv.port, 40)
 	sess.lifecycle.autoReconnect = true
 	// The dial logs once the new client is published: the window we need to pin.
-	gate := newGateOnLog(t, "dialed the PLC", "reconnect already in progress")
+	gate := newGateOnLog(t, codeText(CodeTCPConnected), "reconnect already in progress")
 	sess.logger = slog.New(gate)
 	sess.lifecycle.state.set(SessionStateDisconnected)
 	t.Cleanup(func() { _ = sess.Close() })

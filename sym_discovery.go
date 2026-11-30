@@ -145,7 +145,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	)
 	if err != nil {
 		// Fallback: download datatypes in one request
-		sess.logger.Info("chunked datatype download failed, falling back to single request", "error", err)
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeCapabilityChunkedUnsupported, err, "table", "datatypes")
 		datatypesData, err = sess.client.Load().DownloadDataTypes(ctx, uploadInfo.DataTypeLength)
 		if err != nil {
 			return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
@@ -169,7 +169,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	)
 	if err != nil {
 		// Fallback: download symbols in one request
-		sess.logger.Info("chunked symbol download failed, falling back to single request", "error", err)
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeCapabilityChunkedUnsupported, err, "table", "symbols")
 		symbolsData, err = sess.client.Load().DownloadSymbolList(ctx, uploadInfo.SymbolLength)
 		if err != nil {
 			return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
@@ -195,8 +195,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	sess.bumpEpoch()
 	sess.cache.lock.Unlock()
 
-	sess.logger.Info("slow symbol discovery complete",
-		"symbolCount", uploadInfo.SymbolCount,
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolLoaded, nil, "symbolCount", uploadInfo.SymbolCount,
 		"datatypeCount", uploadInfo.DataTypeCount)
 
 	return nil
@@ -554,8 +553,7 @@ func (sess *Session) CheckSymbolVersion(ctx context.Context) (changed bool, err 
 	oldVersion := sess.cache.symbolVersion
 	sess.cache.lock.Unlock()
 	if version != oldVersion {
-		sess.logger.Info("symbol version changed",
-			"old", oldVersion,
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolVersionChanged, nil, "via", "load", "old", oldVersion,
 			"new", version)
 		return true, nil
 	}
@@ -592,7 +590,7 @@ func (sess *Session) RefreshSymbols(ctx context.Context) error {
 	sess.cache.lock.Lock()
 	v := sess.cache.symbolVersion
 	sess.cache.lock.Unlock()
-	sess.logger.Info("symbols refreshed", "version", v)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolRefreshed, nil, "version", v)
 	return nil
 }
 
@@ -633,7 +631,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	)
 	if err != nil {
 		// Fallback: download symbols in one request
-		sess.logger.Info("chunked symbol download failed, falling back to single request", "error", err)
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeCapabilityChunkedUnsupported, err, "table", "symbols")
 		symbolsData, err = sess.client.Load().DownloadSymbolList(ctx, uploadInfo.SymbolLength)
 		if err != nil {
 			return coded(CodeSymbolLoadFailed, "LoadSymbolList", err)
@@ -665,8 +663,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	sess.bumpEpoch()
 	sess.cache.lock.Unlock()
 
-	sess.logger.Info("symbol list loaded (browse mode)",
-		"symbolCount", uploadInfo.SymbolCount)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolLoaded, nil, "symbolCount", uploadInfo.SymbolCount)
 
 	return nil
 }
@@ -697,7 +694,7 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 	)
 	if err != nil {
 		// Fallback: download datatypes in one request
-		sess.logger.Info("chunked datatype download failed, falling back to single request", "error", err)
+		logCode(ctx, sess.logger, slog.LevelInfo, CodeCapabilityChunkedUnsupported, err, "table", "datatypes")
 		datatypesData, err = sess.client.Load().DownloadDataTypes(ctx, uploadInfo.DataTypeLength)
 		if err != nil {
 			return coded(CodeSymbolLoadFailed, "LoadDataTypes", err)
@@ -721,8 +718,7 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 	sess.bumpEpoch()
 	sess.cache.lock.Unlock()
 
-	sess.logger.Info("datatypes loaded",
-		"datatypeCount", uploadInfo.DataTypeCount)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolDatatypesLoaded, nil, "datatypeCount", uploadInfo.DataTypeCount)
 
 	return nil
 }
@@ -749,5 +745,5 @@ func (sess *Session) rebuildSymbolChildrenLocked() {
 		}
 	}
 
-	sess.logger.Info("symbol children rebuilt from datatypes", "symbols", len(sess.cache.symbols))
+	sess.logger.Debug("symbol children rebuilt from datatypes", "symbols", len(sess.cache.symbols))
 }

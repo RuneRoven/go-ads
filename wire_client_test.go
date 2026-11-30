@@ -1241,7 +1241,7 @@ func TestGetSymbol_TraceLogDoesNotRaceNotificationWriter(t *testing.T) {
 	sess, client := newWiredTestSession(t, srv)
 	// An ENABLED trace handler that actually formats its attrs. io.Discard keeps
 	// the output cost off the test, but the reflection over the attr still happens.
-	sess.logger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: LevelTrace}))
+	sess.logger = slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: LevelTrace})) //nolint:sloglint // must format
 	client.SetNotificationHandler(sess.handleNotification)
 	ctx := context.Background()
 

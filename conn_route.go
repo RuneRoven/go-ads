@@ -1,6 +1,7 @@
 package ads
 
 import (
+	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -74,8 +75,7 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 	if logger == nil {
 		logger = getDefaultLogger()
 	}
-	logger.Info("registering route",
-		"remoteHost", remoteHost,
+	logCode(context.Background(), logger, slog.LevelInfo, CodeRouteRegistering, nil, "remoteHost", remoteHost,
 		"localNetID", AMSAddress{NetID: localNetID}.NetIDString(),
 		"computerName", computerName,
 		"routeName", routeName,
@@ -152,7 +152,7 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 			perr := parseRouteResponse(logger, respBuf[:n], invokeID)
 			if perr == nil {
 				if attempt > 1 {
-					logger.Info("route registered after a retransmit", "attempts", attempt)
+					logCode(context.Background(), logger, slog.LevelInfo, CodeRouteRegistered, nil, "attempts", attempt)
 				}
 				return nil
 			}
@@ -239,7 +239,7 @@ func appendNull(data []byte) []byte {
 // parseRouteResponse validates the response: cookie(4) invokeID(4) serviceId(4) AmsAddr(8)
 // tagCount(4) tags...; an invokeID other than expectedInvokeID is rejected as a spoof.
 func parseRouteResponse(logger *slog.Logger, data []byte, expectedInvokeID uint32) error {
-	logger.Debug("route response raw bytes", hexAttr("response", data), "length", len(data))
+	logger.Debug("route response raw bytes", hexAttr("response", data), slog.Int("length", len(data)))
 
 	if len(data) < 24 {
 		return fmt.Errorf("route response too short: %d bytes", len(data))
@@ -276,13 +276,13 @@ func parseRouteResponse(logger *slog.Logger, data []byte, expectedInvokeID uint3
 		if offset+int(tlen) > len(data) {
 			return fmt.Errorf("route response truncated: tag %d data exceeds response", tid)
 		}
-		logger.Debug("route response tag", "tagID", tid, "tagLen", tlen, hexAttr("tagData", data[offset:offset+int(tlen)]))
+		logger.Debug("route response tag", slog.Any("tagID", tid), slog.Any("tagLen", tlen), hexAttr("tagData", data[offset:offset+int(tlen)]))
 		if tid == tagResponseError && tlen >= 4 {
 			errCode := binary.LittleEndian.Uint32(data[offset:])
 			if errCode != 0 {
 				return fmt.Errorf("route registration failed with error code: %d", errCode)
 			}
-			logger.Info("route registration successful")
+			logCode(context.Background(), logger, slog.LevelInfo, CodeRouteRegistered, nil)
 			return nil
 		}
 		offset += int(tlen)

@@ -203,8 +203,7 @@ func (sess *Session) countSeen(count uint32, at time.Time) bool {
 	}
 	w.mu.Unlock()
 
-	sess.logger.Info("PLC online change detected; samples are flagged and reads wait until the symbols in use are checked",
-		"previous", ev.Previous, "current", ev.Current, "plcTime", ev.At)
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeSymbolOnlineChange, nil, "previous", ev.Previous, "current", ev.Current, "plcTime", ev.At)
 	sess.tellVersion(ReasonOnlineChange)
 	// A kick, not a send: a full shell queue must not stall the reader.
 	sh := sess.sh.Load()
@@ -256,8 +255,7 @@ func (sess *Session) checkPass(ctx context.Context, pass string, useTable bool) 
 		}
 		return nil
 	}
-	sess.logger.Info("symbols checked after the online change",
-		"pass", pass, "changed", changed, "took", time.Since(start).Round(time.Millisecond))
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSymbolOnlineChangeChecked, nil, "pass", pass, "changed", changed, "took", time.Since(start).Round(time.Millisecond))
 	return nil
 }
 

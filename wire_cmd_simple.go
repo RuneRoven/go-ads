@@ -35,8 +35,6 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group uint32, of
 		return nil, newError(CodeFrameEncodeFailed, "Read", err)
 	}
 
-	c.logger.Log(context.Background(), LevelTrace, "request", "request", content)
-
 	// Try to send the request
 	resp, err := c.sendRequestTo(ctx, target, CommandIDRead, request.Bytes())
 	if err != nil {
@@ -140,8 +138,6 @@ func (c *Client) WriteRead(ctx context.Context, group uint32, offset uint32, rea
 		return nil, newError(CodeFrameEncodeFailed, "WriteRead", err)
 	}
 
-	c.logger.Log(context.Background(), LevelTrace, "request", "request", request)
-
 	// Try to send the request
 	resp, err := c.sendRequest(ctx, CommandIDReadWrite, request.Bytes())
 	if err != nil {
@@ -191,7 +187,6 @@ func (c *Client) readStateOn(ctx context.Context, target AMSAddress) (response S
 		c.logger.Log(ctx, slog.LevelDebug, "error during read state", "error", err)
 		return
 	}
-	c.logger.Log(context.Background(), LevelTrace, "response from plc for state", "data", resp)
 	type readStateResponse struct {
 		Error ReturnCode
 		States

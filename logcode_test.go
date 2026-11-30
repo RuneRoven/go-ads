@@ -72,9 +72,9 @@ func TestLogCode_SourceIsCaller(t *testing.T) {
 }
 
 // Every Warn or Error log site in the package goes through logCode.
-func TestEveryWarnErrorLogHasCode(t *testing.T) {
+func TestEveryInfoWarnErrorLogHasCode(t *testing.T) {
 	for _, site := range uncodedLogSites(t) {
-		t.Errorf("%s logs at Warn or Error without a code; use logCode", site)
+		t.Errorf("%s logs at Info or above without a code; use logCode", site)
 	}
 }
 
@@ -176,13 +176,14 @@ func logSiteKey(file string, fn string, msg string) string {
 }
 
 var logMethods = map[string]int{ // method name -> index of the message argument
-	"Warn": 0, "Error": 0, "WarnContext": 1, "ErrorContext": 1, "Log": 2, "LogAttrs": 2,
+	"Info": 0, "Warn": 0, "Error": 0, "InfoContext": 1, "WarnContext": 1, "ErrorContext": 1,
+	"Log": 2, "LogAttrs": 2,
 }
 
 // quietLevels are the levels a Log call may name without a code.
-var quietLevels = map[string]bool{"slog.LevelDebug": true, "slog.LevelInfo": true, "LevelTrace": true}
+var quietLevels = map[string]bool{"slog.LevelDebug": true, "LevelTrace": true}
 
-// uncodedLogSites lists every direct Warn or Error call on a logger in the
+// uncodedLogSites lists every direct Info, Warn or Error call on a logger in the
 // package's non-test files; logCode calls are not direct calls.
 func uncodedLogSites(t *testing.T) []string {
 	t.Helper()

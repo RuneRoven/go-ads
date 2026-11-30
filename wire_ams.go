@@ -2,7 +2,6 @@ package ads
 
 import (
 	"bytes"
-	"context"
 	"encoding/binary"
 	"fmt"
 	"strconv"
@@ -121,12 +120,6 @@ func (c *Client) encodeTo(target AMSAddress, command CommandID, data []byte, inv
 	c.tx.connMu.Lock()
 	source := c.source
 	c.tx.connMu.Unlock()
-	c.logger.Log(context.Background(), LevelTrace, "Starting encoding of AMS header",
-		"command", command,
-		"target", target,
-		"source", source,
-		"ID", invokeID,
-		"length of data", len(data))
 	tcpHeader := &amsTCPHeader{
 		Unknown1: 0,
 		System:   0,
@@ -152,7 +145,5 @@ func (c *Client) encodeTo(target AMSAddress, command CommandID, data []byte, inv
 	if err := binary.Write(buff, binary.LittleEndian, data); err != nil {
 		return nil, newError(CodeFrameEncodeFailed, "", err)
 	}
-	c.logger.Log(context.Background(), LevelTrace, "data to transmit", "data", data)
-	c.logger.Log(context.Background(), LevelTrace, "The encoded AMS header:", hexAttr("bytes", buff.Bytes()))
 	return buff.Bytes(), nil
 }

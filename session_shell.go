@@ -2,6 +2,7 @@ package ads
 
 import (
 	"context"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -260,8 +261,7 @@ func (sh *shell) runRuntime(a action) {
 		sess.cache.lock.Unlock()
 		sess.forgetOnlineChangeWatch()
 	case actRuntimeOff:
-		sess.logger.Info("this device does not answer on the system service port; runtime-state reporting is off for this session, and symbol calls will be attempted as before",
-			"port", uint32(PortSystemService), "attempts", a.Refusals)
+		logCode(context.Background(), sess.logger, slog.LevelInfo, CodeRuntimeStateUnavailable, nil, "port", uint32(PortSystemService), "attempts", a.Refusals)
 	case actLogUnexpected:
 		sess.logger.Debug("state table: unexpected event", "reason", a.Reason)
 	default:
@@ -338,7 +338,7 @@ func (sh *shell) pollState(gen uint64) {
 
 // runtimeChanged reports a change the PLC answered, and acts on a return to RUN.
 func (sess *Session) runtimeChanged(from ADSState, to ADSState) {
-	sess.logger.Info("PLC runtime state changed", "from", from, "to", to)
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeRuntimeStateChanged, nil, "from", from, "to", to)
 	switch {
 	case from == ADSStateRun:
 		sess.emit(Event{Kind: EventRuntimeLeftRun, State: to, Err: newError(CodeRuntimeNotRunning, "", nil)})
