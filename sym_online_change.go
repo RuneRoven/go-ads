@@ -318,7 +318,7 @@ func (sess *Session) awaitReload(ctx context.Context) error {
 		case <-ctx.Done():
 			return fmt.Errorf("waiting for the symbol reload: %w", ctx.Err())
 		case <-sess.lifecycle.closedCh:
-			return fmt.Errorf("waiting for the symbol reload: %w", ErrDisconnected)
+			return newError(CodeSessionDisconnected, "waiting for the symbol reload", nil)
 		case <-time.After(20 * time.Millisecond):
 		}
 	}

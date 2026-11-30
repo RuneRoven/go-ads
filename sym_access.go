@@ -190,7 +190,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			sess.logger.Debug("error getting symbol for batch read", "error", err, "symbol", name)
 			failed = append(failed, BatchItemError{
 				Symbol:  name,
-				Skipped: fmt.Errorf("%w: %w", ErrBatchSymbolUnresolved, err),
+				Skipped: newError(CodeSymbolNotFound, "", err),
 			})
 			continue
 		}
@@ -369,7 +369,7 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 			sess.logger.Debug("error getting symbol for batch write", "error", err, "symbol", name)
 			failed = append(failed, BatchItemError{
 				Symbol:  name,
-				Skipped: fmt.Errorf("%w: %w", ErrBatchSymbolUnresolved, err),
+				Skipped: newError(CodeSymbolNotFound, "", err),
 			})
 			continue
 		}

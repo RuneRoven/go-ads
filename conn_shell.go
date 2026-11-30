@@ -80,7 +80,7 @@ func (sh *shell) runConn(a action) {
 		sh.connWork(a.Gen, func(ctx context.Context) connEvent {
 			ev := sh.stepResult(sh.steps.reload(ctx, a.First), true)
 			// Waiting for RUN needs the runtime poll; without it a retry finds out.
-			ev.NotRunning = errors.Is(ev.Err, ErrRuntimeNotRunning) && !sess.stateWatchDisabled
+			ev.NotRunning = errors.Is(ev.Err, CodeRuntimeNotRunning) && !sess.stateWatchDisabled
 			return ev
 		})
 	case actCheck:
@@ -227,7 +227,7 @@ func (sh *shell) connPublished(state SessionState) {
 	// A drop during Connect was left to its steps; one they did not meet is
 	// reported now.
 	if c := sess.client.Load(); c != nil && c.tx.disconnected.Load() {
-		sh.connLater = append(sh.connLater, connEvent{Kind: connKindTransportError, Gen: sh.conn.gen, Err: ErrTransportClosed, Unserved: !c.wasEstablished()})
+		sh.connLater = append(sh.connLater, connEvent{Kind: connKindTransportError, Gen: sh.conn.gen, Err: transportClosed(), Unserved: !c.wasEstablished()})
 	}
 }
 

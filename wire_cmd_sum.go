@@ -617,7 +617,7 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 			// Not a PLC verdict: the transport or the context failed, and every
 			// further Add would burn its own timeout on a connection that is gone.
 			transport[i] = err
-			results[i].Skipped = fmt.Errorf("%w: %w", ErrNotificationTransportFailure, err)
+			results[i].Skipped = newError(CodeNotifAddTransportFailed, "", err)
 			return true
 		}
 		results[i].Error = rc
@@ -631,7 +631,7 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 	// Adds already in flight when the transport failed keep their outcome: one that
 	// succeeded is registered on the PLC and must be bound, not abandoned.
 	for j := started; j < len(requests); j++ {
-		results[j].Skipped = fmt.Errorf("%w: batch aborted at item %d", ErrNotificationTransportFailure, failedAt)
+		results[j].Skipped = newError(CodeNotifAddTransportFailed, "", fmt.Errorf("batch aborted at item %d", failedAt))
 		report(j)
 	}
 	logCode(ctx, c.logger, slog.LevelWarn, CodeNotifAddTransportFailed, transport[failedAt], "index", failedAt, "abandoned", len(requests)-started, "step", "single-add fallback")

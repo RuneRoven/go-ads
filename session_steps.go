@@ -128,7 +128,7 @@ func (sess *Session) dropped(c *Client, gen uint64) {
 		}
 	}
 	if sh := sess.sh.Load(); sh != nil {
-		sh.postAsync(shellMsg{conn: &connEvent{Kind: connKindTransportError, Gen: gen, Err: ErrTransportClosed, Unserved: !c.wasEstablished()}})
+		sh.postAsync(shellMsg{conn: &connEvent{Kind: connKindTransportError, Gen: gen, Err: transportClosed(), Unserved: !c.wasEstablished()}})
 	}
 }
 

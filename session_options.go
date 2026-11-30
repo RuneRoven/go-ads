@@ -282,7 +282,7 @@ func WithStrictReconnect(maxAttempts int) SessionOption {
 }
 
 // WithAutoReconnect controls whether a dropped TCP connection is redialed. Default true. When
-// disabled, a drop leaves the session Disconnected, pending and later RPCs return ErrDisconnected,
+// disabled, a drop leaves the session Disconnected, pending and later RPCs return CodeSessionDisconnected,
 // and the caller must call Reconnect() to re-establish it.
 func WithAutoReconnect(enabled bool) SessionOption {
 	return func(s *Session) {

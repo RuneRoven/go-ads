@@ -99,7 +99,7 @@ var (
 	soAcceptPaused = subsDo("accept, pending until RUN", func(m *subsMachine) []action { return m.acceptPaused(m.ev) })
 	soUnwant       = subsDo("unwant", func(m *subsMachine) []action { return m.unwant(m.ev) })
 	soUnwantNow    = subsDo("unwant, owed", func(m *subsMachine) []action { return m.unwantNow(m.ev) })
-	soRefuseDown   = subsDo("refuse: disconnected", subsReply(newError(CodeSessionDisconnected, "", ErrDisconnected)))
+	soRefuseDown   = subsDo("refuse: disconnected", subsReply(newError(CodeSessionDisconnected, "", nil)))
 	soRefuseClosed = subsDo("refuse: closed", subsReply(errSessionClosed))
 	soItem         = subsDo("bind", func(m *subsMachine) []action { return m.item(m.ev.Item) })
 	soOweLate      = subsDo("owe late handle", func(m *subsMachine) []action {
@@ -567,7 +567,7 @@ func (m *subsMachine) unwantNow(ev subsEvent) []action {
 		// Ours go now, under no caller; the caller hears the refusal.
 		out := m.unwant(subsEvent{Kind: ev.Kind, Handles: ours})
 		delete(m.waiters, 0)
-		return append(out, actReply{ReqID: ev.ReqID, Err: newError(CodeSessionDisconnected, "", ErrDisconnected)})
+		return append(out, actReply{ReqID: ev.ReqID, Err: newError(CodeSessionDisconnected, "", nil)})
 	}
 	out := m.unwant(ev)
 	for _, h := range ev.Handles {

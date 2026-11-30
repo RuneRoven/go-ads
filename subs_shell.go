@@ -31,7 +31,7 @@ func (sh *shell) handleSubs(msg shellMsg) {
 	switch ev.Kind {
 	case subsKindAdd:
 		if !sh.bindChannel(msg.ch) {
-			msg.reply <- actReply{ReqID: ev.ReqID, Err: newError(CodeNotifChannelMismatch, "", ErrNotificationChannelMismatch)}
+			msg.reply <- actReply{ReqID: ev.ReqID, Err: newError(CodeNotifChannelMismatch, "", nil)}
 			return
 		}
 	case subsKindItem:

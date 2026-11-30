@@ -114,78 +114,76 @@ type sentinel string
 
 func (e sentinel) Error() string { return string(e) }
 
-// Connection and session errors.
+// The v2.3 sentinels. Each is matched by the codes named in its Deprecated line;
+// errors.Is keeps working for old callers until the next major version.
 const (
-	// ErrRouterMemoryLow marks a subscription the library did not send because
-	// the PLC's AMS router would have been left with less than its reserve.
+	// ErrRouterMemoryLow: a subscription not sent: the PLC router would drop below its reserve.
+	//
+	// Deprecated: match CodeRouterMemoryLow with errors.Is.
 	ErrRouterMemoryLow sentinel = "subscribing would leave the PLC router too little memory"
-	// ErrDisconnected indicates the underlying TCP connection is not available —
-	// either Close() has been called or a reconnect has failed. Callers should use
-	// errors.Is(err, ErrDisconnected) to detect this case. After Close, or once
-	// reconnecting gave up, the error also matches ErrTransportClosed.
+	// ErrDisconnected: no connection: not connected yet, closed, or reconnecting gave up.
+	//
+	// Deprecated: match CodeSessionDisconnected, CodeSessionNotConnected or CodeSessionClosed with errors.Is.
 	ErrDisconnected sentinel = "connection is disconnected"
-	// ErrRuntimeNotRunning is returned by symbol and subscription calls when the
-	// system service reports the runtime is not in RUN. A refusal, not a retry: in
-	// CONFIG the runtime port does not exist, so the call cannot succeed and attempting
-	// it only yields a misleading AMS "port not found". The session keeps polling.
+	// ErrRuntimeNotRunning: the PLC runtime is not in RUN.
+	//
+	// Deprecated: match CodeRuntimeNotRunning with errors.Is.
 	ErrRuntimeNotRunning sentinel = "ads: PLC runtime is not in RUN"
-	// ErrTransportClosed is returned by every Client method after the underlying
-	// TCP transport has been closed (Close called, drop detected, dial failed).
-	// Callers reconstruct a new *Client to re-establish.
+	// ErrTransportClosed: the client's transport is closed.
+	//
+	// Deprecated: match CodeTCPClosed or CodeSessionClosed with errors.Is.
 	ErrTransportClosed sentinel = "ads: client transport closed"
-	// ErrRouteNotServed reports a connection that was dropped without ever carrying
-	// an AMS frame: the addressing or the route is the thing to look at. Distinct
-	// from ErrEstablishedDropped so a consumer can branch without matching strings.
+	// ErrRouteNotServed: dropped before any frame: check the route and addressing.
+	//
+	// Deprecated: match CodeRouteNotServed with errors.Is.
 	ErrRouteNotServed sentinel = "connection dropped before the PLC served any frame"
-	// ErrRouterUnresponsive reports a PLC whose AMS router answered nothing, on TCP
-	// or UDP 48899, for long enough that the route could not be checked. Nothing to
-	// fix: retry. Measured at ~8s after a client restart on a TC3 4024.
+	// ErrRouterUnresponsive: the PLC's AMS router answered nothing; retry.
+	//
+	// Deprecated: match CodeRouterUnresponsive with errors.Is.
 	ErrRouterUnresponsive sentinel = "the PLC's AMS router answered nothing; it is briefly unreachable, not misconfigured"
-	// ErrEstablishedDropped reports a connection that had carried AMS frames and was
-	// then dropped. The route existed, so suspect eviction by another client on this
-	// host IP, a runtime restart, or the network path.
+	// ErrEstablishedDropped: a connection that had carried frames was dropped.
+	//
+	// Deprecated: match CodeTCPDroppedEstablished with errors.Is.
 	ErrEstablishedDropped sentinel = "established connection dropped by the PLC or the network"
-)
-
-// Reasons a batch subscribe skipped an entry (SumNotificationResult.Skipped), wrapped with the
-// symbol name; branch with errors.Is. Stranded/transport are retryable, duplicate/mismatch are not.
-const (
-	// ErrNotificationDuplicate — the symbol already has an active notification.
+	// ErrNotificationDuplicate: the symbol already has a subscription.
+	//
+	// Deprecated: match CodeNotifDuplicate with errors.Is.
 	ErrNotificationDuplicate sentinel = "symbol already subscribed"
-	// ErrNotificationChannelMismatch — all notifications on one connection must
-	// share a single updateReceiver channel.
+	// ErrNotificationChannelMismatch: all subscriptions of a session share one update channel.
+	//
+	// Deprecated: match CodeNotifChannelMismatch with errors.Is.
 	ErrNotificationChannelMismatch sentinel = "all notifications on a connection must use the same updateReceiver channel"
-	// ErrNotificationSymbolVanished — the symbol left the cache between resolve
-	// and commit (online change, or a concurrent LoadSymbols).
+	// ErrNotificationSymbolVanished: the symbol left the cache during the subscribe.
+	//
+	// Deprecated: match CodeNotifSymbolVanished with errors.Is.
 	ErrNotificationSymbolVanished sentinel = "symbol removed from cache during subscribe"
-	// ErrNotificationStrandedByReload — the cache was reloaded mid-batch, so this registration is
-	// gone. Retryable: re-subscribe.
+	// ErrNotificationStrandedByReload: a reload during the batch subscribe stranded this entry.
+	//
+	// Deprecated: match CodeNotifSymbolVanished with errors.Is.
 	ErrNotificationStrandedByReload sentinel = "symbol cache reloaded during batch subscribe"
-	// ErrNotificationTransportFailure — the batch could not be sent.
+	// ErrNotificationTransportFailure: the batch subscribe could not be sent.
+	//
+	// Deprecated: match CodeNotifAddTransportFailed with errors.Is.
 	ErrNotificationTransportFailure sentinel = "batch transport failure"
-)
-
-// Reasons the library, not the PLC, produced no value for a batch item. They sit in
-// BatchItemError.Skipped, wrapping any cause, so errors.Is matches both.
-const (
-	// ErrBatchSymbolUnresolved: the symbol could not be resolved to an address,
-	// so the item was never put on the wire.
+	// ErrBatchSymbolUnresolved: the batch item's symbol could not be resolved.
+	//
+	// Deprecated: match CodeSymbolNotFound with errors.Is.
 	ErrBatchSymbolUnresolved sentinel = "symbol could not be resolved for batch"
-
-	// ErrBatchValueUnserializable: the value could not be encoded for the symbol's type,
-	// so the write never hit the wire (e.g. a type change under an online change).
+	// ErrBatchValueUnserializable: the batch item's value could not be encoded.
+	//
+	// Deprecated: match CodeValueUnserializable with errors.Is.
 	ErrBatchValueUnserializable sentinel = "value could not be serialized for batch write"
-
-	// ErrBatchValueUnparsable: the PLC answered but the bytes did not decode
-	// against the cached type — the shape an undetected online change takes.
+	// ErrBatchValueUnparsable: the batch item's bytes did not decode.
+	//
+	// Deprecated: match CodeValueUnparsable with errors.Is.
 	ErrBatchValueUnparsable sentinel = "batch value could not be parsed"
-
-	// ErrBatchSymbolVanished: the cache entry disappeared mid-roundtrip
-	// (loadSymbols swapped the cache), so the PLC's answer has nowhere to land.
+	// ErrBatchSymbolVanished: the symbol left the cache during the batch.
+	//
+	// Deprecated: match CodeSymbolCacheStranded with errors.Is.
 	ErrBatchSymbolVanished sentinel = "symbol removed from cache during batch"
-
-	// ErrBatchNoResult: the PLC's response carried fewer items than the request,
-	// so this item has no verdict at all.
+	// ErrBatchNoResult: the PLC answered no result for the batch item.
+	//
+	// Deprecated: match CodeReadNoResult or CodeWriteNoResult with errors.Is.
 	ErrBatchNoResult sentinel = "no result returned for symbol"
 )
 

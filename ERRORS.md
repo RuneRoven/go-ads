@@ -69,7 +69,7 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.session.close_failed` | bug | Close returned an error in the stale-detection path |  |
 | `ads.session.close_timeout` | transient | Close went on before the PLC resources were released |  |
 | `ads.session.closed` | transient | session closed while an operation ran | `ErrDisconnected`, `ErrTransportClosed` |
-| `ads.session.disconnected` | transient | the session lost its connection; no data is read until it reconnects |  |
+| `ads.session.disconnected` | transient | the session lost its connection; no data is read until it reconnects | `ErrDisconnected` |
 | `ads.session.flapping` | plc | the connection keeps dropping soon after each reconnect; cooling down before the next |  |
 | `ads.session.handshake_unbalanced` | bug | handshake counter imbalance |  |
 | `ads.session.not_connected` | config | call before Connect | `ErrDisconnected` |

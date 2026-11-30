@@ -91,6 +91,11 @@ func requestAborted(err error) error {
 // transportClosed is the error for a request on a connection that is gone.
 func transportClosed() error { return newError(CodeTCPClosed, "", nil) }
 
+// isTransportClosed reports a closed client or session: no request can be sent.
+func isTransportClosed(err error) bool {
+	return errors.Is(err, CodeTCPClosed) || errors.Is(err, CodeSessionClosed)
+}
+
 // AMSError is a rejection from the AMS router, not a verdict about any ADS item:
 // the request never reached a service that could answer. A system in CONFIG
 // answers 0x06 for every request to a runtime port. Branch with errors.Is against

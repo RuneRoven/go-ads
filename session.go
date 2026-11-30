@@ -612,7 +612,7 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 			if err != nil {
 				// A device answering on a connection IT opens cannot pass this probe however healthy
 				// the route is (replies go to the other socket); try the fallback before condemning it.
-				if errors.Is(err, ErrRuntimeNotRunning) {
+				if errors.Is(err, CodeRuntimeNotRunning) {
 					// The route works; the runtime does not. Come up and wait — the
 					// state poll and the gates on the symbol calls carry it from here.
 					haveVersion = false
@@ -640,17 +640,16 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 		haveVersion = err == nil
 		switch {
 		case err == nil:
-		case errors.Is(err, ErrTransportClosed):
-			// Link died mid-connect: reporting success hands back a dead session. A sentinel in the
+		case isTransportClosed(err):
+			// Link died mid-connect: reporting success hands back a dead session. The code of the
 			// RETURNED error carries the addressing hint, chosen by whether any frame ever arrived.
 			hint := resetAfterConnectHint(sess.sourceAddr(), sess.target)
-			verdict := ErrRouteNotServed
+			verdict := CodeRouteNotServed
 			if c := sess.client.Load(); c != nil && c.wasEstablished() {
 				hint = establishedDropHint()
-				verdict = ErrEstablishedDropped
+				verdict = CodeTCPDroppedEstablished
 			}
-			return fmt.Errorf("transport dropped during connect to %s: %w: %w (%s)",
-				sess.ip, verdict, err, hint)
+			return newError(verdict, "Connect", fmt.Errorf("%s (%s): %w", sess.ip, hint, err))
 		case isUnservedError(err):
 			// Second opinion before condemning the link: ReadState is universally supported, so
 			// silence on it too means the device is not talking to us.
@@ -712,7 +711,7 @@ const (
 // var, not const: tests shorten it rather than waiting out the real grace.
 var routerDeafGrace = 20 * time.Second
 
-// awaitRouterAwake waits until the router answers identify, else ErrRouterUnresponsive after
+// awaitRouterAwake waits until the router answers identify, else CodeRouterUnresponsive after
 // routerDeafGrace. Identify needs no route or slot; silence means the router serves nobody.
 func (sess *Session) awaitRouterAwake(ctx context.Context) error {
 	deadline := time.Now().Add(routerDeafGrace)
@@ -731,7 +730,7 @@ func (sess *Session) awaitRouterAwake(ctx context.Context) error {
 			return fmt.Errorf("waiting for the PLC's AMS router: %w", ctx.Err())
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("%w: no identify answer in %v", ErrRouterUnresponsive, routerDeafGrace)
+			return newError(CodeRouterUnresponsive, "", fmt.Errorf("no identify answer in %v", routerDeafGrace))
 		}
 		if attempt == 1 {
 			sess.logger.Info("the PLC's AMS router is not answering; waiting for it rather than assuming the route is missing",
@@ -872,7 +871,7 @@ func isTransportDead(err error) bool {
 	if err == nil {
 		return false
 	}
-	return errors.Is(err, ErrTransportClosed) ||
+	return isTransportClosed(err) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, syscall.ECONNRESET)
 }
@@ -1013,9 +1012,9 @@ func (sess *Session) awaitRouteActive(ctx context.Context, deadline time.Time) (
 		if serr == nil && state != ADSStateRun {
 			sess.route.routeProbeFailures.Store(0)
 			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state), "probeAttempts", attempt, "step", "route active")
-			// ErrRuntimeNotRunning, not (0, nil): the route is proven but no version was read, and a
+			// CodeRuntimeNotRunning, not (0, nil): the route is proven but no version was read, and a
 			// fake 0 disables online-change detection and skips the liveness block.
-			return 0, fmt.Errorf("route is served but %w (ADS state %d)", ErrRuntimeNotRunning, uint16(state))
+			return 0, newError(CodeRuntimeNotRunning, "", fmt.Errorf("route is served; ADS state %d", uint16(state)))
 		}
 		if !time.Now().Before(deadline) {
 			break
@@ -1359,7 +1358,7 @@ func (sess *Session) Close() error {
 }
 
 // errSessionClosed is returned by every call after Close, or after reconnecting
-// gave up. It matches both ErrDisconnected and ErrTransportClosed.
+// gave up. Old callers still match it with ErrDisconnected and ErrTransportClosed.
 var errSessionClosed error = newError(CodeSessionClosed, "", nil)
 
 // requireClient refuses a call on a closed session, or one made before Connect
@@ -1400,9 +1399,9 @@ func isUnservedError(err error) bool {
 	if errors.As(err, &rc) {
 		return false // the PLC answered, even if the answer was an error
 	}
-	// ErrTransportClosed means the link died under us, which is a drop rather
+	// A closed transport means the link died under us, which is a drop rather
 	// than a refusal to serve — only a plain deadline counts here.
-	return errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, ErrTransportClosed)
+	return errors.Is(err, context.DeadlineExceeded) && !isTransportClosed(err)
 }
 
 // giveUpReconnecting ends a reconnect for good: FSM to Closed, resources released, closedCh
@@ -2032,7 +2031,7 @@ func (sess *Session) RuntimeState(ctx context.Context) (ADSState, error) {
 func (sess *Session) readRuntimeState(ctx context.Context, quiet bool) (ADSState, error) {
 	c := sess.client.Load()
 	if c == nil {
-		return ADSStateInvalid, ErrTransportClosed
+		return ADSStateInvalid, transportClosed()
 	}
 	if quiet {
 		c.beginHandshake()
@@ -2080,8 +2079,7 @@ func runtimeDefinitelyNotServing(state ADSState) bool {
 
 func (sess *Session) requireRunningRuntime(what string) error {
 	if state, known := sess.knownRuntimeState(); known && runtimeDefinitelyNotServing(state) {
-		return fmt.Errorf("%s: %w (ADS state %d); the runtime port is not serving, so this cannot succeed until it returns to RUN",
-			what, ErrRuntimeNotRunning, uint16(state))
+		return newError(CodeRuntimeNotRunning, what, fmt.Errorf("ADS state %d", uint16(state)))
 	}
 	return nil
 }

@@ -85,8 +85,8 @@ func TestAddSymbolNotification_ChannelMismatchRejected(t *testing.T) {
 	if err == nil {
 		t.Fatal("AddSymbolNotification with mismatched channel: err = nil, want error")
 	}
-	if !strings.Contains(err.Error(), "same updateReceiver channel") {
-		t.Errorf("err = %v, want channel-mismatch message", err)
+	if !errors.Is(err, CodeNotifChannelMismatch) || !errors.Is(err, ErrNotificationChannelMismatch) {
+		t.Errorf("err = %v, want %s, also matched by the old sentinel", err, CodeNotifChannelMismatch)
 	}
 }
 

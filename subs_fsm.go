@@ -650,7 +650,7 @@ func (m *subsMachine) enterSuspended(_ time.Time) []action {
 	for _, w := range m.waiters {
 		for _, k := range w.keys {
 			if _, done := w.results[k]; !done {
-				w.results[k] = SumNotificationResult{Skipped: newError(CodeSessionDisconnected, "", ErrDisconnected)}
+				w.results[k] = SumNotificationResult{Skipped: newError(CodeSessionDisconnected, "", nil)}
 			}
 		}
 		for _, h := range w.handles {

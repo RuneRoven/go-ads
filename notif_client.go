@@ -661,7 +661,7 @@ func (sess *Session) heartbeatAllowedMisses() int {
 func (sess *Session) registerBeat(ctx context.Context) (uint32, error) {
 	c := sess.client.Load()
 	if c == nil {
-		return 0, newError(CodeSessionDisconnected, "", ErrDisconnected)
+		return 0, newError(CodeSessionDisconnected, "", nil)
 	}
 	// Cyclic, one byte, on the symbol-version group: runtime-served, so it dies with the runtime's
 	// table (the event detected), always present, and its payload is the version.

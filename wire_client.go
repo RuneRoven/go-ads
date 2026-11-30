@@ -135,7 +135,7 @@ type NotificationHandler func(ctx context.Context, handle uint32, timestamp uint
 
 // Client is a thin RPC layer: one TCP connection, raw AMS framing, requests
 // multiplexed by InvokeID. No cache, FSM or reconnect. Once closed or dropped,
-// every public method returns ErrTransportClosed.
+// every public method returns CodeTCPClosed.
 type Client struct {
 	ip   string
 	port int
@@ -159,7 +159,7 @@ type Client struct {
 	notify   NotificationHandler
 
 	// ondrop is invoked once on a listen/transmitWorker error; nil means raw Client
-	// (callers see ErrTransportClosed). Session installs one that tells its conn table.
+	// (callers see CodeTCPClosed). Session installs one that tells its conn table.
 	ondropMu    sync.RWMutex
 	ondrop      func()
 	ondropFired atomic.Bool // listen and transmitWorker can both report the same drop
@@ -310,7 +310,7 @@ func newClient(conn net.Conn, cfg clientConfig) *Client {
 // Close cancels worker goroutines, closes the TCP connection, and waits for
 // workers to exit. Idempotent: subsequent calls are no-ops returning nil.
 // Sets tx.disconnected so any subsequent RPC method returns
-// ErrTransportClosed immediately.
+// CodeTCPClosed immediately.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
 		c.tx.disconnected.Store(true)
@@ -876,7 +876,7 @@ func (c *Client) send(data []byte) ([]byte, error) {
 }
 
 // sendRequest is the single-shot RPC behind every Client method; ctx merges with requestTimeout.
-// No retry: a dead transport returns ErrTransportClosed, mid-flight drops surface as ctx errors.
+// No retry: a dead transport returns CodeTCPClosed, mid-flight drops surface as ctx errors.
 func (c *Client) sendRequest(ctx context.Context, command CommandID, data []byte) ([]byte, error) {
 	return c.sendRequestTo(ctx, c.target, command, data)
 }

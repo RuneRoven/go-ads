@@ -825,8 +825,9 @@ func TestIsTransportDead_TransportLevel(t *testing.T) {
 		want bool
 	}{
 		{"nil → not retryable", nil, false},
-		{"ErrTransportClosed", ErrTransportClosed, true},
-		{"wrapped ErrTransportClosed", fmt.Errorf("send: %w", ErrTransportClosed), true},
+		{"closed transport", transportClosed(), true},
+		{"wrapped closed transport", fmt.Errorf("send: %w", transportClosed()), true},
+		{"closed session", errSessionClosed, true},
 		{"bare io.EOF", io.EOF, true},
 		{"wrapped io.EOF", fmt.Errorf("recv: %w", io.EOF), true},
 		{"context.DeadlineExceeded → not retryable (caller-ctx)", context.DeadlineExceeded, false},

@@ -175,7 +175,7 @@ var catalog = map[Code]codeDef{
 	CodeTargetDiscoveryFailed:           {category: CategoryConfig, doc: "target address could not be discovered"},
 	CodeTargetPortNotFound:              {category: CategoryConfig, doc: "AMS port not served. In CONFIG this is plc: see ads.runtime.not_running"},
 	CodeTargetUnreachable:               {category: CategoryConfig, doc: "router does not know the target NetID"},
-	CodeSessionDisconnected:             {category: CategoryTransient, doc: "the session lost its connection; no data is read until it reconnects"},
+	CodeSessionDisconnected:             {category: CategoryTransient, sentinels: []error{ErrDisconnected}, doc: "the session lost its connection; no data is read until it reconnects"},
 	CodeSessionReconnectFailed:          {category: CategoryTransient, doc: "a reconnect attempt failed; retrying"},
 	CodeSessionReconnectExhausted:       {category: CategoryTransient, doc: "reconnect attempts exhausted; the session is closed"},
 	CodeSessionFlapping:                 {category: CategoryPLC, doc: "the connection keeps dropping soon after each reconnect; cooling down before the next"},
