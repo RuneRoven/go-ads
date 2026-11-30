@@ -121,8 +121,7 @@ func (c *callbacks) call(it cbItem) {
 		what = it.ev.Kind.String()
 	}
 	warn := time.AfterFunc(c.slow, func() {
-		logCode(context.Background(), c.logger, slog.LevelWarn, CodeCallbackSlow, nil,
-			"an event callback has been running for a while; later events wait for it", "kind", what, "after", c.slow)
+		logCode(context.Background(), c.logger, slog.LevelWarn, CodeCallbackSlow, nil, "kind", what, "after", c.slow)
 	})
 	defer warn.Stop()
 	switch {

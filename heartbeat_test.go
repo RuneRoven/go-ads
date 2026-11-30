@@ -843,7 +843,7 @@ func TestHeartbeat_ConfigPausesSubscriptions(t *testing.T) {
 	for _, r := range logs.recordsByLevel(slog.LevelError) {
 		t.Errorf("Error logged while the runtime was known to be in CONFIG: %q", r.Message)
 	}
-	if n := logs.countByMessage("subscriptions wait for the PLC runtime to return to RUN"); n != 1 {
+	if n := logs.countByAttr("step", "subscriptions wait"); n != 1 {
 		t.Errorf("%d pause messages during one CONFIG phase, want 1", n)
 	}
 }
@@ -1322,24 +1322,24 @@ func TestWarnIfFlapping_ReportsOncePerConnection(t *testing.T) {
 	logs := &testLogHandler{}
 	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
 	sess.logger = slog.New(logs)
-	const msg = "the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load"
+	code := string(CodeNotifRecoveryFlapping)
 
 	sess.warnIfFlapping(flappingAfter - 1)
-	if n := logs.countByMessage(msg); n != 0 {
+	if n := logs.countByAttr("code", code); n != 0 {
 		t.Fatalf("reported after %d recoveries, before the threshold", flappingAfter-1)
 	}
 	sess.warnIfFlapping(flappingAfter)
 	sess.warnIfFlapping(flappingAfter + 1)
 	errs := 0
 	for _, r := range logs.recordsByLevel(slog.LevelError) {
-		if r.Message == msg {
+		if r.Attrs["code"] == code {
 			errs++
 		}
 	}
 	if errs != 1 {
 		t.Errorf("%d Error reports for one flapping connection, want 1", errs)
 	}
-	if n := logs.countByMessage(msg); n != 2 {
+	if n := logs.countByAttr("code", code); n != 2 {
 		t.Errorf("%d reports in all, want 2 (the repeat at Debug)", n)
 	}
 }
@@ -1389,10 +1389,19 @@ func TestHeartbeat_EveryRepeatCollapseIsAnError(t *testing.T) {
 
 	// No beat ever arrives: every restore is lost again at once.
 	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) && logs.countByMessage("the PLC dropped the subscriptions again soon after they were restored") < 2 {
+	collapses := func() int { // a silence report with retry: dropped again soon after a restore
+		n := 0
+		for _, r := range logs.all() {
+			if _, retry := r.Attrs["retry"]; retry && r.Attrs["code"] == string(CodeNotifHeartbeatSilent) {
+				n++
+			}
+		}
+		return n
+	}
+	for time.Now().Before(deadline) && collapses() < 2 {
 		time.Sleep(50 * time.Millisecond)
 	}
-	if n := logs.countByMessage("the PLC dropped the subscriptions again soon after they were restored"); n < 2 {
+	if n := collapses(); n < 2 {
 		t.Errorf("%d repeat-collapse messages in 5 s, want at least 2", n)
 	}
 	for _, r := range logs.all() {

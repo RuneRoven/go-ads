@@ -261,8 +261,9 @@ func TestHeartbeat_WatcherSurvivesTransportEscalation(t *testing.T) {
 	}
 
 	srv.answerViaPeerConnection("127.0.0.1:1") // the PLC stops answering anything
-	const escalated = "no frame has arrived on either socket; treating the transport as dead and reconnecting"
-	waitUntil(t, 15*time.Second, "the watcher to escalate", func() bool { return logs.findByMessage(escalated) != nil })
+	waitUntil(t, 15*time.Second, "the watcher to escalate", func() bool {
+		return logs.findByAttr("code", string(CodeTCPLinkSilent)) != nil
+	})
 	srv.peerAddr.Store(nil) // and answers again
 	waitUntil(t, 15*time.Second, "the reconnect", func() bool {
 		return sess.lifecycle.state.load() == SessionStateConnected

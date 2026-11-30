@@ -527,6 +527,33 @@ func (h *testLogHandler) recordsByLevel(level slog.Level) []logRecord {
 	return out
 }
 
+// findByAttr is the first record whose attribute key equals val.
+func (h *testLogHandler) findByAttr(key string, val string) *logRecord {
+	root := h.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	for _, r := range root.records {
+		if r.Attrs[key] == val {
+			return &r
+		}
+	}
+	return nil
+}
+
+// countByAttr counts the records whose attribute key equals val.
+func (h *testLogHandler) countByAttr(key string, val string) int {
+	root := h.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	n := 0
+	for _, r := range root.records {
+		if r.Attrs[key] == val {
+			n++
+		}
+	}
+	return n
+}
+
 // countByMessage reports how many records contain msg, to tell "happened at all"
 // from "happened once rather than every tick".
 func (h *testLogHandler) countByMessage(msg string) int {

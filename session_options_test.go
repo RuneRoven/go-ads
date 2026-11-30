@@ -79,7 +79,7 @@ func TestWithSymbolVersionStrategy_InvalidFallsBack(t *testing.T) {
 	if s.versionStrategy != SymbolVersionAutoReload {
 		t.Errorf("strategy = %v, want fallback AutoReload", s.versionStrategy)
 	}
-	if !strings.Contains(buf.String(), "invalid SymbolVersionStrategy") {
+	if !strings.Contains(buf.String(), "option=SymbolVersionStrategy") {
 		t.Errorf("expected Warn log; got %q", buf.String())
 	}
 }
@@ -193,7 +193,7 @@ func TestWithLocalBindIP(t *testing.T) {
 		if s.localBindIP != nil {
 			t.Errorf("invalid IP should leave localBindIP nil, got %v", s.localBindIP)
 		}
-		if rec := handler.findByMessage("WithLocalBindIP: invalid IP"); rec == nil {
+		if rec := handler.findByAttr("option", "WithLocalBindIP"); rec == nil {
 			t.Error("expected Warn log for invalid IP, got none")
 		}
 	})

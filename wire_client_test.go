@@ -599,7 +599,7 @@ func TestHandleReceive_TooShort(t *testing.T) {
 	// Less than 32 bytes — should return early
 	conn.client.Load().handleReceive(ctx, []byte{1, 2, 3, 4, 5})
 
-	if logs.findByMessage("header too short") == nil {
+	if logs.findByAttr("step", "header too short") == nil {
 		t.Error("short packet did not hit the length guard; it fell through to header decode")
 	}
 	if len(conn.client.Load().tx.activeRequests) != 0 {
@@ -1207,7 +1207,7 @@ func TestReadFrames_SourceRaceWithLocalHandshake(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	logged := false
 	for time.Now().Before(deadline) {
-		if handler.findByMessage("PLC closed connection, transport down") != nil {
+		if handler.findByMessage(codeText(CodeRouteNotServed)) != nil {
 			logged = true
 			break
 		}

@@ -100,7 +100,7 @@ func (sess *Session) watchOnlineChanges(ctx context.Context) {
 		return
 	}
 	w.absent.Store(true)
-	logCode(ctx, sess.logger, sess.gate.once(0, "onlineChangeCounterMissing", slog.LevelWarn), CodeCapabilityNoOnlineChangeCounter, nil, "this PLC has no online-change counter: an online change that changes a variable's type can deliver wrong values until the symbols in use are checked again", "checkedEvery", sess.onlineChangeRecheck, "detail", "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download")
+	logCode(ctx, sess.logger, sess.gate.once(0, "onlineChangeCounterMissing", slog.LevelWarn), CodeCapabilityNoOnlineChangeCounter, nil, "checkedEvery", sess.onlineChangeRecheck, "detail", "TwinCAT 3 has TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt; on TwinCAT 2 link TcSystem.lib and export SYSTEMINFO, or load changes with a full download")
 	w.recheck.Do(func() {
 		if sess.onlineChangeRecheck > 0 {
 			sess.goViaShell(sess.recheckSymbolsPeriodically)
@@ -224,7 +224,7 @@ const onlineChangeSettle = time.Second
 func (sess *Session) checkOnlineChange(ctx context.Context, mode checkMode, snap *staleSnapshot) error {
 	switch mode {
 	case checkFull:
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, nil, "checking the symbols after an online change kept failing; reloading all symbols and re-subscribing")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, nil, "step", "online-change check kept failing; reloading all")
 		return sess.reloadSymbolsAndResubscribe(ctx)
 	case checkPeriodic:
 		return sess.checkPass(ctx, "periodic", false)
@@ -252,7 +252,7 @@ func (sess *Session) checkPass(ctx context.Context, pass string, useTable bool) 
 	}
 	if pass == "periodic" {
 		if len(changed) > 0 {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolStaleDetected, nil, "symbols changed on the PLC without an online-change signal; re-subscribed them, and values read before this may have been wrong", "changed", changed)
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolStaleDetected, nil, "changed", changed, "step", "changed without an online-change signal; re-subscribed")
 		}
 		return nil
 	}
@@ -582,7 +582,7 @@ func (sess *Session) resubscribeChanged(ctx context.Context, changed []symbolInU
 		}
 		k := symbolKey(u.name)
 		if removed[k] {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolNotFound, nil, "an online change removed a subscribed symbol; it stays requested and returns if the symbol does", "symbol", u.name)
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolNotFound, nil, "symbol", u.name, "step", "removed by an online change; stays requested")
 		}
 		keys = append(keys, subKey(k))
 	}

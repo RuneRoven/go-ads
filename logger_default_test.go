@@ -68,7 +68,7 @@ func TestWithLogger_ReceivesCodeAndCategory(t *testing.T) {
 	WithLogger(slog.New(logs))(sess)
 	WithLocalBindIP("not an ip")(sess)
 
-	r := logs.findByMessage("WithLocalBindIP")
+	r := logs.findByAttr("option", "WithLocalBindIP")
 	if r == nil {
 		t.Fatal("the rejected option logged nothing to the given logger")
 	}

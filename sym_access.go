@@ -286,7 +286,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 			break
 		}
 		if result.Error != ReturnCodeNoErrors {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeReadItemFailed, result.Error, "symbol read error in batch", "symbol", infos[i].name)
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeReadItemFailed, result.Error, "symbol", infos[i].name, "step", "batch")
 			failed = append(failed, BatchItemError{Symbol: infos[i].name, Error: result.Error})
 			continue
 		}
@@ -294,7 +294,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 		// SumRead; parse and Value must hit the live entry or ReadFromSymbol returns "".
 		live := sess.cache.symbols[symbolKey(infos[i].name)]
 		if live == nil {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "batch read result for symbol no longer in cache; skipping", "symbol", infos[i].name)
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "symbol", infos[i].name, "step", "batch read")
 			failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeSymbolCacheStranded, "", nil)})
 			continue
 		}
@@ -316,7 +316,7 @@ func (sess *Session) readMultipleSymbolsRetry(ctx context.Context, names []strin
 	// Fewer results than requests: the tail has no verdict at all, which is
 	// still a dropped name from the caller's side.
 	for i := len(results); i < len(infos); i++ {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeReadNoResult, nil, "no batch read result for symbol", "symbol", infos[i].name)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeReadNoResult, nil, "symbol", infos[i].name)
 		failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeReadNoResult, "", nil)})
 	}
 
@@ -444,7 +444,7 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 
 	// Fewer results than requests: those writes have no verdict at all.
 	for i := len(results); i < len(infos); i++ {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeWriteNoResult, nil, "no batch write result for symbol", "symbol", infos[i].name)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeWriteNoResult, nil, "symbol", infos[i].name)
 		failed = append(failed, BatchItemError{Symbol: infos[i].name, Skipped: newError(CodeWriteNoResult, "", nil)})
 	}
 

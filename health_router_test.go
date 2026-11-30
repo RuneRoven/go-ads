@@ -268,8 +268,8 @@ func TestRouterWatch(t *testing.T) {
 	}{
 		{name: "plenty free", avail: []uint32{1_900_000, 1_890_000, 1_895_000}},
 		{name: "below the reserve", avail: []uint32{1_900_000, 150_000}, want: "nearly full", level: slog.LevelError},
-		{name: "below a quarter", avail: []uint32{1_900_000, 450_000}, want: "less than a quarter", level: slog.LevelWarn},
-		{name: "falling fast", avail: []uint32{1_900_000, 1_700_000, 1_300_000}, want: "falling", level: slog.LevelWarn},
+		{name: "below a quarter", avail: []uint32{1_900_000, 450_000}, want: "under a quarter free", level: slog.LevelWarn},
+		{name: "falling fast", avail: []uint32{1_900_000, 1_700_000, 1_300_000}, want: "falling fast", level: slog.LevelWarn},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -290,7 +290,7 @@ func TestRouterWatch(t *testing.T) {
 				}
 				return
 			}
-			rec = logs.findByMessage(tc.want)
+			rec = logs.findByAttr("state", tc.want)
 			if rec == nil || rec.Level != tc.level {
 				t.Errorf("record for %q = %+v, want level %s", tc.want, rec, tc.level)
 			}

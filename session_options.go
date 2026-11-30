@@ -43,7 +43,7 @@ func WithLocalBindIP(ip string) SessionOption {
 		parsed := net.ParseIP(ip)
 		if parsed == nil {
 			if s.logger != nil {
-				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithLocalBindIP: invalid IP, ignoring (using OS-default routing)", "ip", ip)
+				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "ip", ip, "option", "WithLocalBindIP")
 			}
 			return
 		}
@@ -174,7 +174,7 @@ func WithBackoff(cfg BackoffConfig) SessionOption {
 	return func(s *Session) {
 		if err := cfg.Validate(); err != nil {
 			if s.logger != nil {
-				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, err, "WithBackoff: invalid config, keeping current value")
+				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, err, "option", "WithBackoff")
 			}
 			return
 		}
@@ -325,7 +325,7 @@ func WithSymbolVersionStrategy(s SymbolVersionStrategy) SessionOption {
 			sess.versionStrategy = s
 		default:
 			if sess.logger != nil {
-				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "invalid SymbolVersionStrategy, using AutoReload", "got", uint8(s))
+				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "got", uint8(s), "option", "SymbolVersionStrategy")
 			}
 			sess.versionStrategy = SymbolVersionAutoReload
 		}
@@ -340,7 +340,7 @@ func WithMaxSymbolVersionReloadAttempts(n int) SessionOption {
 	return func(sess *Session) {
 		if n < 1 {
 			if sess.logger != nil {
-				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithMaxSymbolVersionReloadAttempts: n<1 rejected, keeping current value", "n", n)
+				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "n", n, "option", "WithMaxSymbolVersionReloadAttempts")
 			}
 			return
 		}
@@ -354,7 +354,7 @@ func WithSymbolVersionReloadWindow(d time.Duration) SessionOption {
 	return func(sess *Session) {
 		if d <= 0 {
 			if sess.logger != nil {
-				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithSymbolVersionReloadWindow: d<=0 rejected, keeping current value", "d", d)
+				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "d", d, "option", "WithSymbolVersionReloadWindow")
 			}
 			return
 		}
@@ -383,7 +383,7 @@ func WithNotificationHeartbeat(interval time.Duration, missed int) SessionOption
 			// no heartbeat at all, so clamp rather than fail.
 			if interval > maxADSCycleTime {
 				if s.logger != nil {
-					logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionClamped, nil, "heartbeat interval exceeds what ADS can express; clamping", "requested", interval, "using", maxADSCycleTime)
+					logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionClamped, nil, "requested", interval, "using", maxADSCycleTime, "option", "heartbeat interval")
 				}
 				interval = maxADSCycleTime
 			}
@@ -425,7 +425,7 @@ func WithHeartbeatRecovery(mode HeartbeatRecovery) SessionOption {
 			s.heartbeatRecovery = mode
 		default:
 			if s.logger != nil {
-				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "WithHeartbeatRecovery: unrecognized mode, keeping the default", "mode", int(mode), "using", HeartbeatRecoveryImmediate.String())
+				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "mode", int(mode), "using", HeartbeatRecoveryImmediate.String(), "option", "WithHeartbeatRecovery")
 			}
 		}
 	}

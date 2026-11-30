@@ -146,7 +146,7 @@ func (c *Client) sumReadWriteRefused(err error, fallback string) {
 		return
 	}
 	if c.capabilities.sumReadWriteState.CompareAndSwap(0, 2) {
-		logCode(c.ctx, c.logger, slog.LevelInfo, CodeCapabilitySumUnsupported, err, "PLC refused SumReadWrite; falling back", "fallback", fallback)
+		logCode(c.ctx, c.logger, slog.LevelInfo, CodeCapabilitySumUnsupported, err, "fallback", fallback, "step", "SumReadWrite")
 	}
 }
 
@@ -452,7 +452,7 @@ func (sess *Session) releaseBatchOrphans(ctx context.Context, c *Client, orphans
 		return
 	}
 	if n, err := c.releaseHandles(ctx, orphans); err != nil || n < len(orphans) {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolHandleReleaseFailed, err, "failed to release orphan symbol handles from batch", "released", n, "orphans", len(orphans))
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolHandleReleaseFailed, err, "released", n, "orphans", len(orphans), "step", "batch orphans")
 	}
 }
 

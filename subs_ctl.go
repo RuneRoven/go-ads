@@ -143,7 +143,6 @@ var (
 		return append(m.lossReport(m.lost, m.silence),
 			actLog{
 				Level: slog.LevelError, Code: CodeNotifHeartbeatObserveOnly,
-				Msg: "subscriptions stopped delivering; not re-subscribing (WithHeartbeatRecovery(Observe))",
 			},
 			actVersionCallback{Reason: ReasonHeartbeatSilent})
 	})
@@ -230,8 +229,7 @@ var (
 		}
 		m.pauseSaid = true
 		return append(out, actLog{
-			Level: slog.LevelInfo, Code: CodeRuntimeNotRunning,
-			Msg: "subscriptions wait for the PLC runtime to return to RUN",
+			Level: slog.LevelInfo, Code: CodeRuntimeNotRunning, Attrs: []any{"step", "subscriptions wait"},
 		})
 	})
 	soEnterClosing = subsDo("release all", func(m *subsMachine) []action {
@@ -605,8 +603,7 @@ func (m *subsMachine) closeOffline(ev subsEvent) []action {
 	}
 	return []action{actLog{
 		Level: slog.LevelWarn, Code: CodeNotifReleaseFailed,
-		Msg:   "closed without a connection; handles of an earlier connection were not deleted",
-		Attrs: []any{"handles", len(m.owed)},
+		Attrs: []any{"step", "closed without a connection; earlier handles not deleted", "handles", len(m.owed)},
 	}}
 }
 

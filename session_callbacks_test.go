@@ -126,7 +126,7 @@ func TestCallbacks_SlowCallbackWarns(t *testing.T) {
 		cb.enqueue(Event{Kind: EventReconnected})
 		time.Sleep(callbackSlow + 2*time.Second)
 		synctest.Wait()
-		r := logs.findByMessage("event callback has been running")
+		r := logs.findByMessage(codeText(CodeCallbackSlow))
 		if r == nil || r.Attrs["code"] != string(CodeCallbackSlow) {
 			t.Errorf("slow callback record = %+v, want a Warn with %s", r, CodeCallbackSlow)
 		}

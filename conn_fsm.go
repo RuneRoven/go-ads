@@ -319,8 +319,7 @@ func (m *connMachine) drop(now time.Time, ev connEvent) []action {
 	if m.flap > 0 {
 		m.wait = m.opts.backoffFor(m.flap)
 		out = append(out, actLog{
-			Level: slog.LevelWarn, Code: CodeSessionFlapping, Msg: "connection flapping, applying cross-cycle cooldown before reconnect",
-			Attrs: []any{"flapCount", m.flap, "delay", m.wait, "lastConnectedAgo", now.Sub(m.readyAt), "lastDropServedNothing", ev.Unserved},
+			Level: slog.LevelWarn, Code: CodeSessionFlapping, Attrs: []any{"flapCount", m.flap, "delay", m.wait, "lastConnectedAgo", now.Sub(m.readyAt), "lastDropServedNothing", ev.Unserved},
 		})
 	}
 	return out
@@ -413,7 +412,7 @@ func (m *connMachine) giveUp(_ time.Time, _ connEvent) []action {
 	return []action{
 		actLog{
 			Level: slog.LevelError, Code: CodeSessionReconnectExhausted, Err: m.lastErr,
-			Msg: "max reconnect attempts exhausted, closing session", Attrs: []any{"maxAttempts", m.opts.maxAttempts},
+			Attrs: []any{"maxAttempts", m.opts.maxAttempts},
 		},
 		actEmit{Event: Event{Kind: EventReconnectGaveUp, Err: m.gaveUp}},
 	}

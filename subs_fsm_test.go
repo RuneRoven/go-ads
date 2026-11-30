@@ -316,7 +316,7 @@ func TestSubs_FirstAddPermanentFailureStaysRequested(t *testing.T) {
 	}
 	if !slices.ContainsFunc(r.acts, func(a action) bool {
 		l, ok := a.(actLog)
-		return ok && l.Msg == "a subscription was accepted but not bound; it stays requested and is retried until Close"
+		return ok && l.Code == CodeNotifAddRefused
 	}) {
 		t.Error("a never-bound entry was not logged at Error")
 	}
@@ -350,7 +350,7 @@ func TestSubs_TransientFailureIsNotAnErrorPerSymbol(t *testing.T) {
 	r.add("MAIN.a", "MAIN.b")
 	for _, a := range r.acts {
 		if l, ok := a.(actLog); ok && l.Level == slog.LevelError && slices.Contains(l.Attrs, any("symbol")) {
-			t.Errorf("transient failure logged per symbol at Error: %q %v", l.Msg, l.Attrs)
+			t.Errorf("transient failure logged per symbol at Error: %s %v", l.Code, l.Attrs)
 		}
 	}
 }

@@ -91,7 +91,7 @@ func TestHandshakeDropLogsBelowError(t *testing.T) {
 
 	// Let the listen goroutine observe the EOF and log it.
 	deadline := time.Now().Add(2 * time.Second)
-	for logs.findByMessage("transport down") == nil && time.Now().Before(deadline) {
+	for findTransportDown(logs) == nil && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
 
@@ -124,25 +124,25 @@ func TestHandshakeGating_PerSite(t *testing.T) {
 			name:    "read request times out",
 			arm:     func(srv *scriptableServer) { srv.delayBefore(CommandIDRead, uint32(GroupSymbolVersion), stall) },
 			provoke: func(t *testing.T, c *Client) error { _, err := c.GetSymbolVersion(t.Context()); return err },
-			wantMsg: "sendRequest aborted due to timeout",
+			wantMsg: codeText(CodeRequestTimeout),
 		},
 		{
 			name:    "write request times out",
 			arm:     func(srv *scriptableServer) { srv.delayBefore(CommandIDWrite, 0x4020, stall) },
 			provoke: func(t *testing.T, c *Client) error { return c.Write(t.Context(), 0x4020, 0, []byte{1}) },
-			wantMsg: "sendRequest aborted due to timeout",
+			wantMsg: codeText(CodeRequestTimeout),
 		},
 		{
 			name:    "read state times out",
 			arm:     func(srv *scriptableServer) { srv.delayBefore(CommandIDReadState, 0, stall) },
 			provoke: func(t *testing.T, c *Client) error { _, err := c.ReadState(t.Context()); return err },
-			wantMsg: "sendRequest aborted due to timeout",
+			wantMsg: codeText(CodeRequestTimeout),
 		},
 		{
 			name:    "connection dropped mid-request",
 			arm:     func(srv *scriptableServer) { srv.dropConnAfter(CommandIDRead, 1) },
 			provoke: func(t *testing.T, c *Client) error { _, err := c.GetSymbolVersion(t.Context()); return err },
-			wantMsg: "transport down",
+			wantMsg: "",
 		},
 	}
 
@@ -176,10 +176,16 @@ func TestHandshakeGating_PerSite(t *testing.T) {
 
 				// The listen-goroutine sites log after the call returns.
 				deadline := time.Now().Add(2 * time.Second)
-				for logs.findByMessage(tc.wantMsg) == nil && time.Now().Before(deadline) {
+				find := func() *logRecord { // "" is any transport-down line
+					if tc.wantMsg == "" {
+						return findTransportDown(logs)
+					}
+					return logs.findByMessage(tc.wantMsg)
+				}
+				for find() == nil && time.Now().Before(deadline) {
 					time.Sleep(10 * time.Millisecond)
 				}
-				rec := logs.findByMessage(tc.wantMsg)
+				rec := find()
 				if rec == nil {
 					t.Fatalf("no %q log line — the provocation never reached the site under test", tc.wantMsg)
 				}
@@ -241,8 +247,8 @@ func TestNoUngatedTransportDownLogs(t *testing.T) {
 				return true
 			}
 			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "logCode" {
-				// logCode(ctx, logger, level, code, err, msg, ...)
-				if mentionsTransportDown(call.Args) && (len(call.Args) < 3 || !isTransportFaultLevelCall(call.Args[2])) {
+				// logCode(ctx, logger, level, code, err, ...)
+				if len(call.Args) > 3 && isTransportDownCode(call.Args[3]) && !isTransportFaultLevelCall(call.Args[2]) {
 					pos := fset.Position(call.Pos())
 					t.Errorf("%s:%d logs a transport fault without transportFaultLevel()", pos.Filename, pos.Line)
 				}
@@ -284,6 +290,31 @@ func TestNoUngatedTransportDownLogs(t *testing.T) {
 		t.Fatal("no source files were parsed; the guard would pass vacuously")
 	}
 	t.Logf("checked %d source files", checked)
+}
+
+// transportDownCodes are the codes of a transport going down; their level is the gate's.
+var transportDownCodes = map[string]Code{
+	"CodeTCPReadFailed": CodeTCPReadFailed, "CodeTCPWriteFailed": CodeTCPWriteFailed,
+	"CodeTCPDroppedEstablished": CodeTCPDroppedEstablished, "CodeRouteNotServed": CodeRouteNotServed,
+}
+
+func isTransportDownCode(e ast.Expr) bool {
+	id, ok := e.(*ast.Ident)
+	if !ok {
+		return false
+	}
+	_, down := transportDownCodes[id.Name]
+	return down
+}
+
+// findTransportDown is the first record logged with a transport-down code.
+func findTransportDown(logs *testLogHandler) *logRecord {
+	for _, code := range transportDownCodes {
+		if r := logs.findByAttr("code", string(code)); r != nil {
+			return r
+		}
+	}
+	return nil
 }
 
 // mentionsTransportDown reports whether any argument is a string literal about a transport

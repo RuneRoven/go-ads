@@ -430,7 +430,7 @@ func (sess *Session) applyTargetCheck(id RemoteIdentity) error {
 		return newError(CodeTargetNetIDMismatch, "NewSession", fmt.Errorf("configured %s, %s (%s, TwinCAT %s) reports %s: %s",
 			sess.target.NetIDString(), sess.ip, id.HostName, id.Version(), id.AMS.NetIDString(), hint))
 	}
-	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeTargetNetIDMismatch, nil, "target NetID differs from the NetID this device reports for itself", "host", sess.ip, "configured", sess.target.NetIDString(), "reported", id.AMS.NetIDString(), "hostName", id.HostName, "twinCAT", id.Version(), "hint", hint)
+	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeTargetNetIDMismatch, nil, "host", sess.ip, "configured", sess.target.NetIDString(), "reported", id.AMS.NetIDString(), "hostName", id.HostName, "twinCAT", id.Version(), "hint", hint)
 	return nil
 }
 
@@ -477,7 +477,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 	if err != nil {
 		// Warn: the error is also returned and the session stays retryable (the deferred
 		// rollback restores Disconnected), so this is transient, not human-only.
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeTCPDialFailed, err, "could not dial the PLC", "ip", sess.ip, "port", sess.port)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeTCPDialFailed, err, "ip", sess.ip, "port", sess.port)
 		return err
 	}
 	// Aggressive keepalive (Idle 3s, Interval 2s, Count 5) declares a dead connection after ~13s,
@@ -521,7 +521,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 				if ok {
 					udpIP := udpAddr.IP.To4()
 					if udpIP != nil && !ip.Equal(udpIP) {
-						logCode(ctx, sess.logger, slog.LevelWarn, CodeRouteSourceIPMismatch, nil, "TCP and UDP source IPs differ — possible NAT/Docker/VPN", "tcpIP", ip.String(), "udpIP", udpIP.String(), "hint", "set WithHostIP() to the IP the PLC can reach")
+						logCode(ctx, sess.logger, slog.LevelWarn, CodeRouteSourceIPMismatch, nil, "tcpIP", ip.String(), "udpIP", udpIP.String(), "hint", "set WithHostIP() to the IP the PLC can reach")
 					}
 				}
 			}
@@ -558,7 +558,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 		if err := sess.startPeerListener(); err != nil {
 			// Warn: a port conflict an operator must resolve (usually a local TwinCAT router
 			// owning 48898); it must not be swallowed.
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "could not bind the inbound AMS port for a device known to need it; requests may all time out", "host", sess.ip, "hint", "pass WithAmsPeerListen(port) to use a different port, or WithoutAmsPeerFallback() to opt out")
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerListenFailed, err, "host", sess.ip, "hint", "pass WithAmsPeerListen(port) to use a different port, or WithoutAmsPeerFallback() to opt out")
 		} else {
 			sess.logger.Info("device is known to answer on its own connection; listening before probing", "host", sess.ip)
 		}
@@ -617,7 +617,7 @@ func (sess *Session) connectRoute(ctx context.Context, resume routeResume) error
 					// state poll and the gates on the symbol calls carry it from here.
 					haveVersion = false
 				} else if rescued, ferr := sess.tryPeerFallback(ctx); rescued {
-					logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "route probe was silent, but the PLC answers on a connection it opens to us; continuing", "host", sess.ip)
+					logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "host", sess.ip, "step", "probe")
 					haveVersion = false
 				} else {
 					if ferr != nil {
@@ -692,7 +692,7 @@ func (sess *Session) connectSettle(ctx context.Context) {
 	if state, serr := sess.readRuntimeState(ctx, true); serr != nil {
 		sess.logger.Debug("could not read the runtime state from the system service at connect", "error", serr)
 	} else if state != ADSStateRun {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "connected, but the PLC runtime is not in RUN: symbol and subscription calls will refuse until it returns", "state", uint16(state), "detail", "in CONFIG the runtime port does not exist, so those calls cannot succeed")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state), "detail", "in CONFIG the runtime port does not exist, so those calls cannot succeed", "step", "connected")
 	}
 }
 
@@ -1012,7 +1012,7 @@ func (sess *Session) awaitRouteActive(ctx context.Context, deadline time.Time) (
 		stateCancel()
 		if serr == nil && state != ADSStateRun {
 			sess.route.routeProbeFailures.Store(0)
-			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "route is active but the PLC runtime is not in RUN; connecting anyway and waiting for it", "state", uint16(state), "probeAttempts", attempt)
+			logCode(context.Background(), sess.logger, slog.LevelWarn, CodeRuntimeNotRunning, nil, "state", uint16(state), "probeAttempts", attempt, "step", "route active")
 			// ErrRuntimeNotRunning, not (0, nil): the route is proven but no version was read, and a
 			// fake 0 disables online-change detection and skips the liveness block.
 			return 0, fmt.Errorf("route is served but %w (ADS state %d)", ErrRuntimeNotRunning, uint16(state))
@@ -1054,7 +1054,7 @@ func (sess *Session) handleStaleDetection(rc ReturnCode) (stale bool, reason Rea
 	if ok, _ := sess.gate.every("staleCache", orphanReportInterval, time.Now()); ok {
 		level = slog.LevelWarn
 	}
-	logCode(context.Background(), sess.logger, level, CodeSymbolStaleDetected, rc, "stale-cache detection", "reason", reason, "strategy", sess.versionStrategy)
+	logCode(context.Background(), sess.logger, level, CodeSymbolStaleDetected, rc, "reason", reason, "strategy", sess.versionStrategy)
 	switch sess.versionStrategy {
 	case SymbolVersionIgnore:
 		// Mark all active handles stale: each next sample carries Update.Stale=true with this
@@ -1127,7 +1127,7 @@ func (sess *Session) closeOnStaleDetection(reason Reason) {
 		sess.tellDisconnect()
 	}
 	if err := sess.Close(); err != nil {
-		logCode(context.Background(), sess.logger, slog.LevelError, CodeSessionCloseFailed, nil, "Close error during stale-detection shutdown", "err", err)
+		logCode(context.Background(), sess.logger, slog.LevelError, CodeSessionCloseFailed, nil, "err", err)
 	}
 }
 
@@ -1170,7 +1170,7 @@ func (sh *shell) autoReload(reason Reason) {
 		return
 	}
 	if !sh.reloads.try(time.Now(), sess.maxReloadAttempts, sess.reloadWindow) {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolReloadCapExhausted, nil, "reload cap exhausted - degrading to Ignore", "reason", reason, "max", sess.maxReloadAttempts, "window", sess.reloadWindow)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolReloadCapExhausted, nil, "reason", reason, "max", sess.maxReloadAttempts, "window", sess.reloadWindow)
 		sess.markAllHandlesStale(reason) // what Ignore does: the next samples carry the flag
 		sess.tellVersion(ReasonReloadCapExhausted)
 		sess.reloadInProgress.Store(false)
@@ -1290,9 +1290,9 @@ func (sess *Session) releasePLCResources(wasDisconnected bool) {
 	released, err := sess.client.Load().releaseHandles(sess.currentLifecycleCtx(), symHandles)
 	switch {
 	case err != nil:
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, err, "releasePLCResources: handle cleanup stopped", "released", released, "remaining", len(symHandles)-released)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, err, "released", released, "remaining", len(symHandles)-released, "step", "Close: cleanup stopped")
 	case released < len(symHandles):
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, nil, "releasePLCResources: the PLC refused some handle releases", "released", released, "refused", len(symHandles)-released)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifReleaseFailed, nil, "released", released, "refused", len(symHandles)-released, "step", "Close: refused")
 	default:
 		sess.logger.Debug("releasePLCResources: symbol handles released", "released", released)
 	}
@@ -1564,7 +1564,7 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 					}
 					return fmt.Errorf("re-resolve symbol %q (strict mode, attempt %d/%d): %w", name, sess.lifecycle.strictReconnectFailures, sess.lifecycle.strictReconnectMaxAttempts, err)
 				}
-				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "on-demand symbol unavailable after reconnect, skipping", "symbol", name)
+				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "symbol", name)
 			}
 		}
 
@@ -1691,9 +1691,9 @@ func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why err
 			return false, err
 		}
 		if _, err := sess.client.Load().GetSymbolVersion(ctx); err == nil {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "PLC answers on a connection it opens to us, not on ours; using that connection", "attempts", attempt, "listenPort", sess.peerListenPortOrDefault(), "detail", "the device treats its route to this host as a peer route. "+
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeRoutePeerRoute, nil, "attempts", attempt, "listenPort", sess.peerListenPortOrDefault(), "detail", "the device treats its route to this host as a peer route. "+
 				"Its route table most likely holds more than one entry for this source NetID; "+
-				"a client that cannot accept the inbound connection sees every request time out")
+				"a client that cannot accept the inbound connection sees every request time out", "step", "fallback")
 			rememberPeerRouteHost(sess.peerRouteCacheKey())
 			return true, nil
 		}
@@ -1920,7 +1920,7 @@ func (sess *Session) loadSymbols(ctx context.Context) error {
 	// Read and store symbol version
 	version, err := c.GetSymbolVersion(ctx)
 	if err != nil {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "failed to read symbol version, continuing with symbol load")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "step", "symbol load")
 	} else {
 		sess.cache.lock.Lock()
 		sess.cache.symbolVersion = version

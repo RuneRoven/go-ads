@@ -79,12 +79,12 @@ func (c *Client) AddDeviceNotification(
 	notificationResponse := addDeviceNotificationResponse{}
 	if err = binary.Read(respBuffer, binary.LittleEndian, &notificationResponse); err != nil {
 		// Debug: the caller gets the error (R-CL-014).
-		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifDecodeFailed, err, "failed to parse notification response")
+		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifDecodeFailed, err, "step", "add response")
 		return 0, err
 	}
 	if notificationResponse.Error != 0 {
 		// Debug: the caller gets the code and decides what it means (R-CL-014).
-		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifAddRefused, notificationResponse.Error, "failed to add notification handler")
+		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifAddRefused, notificationResponse.Error, "step", "single add")
 		return 0, newError(CodeNotifAddRefused, "AddDeviceNotification", notificationResponse.Error)
 	}
 	c.logger.Log(context.Background(), LevelTrace, "added notification handler", "handle", notificationResponse.Handle)
@@ -106,7 +106,7 @@ func (c *Client) DeleteDeviceNotification(ctx context.Context, handle uint32) er
 	}
 	resp, err := c.sendRequest(ctx, CommandIDDeleteDeviceNotification, request.Bytes())
 	if err != nil {
-		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifReleaseFailed, err, "error deleting handle", "handle", handle)
+		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifReleaseFailed, err, "handle", handle, "step", "delete")
 		return err
 	}
 	respBuffer := bytes.NewBuffer(resp)
@@ -116,7 +116,7 @@ func (c *Client) DeleteDeviceNotification(ctx context.Context, handle uint32) er
 	}
 	if adsError > 0 {
 		// Debug: the caller gets the code and decides what it means (R-CL-014).
-		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifReleaseFailed, adsError, "error deleting handle", "handle", handle)
+		logCode(ctx, c.logger, slog.LevelDebug, CodeNotifReleaseFailed, adsError, "handle", handle, "step", "delete")
 		if adsError == ReturnCodeDeviceClientUnknown {
 			return newError(CodeNotifClientUnknown, "DeleteDeviceNotification", adsError)
 		}
@@ -202,7 +202,7 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 			// Genuine orphan: on the PLC, not in our map (usually a prior process on our source
 			// NetID+port). Delete it or the router crashes (Beckhoff #268); Warn once per interval.
 			if ok, held := sess.gate.every("orphanSample", orphanReportInterval, time.Now()); ok {
-				logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifOrphanHandle, nil, "received notification for unknown handle", "handle", handle, "sinceLastReport", held+1, "detail", "a previous session's subscriptions are still registered on the PLC; deleting them")
+				logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifOrphanHandle, nil, "handle", handle, "sinceLastReport", held+1, "detail", "a previous session's subscriptions are still registered on the PLC; deleting them")
 			} else {
 				sess.logger.Debug("received notification for unknown handle", "handle", handle)
 			}
@@ -251,7 +251,7 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 	live := sess.cache.symbols[symbolKey(fullName)]
 	if live == nil {
 		sess.cache.lock.Unlock()
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "notification target symbol no longer in cache; skipping parse", "handle", handle, "symbol", fullName)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolCacheStranded, nil, "handle", handle, "symbol", fullName, "step", "notification")
 		return
 	}
 	// R-CACHE-009: a 0-byte terminal sample on the dead handle means the symbol is gone after an
@@ -274,7 +274,7 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 		if sess.onlineChangeChecking() {
 			level = slog.LevelDebug
 		}
-		logCode(ctx, sess.logger, level, CodeValueUnparsable, err, "error during parse of notification", "handle", handle, "symbol", fullName, "dataType", live.DataType)
+		logCode(ctx, sess.logger, level, CodeValueUnparsable, err, "handle", handle, "symbol", fullName, "dataType", live.DataType, "step", "notification")
 		return
 	}
 	sess.cache.lock.Unlock()
@@ -299,7 +299,7 @@ func (sess *Session) dispatchSample(ctx context.Context, handle uint32, timestam
 func (sess *Session) deliverNotification(ctx context.Context, ch chan<- *Update, update *Update, handle uint32, fullName string) {
 	defer func() {
 		if r := recover(); r != nil {
-			logCode(ctx, sess.logger, slog.LevelError, CodeNotifChannelClosed, nil, "notification send panicked — caller closed the update channel?", "handle", handle, "symbol", fullName, "panic", r)
+			logCode(ctx, sess.logger, slog.LevelError, CodeNotifChannelClosed, nil, "handle", handle, "symbol", fullName, "panic", r)
 		}
 	}()
 	// Drop if the channel is full: callers size the buffer for bursts; the pipeline never blocks.
@@ -309,7 +309,7 @@ func (sess *Session) deliverNotification(ctx context.Context, ch chan<- *Update,
 		sess.logger.Debug("Successfully delivered notification", "handle", handle)
 	default:
 		if ok, held := sess.gate.every("consumerDrop", orphanReportInterval, time.Now()); ok {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifConsumerSlow, nil, "notifications dropped (channel full, receiver too slow)",
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifConsumerSlow, nil,
 				"handle", handle, "symbol", fullName, "sinceLastReport", held+1)
 		}
 	}
@@ -456,7 +456,7 @@ func (sess *Session) bufferEarlySample(ctx context.Context, handle uint32, times
 
 	if full {
 		if ok, dropped := sess.gate.every("earlyDrop", orphanReportInterval, time.Now()); ok {
-			logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifEarlyBufferFull, nil, "early notification samples dropped (buffer full)",
+			logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifEarlyBufferFull, nil,
 				"handle", handle, "max_handles", earlySampleMaxHandles, "max_bytes", earlySampleMaxBytes, "held_bytes", held, "sinceLastReport", dropped+1)
 		}
 		return
@@ -670,8 +670,7 @@ func (sess *Session) registerBeat(ctx context.Context) (uint32, error) {
 	if err != nil {
 		// First failure is worth a Warn; the rest are Debug, because a device that
 		// refuses cyclic notifications altogether would Warn on every retry.
-		msg := "could not establish the notification heartbeat; retrying, and until it succeeds a silent subscription death will go unnoticed"
-		logCode(ctx, sess.logger, sess.gate.once(0, "beatUnavailable", slog.LevelWarn), CodeNotifHeartbeatUnavailable, err, msg)
+		logCode(ctx, sess.logger, sess.gate.once(0, "beatUnavailable", slog.LevelWarn), CodeNotifHeartbeatUnavailable, err)
 		return 0, err
 	}
 	sess.gate.forget(0, "beatUnavailable")
@@ -681,7 +680,7 @@ func (sess *Session) registerBeat(ctx context.Context) (uint32, error) {
 	_, collides := sess.notifications.activeNotifications[handle]
 	sess.notifications.lock.Unlock()
 	if collides {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifHeartbeatHandleCollision, nil, "PLC returned a heartbeat handle that is already in use by a subscription; not using it", "handle", handle)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifHeartbeatHandleCollision, nil, "handle", handle)
 		if derr := c.DeleteDeviceNotification(ctx, handle); derr != nil {
 			sess.logger.Debug("releasing the colliding heartbeat handle failed", "error", derr)
 		}
@@ -738,7 +737,7 @@ func (sess *Session) warnIfFlapping(failures int) {
 	if sess.warnOncePerConnection("recoveryFlapping") {
 		level = slog.LevelError
 	}
-	logCode(context.Background(), sess.logger, level, CodeNotifRecoveryFlapping, nil, "the PLC keeps dropping the subscriptions soon after each re-subscribe; it cannot carry this notification load", "recoveries", failures, "maxRetryInterval", sess.recoveryBackoffCeiling(failures), "detail", "subscribe to fewer symbols, to structs or arrays instead of their members, use a longer CycleTime, or poll with ReadMultipleSymbols")
+	logCode(context.Background(), sess.logger, level, CodeNotifRecoveryFlapping, nil, "recoveries", failures, "maxRetryInterval", sess.recoveryBackoffCeiling(failures), "detail", "subscribe to fewer symbols, to structs or arrays instead of their members, use a longer CycleTime, or poll with ReadMultipleSymbols")
 }
 
 // recoveryStreak sets the recovery backoff. Every recovery counts as an attempt

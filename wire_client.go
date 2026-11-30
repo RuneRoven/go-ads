@@ -83,7 +83,6 @@ func (c *Client) logDropVerdict(err error) {
 	}
 	if c.wasEstablished() {
 		logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPDroppedEstablished, err,
-			"PLC dropped an established connection, transport down",
 			append(attrs,
 				"hint", establishedDropHint(),
 				"sourceNetID", c.sourceAddr().NetIDString(),
@@ -92,7 +91,7 @@ func (c *Client) logDropVerdict(err error) {
 		return
 	}
 	if isLikelyMissingRoute(err) {
-		logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeRouteNotServed, err, "PLC closed connection, transport down",
+		logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeRouteNotServed, err,
 			append(attrs,
 				"hint", resetAfterConnectHint(c.sourceAddr(), c.target),
 				"sourceNetID", c.sourceAddr().NetIDString(),
@@ -100,7 +99,7 @@ func (c *Client) logDropVerdict(err error) {
 				"targetPort", c.target.Port)...)
 		return
 	}
-	logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, "listen read error, transport down", attrs...)
+	logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, append(attrs, "step", "listen")...)
 }
 
 // establishedDropHint explains a reset on a connection that had been working; the
@@ -399,8 +398,7 @@ func (c *Client) endHandshake() {
 	}
 	// Unbalanced end (a programming error): warn, then clamp to 0 with a CAS, not a
 	// Store, so a region opened after this decision is not erased.
-	logCode(c.ctx, c.logger, slog.LevelWarn, CodeSessionHandshakeUnbalanced, nil,
-		"endHandshake without a matching beginHandshake; clamping", "count", c.handshaking.Load())
+	logCode(c.ctx, c.logger, slog.LevelWarn, CodeSessionHandshakeUnbalanced, nil, "count", c.handshaking.Load())
 	for {
 		n := c.handshaking.Load()
 		if n >= 0 {
@@ -549,15 +547,15 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 		}
 		var tcpHeader amsTCPHeader
 		if err := binary.Read(bytes.NewReader(hdrBytes[:]), binary.LittleEndian, &tcpHeader); err != nil {
-			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, err, "listen header decode error, transport down", "primary", primary)
+			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, err, "primary", primary, "step", "listen header")
 			if primary {
 				c.callOnDrop()
 			}
 			return
 		}
 		if tcpHeader.Length > maxAMSPacket {
-			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "AMS packet length exceeds sanity limit, transport down",
-				"length", tcpHeader.Length, "primary", primary)
+			logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil,
+				"length", tcpHeader.Length, "primary", primary, "step", "packet length over limit")
 			if primary {
 				c.callOnDrop()
 			}
@@ -579,7 +577,7 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 				c.logger.Debug("inbound PLC connection failed mid-frame", "error", err)
 				return
 			}
-			logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, "listen body read error, transport down")
+			logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPReadFailed, err, "step", "body")
 			c.callOnDrop()
 			return
 		}
@@ -602,7 +600,7 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 			case <-c.ctx.Done():
 				return
 			default:
-				c.queueOverflow(CodeQueueNotifOverflow, "notification queue full, dropping inbound notification frames (PLC overrun or slow handler)",
+				c.queueOverflow(CodeQueueNotifOverflow,
 					"queue_size", notifQueueSize)
 			}
 		default:
@@ -611,7 +609,7 @@ func (c *Client) readFrames(conn net.Conn, primary bool) {
 			case <-c.ctx.Done():
 				return
 			default:
-				c.queueOverflow(CodeQueueRecvOverflow, "recvQueue full, dropping inbound packets (PLC overrun or slow handler)",
+				c.queueOverflow(CodeQueueRecvOverflow,
 					"queue_size", recvQueueSize, "workers", recvWorkerCount)
 			}
 		}
@@ -664,11 +662,11 @@ func (c *Client) notifWorker() {
 			return
 		case data := <-c.tx.notifQueue:
 			if len(data) < 32 || int(binary.LittleEndian.Uint32(data[20:24])) != len(data)-32 {
-				logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "malformed notification frame", "bytes", len(data))
+				logCode(c.ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "bytes", len(data), "step", "notification frame")
 				continue
 			}
 			if err := decodeNotification(data[32:], route); err != nil {
-				logCode(c.ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "device notification decode failed")
+				logCode(c.ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "step", "device notification")
 			}
 		}
 	}
@@ -692,26 +690,26 @@ func (c *Client) recvWorker() {
 func (c *Client) handleReceive(ctx context.Context, data []byte) {
 	c.logger.Log(context.Background(), LevelTrace, "in read")
 	if len(data) < 32 {
-		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "header too short", "bytes", len(data))
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "bytes", len(data), "step", "header too short")
 		return
 	}
 	buff := bytes.NewBuffer(data)
 	header := AMSHeader{}
 	if err := binary.Read(buff, binary.LittleEndian, &header); err != nil {
-		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, err, "Error parsing header")
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, err, "step", "header")
 		return
 	}
 	c.logger.Log(context.Background(), LevelTrace, "header info", "header", header)
 	adsData := data[32:]
 	if len(adsData) != int(header.Length) {
-		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil, "Error parsing body",
-			"declared", header.Length, "bytes", len(adsData))
+		logCode(ctx, c.logger, slog.LevelError, CodeFrameMalformed, nil,
+			"declared", header.Length, "bytes", len(adsData), "step", "body")
 		return
 	}
 	switch header.Command {
 	case CommandIDDeviceNotification:
 		if err := c.deviceNotification(ctx, adsData); err != nil {
-			logCode(ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "device notification decode failed")
+			logCode(ctx, c.logger, slog.LevelError, CodeNotifDecodeFailed, err, "step", "device notification")
 		}
 	default:
 		c.logger.Log(context.Background(), LevelTrace, "default receive")
@@ -758,24 +756,24 @@ func (c *Client) transmitWorker() {
 			// Bound the write: without a deadline a wedged link blocks here for the kernel
 			// retry period (~15 min) and never reports a drop. Same budget as a request.
 			if err := conn.SetWriteDeadline(time.Now().Add(c.requestTimeout)); err != nil {
-				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error setting the write deadline, transport down")
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "step", "set write deadline")
 				c.callOnDrop()
 				return
 			}
 			if _, err := writer.Write(data); err != nil {
-				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error sending data on conn, transport down")
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "step", "send")
 				c.callOnDrop()
 				return
 			}
 			if err := writer.Flush(); err != nil {
-				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error flushing data on conn, transport down")
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "step", "flush")
 				c.callOnDrop()
 				return
 			}
 			// Cleared so an idle socket is never judged by a stale deadline: the
 			// next write sets its own.
 			if err := conn.SetWriteDeadline(time.Time{}); err != nil {
-				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "error clearing the write deadline, transport down")
+				logCode(c.ctx, c.logger, c.transportFaultLevel(), CodeTCPWriteFailed, err, "step", "clear write deadline")
 				c.callOnDrop()
 				return
 			}
@@ -856,7 +854,7 @@ func (c *Client) send(data []byte) ([]byte, error) {
 	case <-ctx.Done():
 		err := requestAborted(ctx.Err())
 		if errors.Is(err, CodeRequestTimeout) {
-			logCode(ctx, c.logger, c.transportFaultLevel(), CodeRequestTimeout, ctx.Err(), "send aborted due to timeout")
+			logCode(ctx, c.logger, c.transportFaultLevel(), CodeRequestTimeout, ctx.Err())
 			return nil, err
 		}
 		c.logger.Debug("send aborted due to shutdown", "error", err)
@@ -905,7 +903,7 @@ func (c *Client) sendRequestTo(ctx context.Context, target AMSAddress, command C
 	pack, err := c.encodeTo(target, command, data, id)
 	if err != nil {
 		err = newError(CodeFrameEncodeFailed, "", err)
-		logCode(ctx, c.logger, slog.LevelDebug, CodeFrameEncodeFailed, err, "Error during sendRequest encode")
+		logCode(ctx, c.logger, slog.LevelDebug, CodeFrameEncodeFailed, err)
 		return nil, err
 	}
 	sendCh := c.tx.sendChannel
@@ -959,7 +957,6 @@ func (c *Client) noteRouterReply(code ReturnCode) {
 		return
 	}
 	logCode(c.ctx, c.logger, slog.LevelWarn, CodeRouterMailboxFull, code,
-		"the PLC's AMS router mailbox is full and refused a request; the PLC is not keeping up",
 		"detail", "usually too many notifications or too short cycle times for this CPU; "+
 			"on small PLCs the router may stay full until the runtime restarts")
 }
@@ -969,7 +966,7 @@ func (c *Client) noteRouterReply(code ReturnCode) {
 func (c *Client) requestAbortedLog(ctx context.Context) error {
 	err := requestAborted(ctx.Err())
 	if errors.Is(err, CodeRequestTimeout) {
-		logCode(ctx, c.logger, c.transportFaultLevel(), CodeRequestTimeout, ctx.Err(), "sendRequest aborted due to timeout")
+		logCode(ctx, c.logger, c.transportFaultLevel(), CodeRequestTimeout, ctx.Err())
 		return err
 	}
 	c.logger.Info("sendRequest aborted due to shutdown")
@@ -978,12 +975,12 @@ func (c *Client) requestAbortedLog(ctx context.Context) error {
 
 // queueOverflow warns about a full inbound queue at most once per interval:
 // the frames it reports can arrive thousands a second.
-func (c *Client) queueOverflow(code Code, msg string, args ...any) {
+func (c *Client) queueOverflow(code Code, args ...any) {
 	ok, held := c.gate.every(string(code), mailboxWarnInterval, time.Now())
 	if !ok {
 		return
 	}
-	logCode(c.ctx, c.logger, slog.LevelWarn, code, nil, msg, append(args, "heldBack", held)...)
+	logCode(c.ctx, c.logger, slog.LevelWarn, code, nil, append(args, "heldBack", held)...)
 }
 
 func (c *Client) dispatchNotification(ctx context.Context, handle uint32, ts uint64, content []byte) {

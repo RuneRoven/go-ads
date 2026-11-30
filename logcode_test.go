@@ -24,10 +24,13 @@ const dynamicMsg = "<dynamic>"
 func TestLogCode_AddsCodeCategoryAndReturnCode(t *testing.T) {
 	logs := &testLogHandler{}
 	err := fmt.Errorf("add: %w", ReturnCodeDeviceNoMoreHandles)
-	logCode(context.Background(), slog.New(logs), slog.LevelWarn, CodeNotifAddRefused, err, "refused", "symbol", "MAIN.a")
-	r := logs.findByMessage("refused")
+	logCode(context.Background(), slog.New(logs), slog.LevelWarn, CodeNotifAddRefused, err, "symbol", "MAIN.a")
+	r := logs.findByAttr("code", string(CodeNotifAddRefused))
 	if r == nil {
 		t.Fatal("no record written")
+	}
+	if r.Message != catalog[CodeNotifAddRefused].doc {
+		t.Errorf("message %q, want the catalog text %q", r.Message, catalog[CodeNotifAddRefused].doc)
 	}
 	want := map[string]string{
 		"code": string(CodeNotifAddRefused), "category": string(CategoryPLC),
@@ -43,12 +46,12 @@ func TestLogCode_AddsCodeCategoryAndReturnCode(t *testing.T) {
 func TestLogCode_RouterCodeAndNoError(t *testing.T) {
 	logs := &testLogHandler{}
 	lg := slog.New(logs)
-	logCode(context.Background(), lg, slog.LevelError, CodeTargetPortNotFound, AMSError{Code: ReturnCodeGlobalTargetPortNotFound}, "router")
-	logCode(context.Background(), lg, slog.LevelWarn, CodeSessionClosed, nil, "plain")
-	if got := logs.findByMessage("router").Attrs["ads_code"]; got != "0x0006" {
+	logCode(context.Background(), lg, slog.LevelError, CodeTargetPortNotFound, AMSError{Code: ReturnCodeGlobalTargetPortNotFound})
+	logCode(context.Background(), lg, slog.LevelWarn, CodeSessionClosed, nil)
+	if got := logs.findByAttr("code", string(CodeTargetPortNotFound)).Attrs["ads_code"]; got != "0x0006" {
 		t.Errorf("router ads_code = %q, want 0x0006", got)
 	}
-	plain := logs.findByMessage("plain").Attrs
+	plain := logs.findByAttr("code", string(CodeSessionClosed)).Attrs
 	if _, ok := plain["error"]; ok {
 		t.Error("a nil error was logged as an attribute")
 	}
@@ -61,7 +64,7 @@ func TestLogCode_RouterCodeAndNoError(t *testing.T) {
 func TestLogCode_SourceIsCaller(t *testing.T) {
 	var got slog.Record
 	lg := slog.New(recordFunc(func(r slog.Record) { got = r }))
-	logCode(context.Background(), lg, slog.LevelWarn, CodeSessionClosed, nil, "x")
+	logCode(context.Background(), lg, slog.LevelWarn, CodeSessionClosed, nil)
 	fn, file := recordSite(got)
 	if filepath.Base(file) != "logcode_test.go" || !strings.HasSuffix(fn, "TestLogCode_SourceIsCaller") {
 		t.Errorf("record source = %s in %s, want this test", fn, file)
@@ -396,7 +399,7 @@ func TestConsumerDrops_WarnOncePerInterval(t *testing.T) {
 	for range 100 {
 		sess.deliverNotification(context.Background(), ch, &Update{}, 42, "MAIN.x")
 	}
-	if got := logs.countByMessage("channel full"); got != 1 {
+	if got := logs.countByAttr("code", string(CodeNotifConsumerSlow)); got != 1 {
 		t.Errorf("100 dropped samples logged %d warnings, want 1", got)
 	}
 }

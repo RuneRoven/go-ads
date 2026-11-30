@@ -437,7 +437,7 @@ func TestBestEffortDeleteNotifications_MixedSuccess(t *testing.T) {
 		}
 		// One handle did not clean up, so there must be a WARN log
 		// reporting the partial cleanup.
-		if logHandler.findByMessage("some handles not cleaned up") == nil {
+		if logHandler.findByAttr("step", "handles left") == nil {
 			t.Errorf("expected WARN 'some handles not cleaned up' (mixed-success path)")
 		}
 	})
@@ -823,7 +823,7 @@ func TestAddSymbolNotifications_StaleItemLogsAtWarnNotError(t *testing.T) {
 				t.Fatalf("batch subscribe: %v", err)
 			}
 
-			rec := logs.findByMessage("notification batch: items rejected")
+			rec := logs.findByAttr("step", "batch")
 			if rec == nil {
 				t.Fatalf("no per-item log record for code %v; the code still reaches the caller in the results, "+
 					"but the operator-facing signal disappeared entirely", tc.code)
@@ -893,13 +893,13 @@ func seedTasks(sess *Session, c *Client, tasks map[int]plcTask) {
 
 const (
 	warnSlow    = "faster than the PLC's first task"
-	warnRepeat  = "most samples repeat the previous value"
-	warnIgnored = "ignore the CycleTime"
+	warnRepeat  = "most samples repeat"
+	warnIgnored = "ignore CycleTime"
 	warnSubMs   = "maxDelay 0"
 
-	warnFastLongDelay = "sample faster than the first task with a long MaxDelay"
+	warnFastLongDelay = "sampling faster than the first task with a long MaxDelay"
 	warnUnbatchedFast = "MaxDelay 0 at fast cycles"
-	warnOnChangeLoad  = "on-change subscriptions are checked every first-task cycle"
+	warnOnChangeLoad  = "many on-change subscriptions"
 )
 
 // Each cycle the PLC's tasks cannot honor is warned about once per connection.
@@ -1238,7 +1238,7 @@ func TestAddSymbolNotifications_InContextFallbackWarnsOncePerSession(t *testing.
 
 	var warns []logRecord
 	for _, r := range logs.root().records {
-		if strings.Contains(r.Message, "in-context mode not possible") && r.Level >= slog.LevelWarn {
+		if r.Attrs["step"] == "no task context and no task at CycleTime" && r.Level >= slog.LevelWarn {
 			warns = append(warns, r)
 		}
 	}
@@ -1273,7 +1273,7 @@ func TestAddSymbolNotifications_InContextFallbackNamesTaskCycles(t *testing.T) {
 	}
 
 	for _, r := range logs.root().records {
-		if strings.Contains(r.Message, "in-context mode not possible") && r.Level >= slog.LevelWarn {
+		if r.Attrs["step"] == "no task context and no task at CycleTime" && r.Level >= slog.LevelWarn {
 			if got := r.Attrs["taskCycles"]; got != "[1ms 10ms]" {
 				t.Errorf("taskCycles = %q, want [1ms 10ms]", got)
 			}
@@ -1406,7 +1406,7 @@ func TestChunkRefusals_OneLinePerChunk(t *testing.T) {
 	}
 	var lines int
 	for _, r := range logs.recordsByLevel(slog.LevelError) {
-		if r.Message == "error adding notification in batch" || r.Message == "notification batch: items rejected" {
+		if r.Attrs["code"] == string(CodeNotifAddRefused) && r.Attrs["step"] == "batch" {
 			lines++
 		}
 	}
@@ -1443,7 +1443,7 @@ func TestChunkRefusals_CountedByCode(t *testing.T) {
 	}
 	var got []string
 	for _, r := range logs.recordsByLevel(slog.LevelError) {
-		if r.Message == "notification batch: items rejected" {
+		if r.Attrs["code"] == string(CodeNotifAddRefused) && r.Attrs["step"] == "batch" {
 			got = append(got, r.Attrs["by_code"])
 		}
 	}

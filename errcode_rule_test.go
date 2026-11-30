@@ -136,3 +136,56 @@ func selectorName(e ast.Expr) string {
 	}
 	return pkg.Name + "." + sel.Sel.Name
 }
+
+// logCode takes its message from the catalog; what follows err is key-value
+// pairs, so a sentence passed in its old message place shows as an odd count.
+func TestLogCode_ArgsArePairs(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(f, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || call.Ellipsis.IsValid() {
+				return true
+			}
+			if id, ok := call.Fun.(*ast.Ident); ok && id.Name == "logCode" && !pairedAttrs(call.Args[5:]) {
+				t.Errorf("%s: logCode with an odd attribute count", fset.Position(call.Pos()))
+			}
+			return true
+		})
+	}
+}
+
+// pairedAttrs reports whether args are key-value pairs; a slog.Attr counts whole.
+func pairedAttrs(args []ast.Expr) bool {
+	for i := 0; i < len(args); i++ {
+		if isAttrCall(args[i]) {
+			continue
+		}
+		if i++; i >= len(args) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAttrCall(e ast.Expr) bool {
+	call, ok := e.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	if id, ok := call.Fun.(*ast.Ident); ok {
+		return id.Name == "hexAttr"
+	}
+	return strings.HasPrefix(selectorName(call.Fun), "slog.")
+}

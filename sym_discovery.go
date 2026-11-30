@@ -119,7 +119,7 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	// Step 1: Read symbol version
 	version, err := sess.client.Load().GetSymbolVersion(ctx)
 	if err != nil {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "failed to read symbol version during slow discovery")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "step", "slow discovery")
 	} else {
 		sess.cache.lock.Lock()
 		sess.cache.symbolVersion = version
@@ -330,12 +330,12 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 			switch {
 			case swapped:
 				sess.cache.lock.Unlock()
-				sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release orphan symbol handle after cache swap")
+				sess.releaseSymbolHandle(ctx, symbolName, handle, "orphan after cache swap")
 				return nil, newError(CodeSymbolCacheStranded, "", fmt.Errorf("cache reloaded while getting the handle of %q; retry", symbolName))
 			case localSymbol.Handle != 0:
 				// Another goroutine set the handle while we were waiting — release ours.
 				sess.cache.lock.Unlock()
-				sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release duplicate symbol handle")
+				sess.releaseSymbolHandle(ctx, symbolName, handle, "duplicate")
 			default:
 				localSymbol.Handle = handle
 				sess.cache.lock.Unlock()
@@ -370,13 +370,13 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 	// A reload meanwhile may have left sym unlinked and describes another cache.
 	if sess.epoch() != gen {
 		sess.cache.lock.Unlock()
-		sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release symbol handle after a reload during resolution")
+		sess.releaseSymbolHandle(ctx, symbolName, handle, "reload during resolution")
 		return nil, newError(CodeSymbolCacheStranded, "", fmt.Errorf("cache reloaded while resolving %q; retry", symbolName))
 	}
 	// Check if another goroutine resolved this symbol while we were waiting
 	if existing, ok := sess.cache.symbols[symbolKey(symbolName)]; ok {
 		sess.cache.lock.Unlock()
-		sess.releaseSymbolHandle(ctx, symbolName, handle, "failed to release duplicate symbol handle")
+		sess.releaseSymbolHandle(ctx, symbolName, handle, "duplicate")
 		return existing, nil
 	}
 	stampLogger(sym, sess.logger, 0)
@@ -395,9 +395,9 @@ func (sess *Session) getSymbol(ctx context.Context, symbolName string) (*symbol,
 }
 
 // releaseSymbolHandle gives back a handle no cache entry keeps; failure is only logged.
-func (sess *Session) releaseSymbolHandle(ctx context.Context, name string, handle uint32, warning string) {
+func (sess *Session) releaseSymbolHandle(ctx context.Context, name string, handle uint32, step string) {
 	if err := sess.client.Load().ReleaseHandle(ctx, handle); err != nil {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolHandleReleaseFailed, err, warning, "symbol", name, "handle", handle)
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolHandleReleaseFailed, err, "step", step, "symbol", name, "handle", handle)
 	}
 }
 
@@ -609,7 +609,7 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	// Read symbol version
 	version, err := sess.client.Load().GetSymbolVersion(ctx)
 	if err != nil {
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "failed to read symbol version during LoadSymbolList")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err, "step", "LoadSymbolList")
 	} else {
 		sess.cache.lock.Lock()
 		sess.cache.symbolVersion = version

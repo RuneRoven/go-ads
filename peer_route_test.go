@@ -293,8 +293,8 @@ func TestPeerRoute_AutomaticFallback(t *testing.T) {
 		skipIfPortTaken(t, err)
 		t.Fatalf("Connect did not fall back to listening: %v", err)
 	}
-	if rec := logs.findByMessage("answers on a connection it opens to us"); rec == nil {
-		if logs.findByMessage("address already in use") != nil {
+	if rec := logs.findByMessage(codeText(CodeRoutePeerRoute)); rec == nil {
+		if logs.findByAttr("code", string(CodeRoutePeerListenFailed)) != nil {
 			t.Skip("the protocol port was taken mid-test by something else in this binary")
 		}
 		t.Error("no log line telling the operator the fallback was used")

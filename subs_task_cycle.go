@@ -106,22 +106,22 @@ func (sess *Session) checkNotificationCycles(ctx context.Context, reqs []notifRe
 	}
 	if len(slow) > 0 && sess.warnOncePerConnection("slow") {
 		r := fastest(slow)
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleBelowFirstTask, nil, "notifications cannot arrive faster than the PLC's first task", "requested", r.cycle, "firstTask", first.name, "firstTaskCycle", first.cycle, "symbol", r.name, "affectedSubscriptions", len(slow), "detail", "ServerCycle and ServerOnChange are checked in the first task's cycle; make the fast task the first task, or use ServerCycle2/ServerOnChange2 for a variable owned by a faster task")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleBelowFirstTask, nil, "requested", r.cycle, "firstTask", first.name, "firstTaskCycle", first.cycle, "symbol", r.name, "affectedSubscriptions", len(slow), "detail", "ServerCycle and ServerOnChange are checked in the first task's cycle; make the fast task the first task, or use ServerCycle2/ServerOnChange2 for a variable owned by a faster task")
 	}
 	if len(repeat) > 0 && sess.warnOncePerConnection("repeat") {
 		r := fastest(repeat)
 		owner := task(int(r.ctxMask) + 1)
 		sampled := max(r.cycle, first.cycle)
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleOversampled, nil, "ServerCycle samples faster than the task that writes the variable; most samples repeat the previous value", "requested", r.cycle, "sampledEvery", sampled, "writtenBy", owner.name, "writtenEvery", owner.cycle, "samplesPerValue", fmt.Sprintf("%.0f", float64(owner.cycle)/float64(sampled)), "symbol", r.name, "affectedSubscriptions", len(repeat), "detail", "use ServerOnChange, a CycleTime of at least the writing task's cycle, or ServerCycle2 to sample at the end of that task's cycle")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleOversampled, nil, "requested", r.cycle, "sampledEvery", sampled, "writtenBy", owner.name, "writtenEvery", owner.cycle, "samplesPerValue", fmt.Sprintf("%.0f", float64(owner.cycle)/float64(sampled)), "symbol", r.name, "affectedSubscriptions", len(repeat), "detail", "use ServerOnChange, a CycleTime of at least the writing task's cycle, or ServerCycle2 to sample at the end of that task's cycle")
 	}
 	if len(unbuffered) > 0 && sess.warnOncePerConnection("unbuffered") {
 		r := unbuffered[0]
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifLoadRisk, nil, "subscriptions with maxDelay 0 on a PLC whose first task runs faster than 1 ms may stop", "firstTask", first.name, "firstTaskCycle", first.cycle, "cycleTime", r.cycle, "symbol", r.name, "affectedSubscriptions", len(unbuffered), "detail", "in tests the PLC delivered for about a second and then deleted such subscriptions itself; a maxDelay of 10 ms or more kept every sample")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifLoadRisk, nil, "firstTask", first.name, "firstTaskCycle", first.cycle, "cycleTime", r.cycle, "symbol", r.name, "affectedSubscriptions", len(unbuffered), "detail", "in tests the PLC delivered for about a second and then deleted such subscriptions itself; a maxDelay of 10 ms or more kept every sample", "risk", "maxDelay 0 with a first task under 1 ms")
 	}
 	if len(ignored) > 0 && sess.warnOncePerConnection("ignored") {
 		r := ignored[0]
 		owner := task(int(r.ctxMask) + 1)
-		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleIgnoredInContext, nil, "in-context notifications ignore the CycleTime and arrive every cycle of the owning task", "requested", r.cycle, "deliveredEvery", owner.cycle, "owningTask", owner.name, "symbol", r.name, "affectedSubscriptions", len(ignored), "detail", "ServerCycle2/ServerOnChange2 send the task context in place of the cycle time; use ServerCycle/ServerOnChange to get a slower rate")
+		logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifCycleIgnoredInContext, nil, "requested", r.cycle, "deliveredEvery", owner.cycle, "owningTask", owner.name, "symbol", r.name, "affectedSubscriptions", len(ignored), "detail", "ServerCycle2/ServerOnChange2 send the task context in place of the cycle time; use ServerCycle/ServerOnChange to get a slower rate")
 	}
 }
 
@@ -160,13 +160,13 @@ func (sess *Session) warnOverloadingCombinations(reqs []notifRequest, first plcT
 	}
 	perSecond := float64(time.Second) / float64(first.cycle)
 	if rate := float64(fastLong) * perSecond; rate >= fastLongDelaySamples && sess.warnOncePerConnection("fastLongDelay") {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifLoadRisk, nil, "subscriptions that sample faster than the first task with a long MaxDelay can fill the PLC's router", "subscriptions", fastLong, "projectedSamplesPerSecond", int64(rate), "firstTaskCycle", first.cycle, "detail", "in tests 200 such subscriptions at CycleTime 0 with MaxDelay 100 ms filled a CX7000's router until a power cycle; use a CycleTime of at least the first task's, a MaxDelay of 20 ms or less, or fewer subscriptions")
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifLoadRisk, nil, "subscriptions", fastLong, "projectedSamplesPerSecond", int64(rate), "firstTaskCycle", first.cycle, "detail", "in tests 200 such subscriptions at CycleTime 0 with MaxDelay 100 ms filled a CX7000's router until a power cycle; use a CycleTime of at least the first task's, a MaxDelay of 20 ms or less, or fewer subscriptions", "risk", "sampling faster than the first task with a long MaxDelay")
 	}
 	if unbatched >= unbatchedSamples && sess.warnOncePerConnection("unbatchedFast") {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifLoadRisk, nil, "MaxDelay 0 at fast cycles sends one message per sample; smaller PLCs drop such subscriptions", "projectedSamplesPerSecond", int64(unbatched), "detail", "in tests a CX7000 dropped 50 subscriptions at 10 ms with MaxDelay 0 and carried 400 with MaxDelay 20 ms; set a MaxDelay")
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifLoadRisk, nil, "projectedSamplesPerSecond", int64(unbatched), "detail", "in tests a CX7000 dropped 50 subscriptions at 10 ms with MaxDelay 0 and carried 400 with MaxDelay 20 ms; set a MaxDelay", "risk", "MaxDelay 0 at fast cycles")
 	}
 	if checks := float64(onChange) * perSecond; checks >= onChangeChecks && sess.warnOncePerConnection("onChangeLoad") {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifLoadRisk, nil, "on-change subscriptions are checked every first-task cycle; this many can overload the PLC", "subscriptions", onChange, "checksPerSecond", int64(checks), "firstTaskCycle", first.cycle, "detail", "with a 1 ms first task a CX8190 carried about 660 and a CX7000 about 200 on-change subscriptions at 100 ms in tests; make a slower task the first task, subscribe fewer symbols, or poll")
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeNotifLoadRisk, nil, "subscriptions", onChange, "checksPerSecond", int64(checks), "firstTaskCycle", first.cycle, "detail", "with a 1 ms first task a CX8190 carried about 660 and a CX7000 about 200 on-change subscriptions at 100 ms in tests; make a slower task the first task, subscribe fewer symbols, or poll", "risk", "many on-change subscriptions")
 	}
 }
 
@@ -364,5 +364,5 @@ func (sess *Session) noteInContextTask(ctx context.Context, name string, ctxMask
 	if tasks := sess.taskList(ctx); int(ctxNo) < len(tasks) {
 		task = tasks[ctxNo]
 	}
-	logCode(ctx, sess.logger, level, CodeNotifInContextFallback, nil, "in-context subscription without a task context of its own is checked in the task whose cycle equals its CycleTime", "symbol", name, "taskContext", ctxNo, "task", task.name, "taskCycle", task.cycle)
+	logCode(ctx, sess.logger, level, CodeNotifInContextFallback, nil, "symbol", name, "taskContext", ctxNo, "task", task.name, "taskCycle", task.cycle, "step", "checked in the task whose cycle equals CycleTime")
 }

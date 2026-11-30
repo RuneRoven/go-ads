@@ -170,8 +170,7 @@ func (m *subsLedger) item(it subsItem) []action {
 	r.status = subDormant
 	return append(out, actLog{
 		Level: slog.LevelError, Code: CodeSymbolNotFound, Err: it.Err,
-		Msg:   "a subscription stopped being retried after its attempts were refused; it stays requested",
-		Attrs: []any{"symbol", r.cfg.SymbolName, "attempts", r.failures},
+		Attrs: []any{"step", "retries refused; stays requested", "symbol", r.cfg.SymbolName, "attempts", r.failures},
 	}, actEmit{Event: Event{Kind: EventSubscriptionsDormant, Count: 1, Err: newError(CodeSymbolNotFound, "", it.Err)}})
 }
 
@@ -184,8 +183,7 @@ func (m *subsLedger) heldUntilClose(r *requestedSub) []action {
 	r.saidHeld = true
 	return []action{actLog{
 		Level: slog.LevelError, Code: CodeNotifAddRefused, Err: r.err,
-		Msg:   "a subscription was accepted but not bound; it stays requested and is retried until Close",
-		Attrs: []any{"symbol", r.cfg.SymbolName},
+		Attrs: []any{"step", "accepted but not bound; retried until Close", "symbol", r.cfg.SymbolName},
 	}}
 }
 
@@ -201,7 +199,6 @@ func (m *subsLedger) bind(key subKey, r *requestedSub, h uint32) []action {
 		r.collisions++
 		out := []action{actLog{
 			Level: slog.LevelWarn, Code: CodeNotifAliasCollision,
-			Msg:   "the PLC handed out a handle number the caller holds for another subscription; adding again",
 			Attrs: []any{"symbol", r.cfg.SymbolName, "handle", h, "attempt", r.collisions},
 		}}
 		if r.collisions >= aliasCollisionTries {
@@ -267,8 +264,7 @@ func (m *subsLedger) deleteDone(ev subsEvent) []action {
 	out := m.oweUnreached(ev.Unreached)
 	out = append(out, actLog{
 		Level: slog.LevelInfo, Code: CodeNotifHandlesReleased,
-		Msg:   "released PLC notification handles",
-		Attrs: []any{"deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(ev.Unreached)},
+		Attrs: []any{"step", "delete pass", "deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(ev.Unreached)},
 	})
 	if t.clientGone > 0 {
 		out = append(out, actEmit{Event: Event{
@@ -313,8 +309,7 @@ func (m *subsLedger) oweUnreached(hs []uint32) []action {
 	}
 	return []action{actLog{
 		Level: slog.LevelWarn, Code: CodeNotifReleaseFailed,
-		Msg:   "gave up deleting handles of an earlier connection; the orphan path deletes them if they stream",
-		Attrs: []any{"handles", dropped},
+		Attrs: []any{"step", "gave up on an earlier connection's handles; orphan path deletes them", "handles", dropped},
 	}}
 }
 
@@ -572,8 +567,7 @@ func (m *subsLedger) released(ev subsEvent) []action {
 	out := m.oweUnreached(unreached)
 	return append(out, actLog{
 		Level: slog.LevelInfo, Code: CodeNotifHandlesReleased,
-		Msg:   "released the lost connection's notification handles",
-		Attrs: []any{"deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(unreached)},
+		Attrs: []any{"step", "lost connection", "deleted", t.deleted, "handleGone", t.handleGone, "clientGone", t.clientGone, "unreached", len(unreached)},
 	})
 }
 

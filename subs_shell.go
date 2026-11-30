@@ -203,7 +203,7 @@ func (sh *shell) runSubs(a action) {
 			delete(sh.replies, a.ReqID)
 		}
 	case actLog:
-		logCode(context.Background(), sess.logger, a.Level, a.Code, a.Err, a.Msg, a.Attrs...)
+		logCode(context.Background(), sess.logger, a.Level, a.Code, a.Err, a.Attrs...)
 	case actEmit:
 		sh.emitted(a.Event)
 		sess.emit(a.Event)
@@ -320,7 +320,7 @@ func probeLink(sess *Session, c *Client, timeout time.Duration) {
 // linkDead hands a link with no frames to the reconnect path.
 func (sh *shell) linkDead() {
 	sh.beat.frameless = 0
-	logCode(context.Background(), sh.sess.logger, slog.LevelError, CodeTCPLinkSilent, nil, "no frame has arrived on either socket; treating the transport as dead and reconnecting",
+	logCode(context.Background(), sh.sess.logger, slog.LevelError, CodeTCPLinkSilent, nil,
 		"windows", heartbeatFailuresBeforeReconnect, "detail", "re-subscribing cannot fix a link that is gone, and retrying on it keeps TCP from noticing")
 	sh.connLater = append(sh.connLater, connEvent{Kind: connKindTransportError, Gen: sh.conn.gen, Err: newError(CodeTCPLinkSilent, "", nil)})
 }

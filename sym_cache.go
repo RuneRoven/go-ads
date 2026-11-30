@@ -155,12 +155,12 @@ type symbol struct {
 
 // warnInferenceOnce logs the inference warning once per symbol. Not atomic: callers hold
 // cache.lock; without it a race would only duplicate the warning.
-func (s *symbol) warnInferenceOnce(msg string, args ...any) {
+func (s *symbol) warnInferenceOnce(args ...any) {
 	if s.inferenceWarned {
 		return
 	}
 	s.inferenceWarned = true
-	logCode(context.Background(), s.log(), slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, msg, args...)
+	logCode(context.Background(), s.log(), slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, args...)
 }
 
 // logOr returns lg, or the package default when it is nil (test fixtures, or a parse that
@@ -310,7 +310,7 @@ func (sess *Session) warnUnresolvedBaseType(symbolName string) {
 	sym.baseTypeWarned = true
 	sess.cache.lock.Unlock()
 
-	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, "cannot resolve the base type of a user-defined type; no datatype table is loaded", "symbol", symbolName, "dataType", dataType, "size", length, "detail", "4- and 8-byte widths are ambiguous (DINT/REAL, LINT/LREAL share them), so they cannot be inferred from size", "hint", "call LoadSymbols (or LoadDataTypes) to load the datatype table; without it this symbol's value is delivered as an unconverted string")
+	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSymbolBaseTypeUnresolved, nil, "step", "unresolved", "symbol", symbolName, "dataType", dataType, "size", length, "detail", "4- and 8-byte widths are ambiguous (DINT/REAL, LINT/LREAL share them), so they cannot be inferred from size", "hint", "call LoadSymbols (or LoadDataTypes) to load the datatype table; without it this symbol's value is delivered as an unconverted string")
 }
 
 // GetJSON serializes the cached value: nested JSON walked from the children
@@ -335,7 +335,7 @@ func (v SymbolView) GetJSON() string {
 
 	jsonData, err := json.Marshal(data)
 	if err != nil {
-		logCode(context.Background(), v.log(), slog.LevelWarn, CodeValueMarshalFailed, err, "GetJSON marshal error", "symbol", name)
+		logCode(context.Background(), v.log(), slog.LevelWarn, CodeValueMarshalFailed, err, "symbol", name)
 		return ""
 	}
 	return string(jsonData)
@@ -400,7 +400,7 @@ func collectSubtree(s *symbol, conn *Session, out *[]SymbolView) {
 
 func collectSubtreeDepth(s *symbol, conn *Session, out *[]SymbolView, depth int) {
 	if depth >= collectSubtreeMaxDepth {
-		logCode(context.Background(), connLogger(conn), slog.LevelError, CodeSymbolTypeCycle, nil, "collectSubtree hit depth cap; possible Children cycle or malformed symbol tree", "symbol", s.FullName, "max_depth", collectSubtreeMaxDepth)
+		logCode(context.Background(), connLogger(conn), slog.LevelError, CodeSymbolTypeCycle, nil, "symbol", s.FullName, "max_depth", collectSubtreeMaxDepth, "step", "collectSubtree")
 		return
 	}
 	for _, c := range s.Children {
@@ -527,7 +527,7 @@ func (data *SymbolUploadDataType) addOffset(parent *symbol, datatypes map[string
 func (data *SymbolUploadDataType) addOffsetDepth(parent *symbol, datatypes map[string]SymbolUploadDataType, group uint32, depth int, lg *slog.Logger) (children map[string]*symbol) {
 	children = map[string]*symbol{}
 	if depth >= addOffsetMaxDepth {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolTypeCycle, nil, "addOffset hit depth cap; possible datatype self-cycle in PLC response", "parent", parent.FullName, "datatype", data.DataType, "max_depth", addOffsetMaxDepth)
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolTypeCycle, nil, "parent", parent.FullName, "datatype", data.DataType, "max_depth", addOffsetMaxDepth, "step", "addOffset")
 		return
 	}
 
@@ -601,13 +601,13 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 
 	if totalSize < 48 {
 		err = newError(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("%q: entry under 48 bytes", parent))
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, "error during binary read", hexAttr("data", data.Bytes()))
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, hexAttr("data", data.Bytes()))
 		return
 	}
 
 	err = binary.Read(data, binary.LittleEndian, &result)
 	if err != nil {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, "error during binary read")
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
 		return
 	}
 	name := make([]byte, result.NameLength)
@@ -616,19 +616,19 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 
 	err = binary.Read(data, binary.LittleEndian, name)
 	if err != nil {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, "error during binary read")
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
 		return
 	}
 	data.Next(1)
 	err = binary.Read(data, binary.LittleEndian, dt)
 	if err != nil {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, "error during binary read")
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
 		return
 	}
 	data.Next(1)
 	err = binary.Read(data, binary.LittleEndian, comment)
 	if err != nil {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, "error during binary read")
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err)
 		return
 	}
 	data.Next(1)
@@ -706,19 +706,19 @@ func makeArrayChildren(levels []datatypeArrayInfo, dt string, size uint32, lg *s
 		// The lower bound is a DINT on the wire: ARRAY[-9..9] arrives as 0xFFFFFFF7.
 		lbounds[d] = int64(int32(level.LBound))
 		if lbounds[d]+int64(level.Elements)-1 > math.MaxInt32 {
-			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "makeArrayChildren: LBound + Elements overflows DINT, refusing", "lbound", lbounds[d], "elements", level.Elements, "datatype", dt)
+			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "lbound", lbounds[d], "elements", level.Elements, "datatype", dt, "step", "LBound+Elements overflows DINT")
 			return
 		}
 		total *= uint64(level.Elements)
 		if total > maxArrayElements {
-			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "makeArrayChildren: array Elements exceeds sanity cap, refusing to allocate", "declared_elements", total, "cap", maxArrayElements, "datatype", dt)
+			logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "declared_elements", total, "cap", maxArrayElements, "datatype", dt, "step", "Elements over cap")
 			return
 		}
 	}
 
 	elemSize := size / uint32(total)
 	if size%uint32(total) != 0 {
-		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "makeArrayChildren: array size is not a whole number of elements, offsets may be wrong", "size", size, "elements", total, "datatype", dt)
+		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolArrayInvalid, nil, "size", size, "elements", total, "datatype", dt, "step", "uneven element size")
 	}
 	idx := slices.Clone(lbounds)
 	parts := make([]string, len(idx))
@@ -748,7 +748,7 @@ func (s *symbol) getJSON() string {
 	data := s.parseTree()
 	jsonData, err := json.Marshal(data)
 	if err != nil {
-		logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueMarshalFailed, err, "getJSON marshal error", "symbol", s.Name)
+		logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueMarshalFailed, err, "symbol", s.Name)
 		return ""
 	}
 	return string(jsonData)
@@ -779,7 +779,7 @@ func (s *symbol) parseTree() (rData interface{}) {
 		case s.DataType == "BOOL":
 			v, err := strconv.ParseBool(s.Value)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "parseTree: invalid BOOL value, defaulting to false", "symbol", s.Name, "value", s.Value)
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "value", s.Value, "step", "BOOL; defaulting to false")
 			}
 			rData = v
 		case isInSet(s.DataType, stringsList):
@@ -787,19 +787,19 @@ func (s *symbol) parseTree() (rData interface{}) {
 		case isInSet(s.DataType, signedIntTypes):
 			v, err := strconv.ParseInt(s.Value, 10, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "parseTree: invalid signed integer value, defaulting to 0", "symbol", s.Name, "dataType", s.DataType, "value", s.Value)
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "step", "signed integer; defaulting to 0")
 			}
 			rData = v
 		case isInSet(s.DataType, unsignedIntTypes):
 			v, err := strconv.ParseUint(s.Value, 10, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "parseTree: invalid unsigned integer value, defaulting to 0", "symbol", s.Name, "dataType", s.DataType, "value", s.Value)
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "step", "unsigned integer; defaulting to 0")
 			}
 			rData = v
 		case isInSet(s.DataType, floatTypes):
 			v, err := strconv.ParseFloat(s.Value, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "parseTree: invalid float value, defaulting to 0", "symbol", s.Name, "dataType", s.DataType, "value", s.Value)
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "step", "float; defaulting to 0")
 			}
 			rData = v
 		default:
@@ -807,7 +807,7 @@ func (s *symbol) parseTree() (rData interface{}) {
 			// float64 via ParseFloat.
 			v, err := strconv.ParseFloat(s.Value, 64)
 			if err != nil {
-				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "parseTree: invalid numeric value, defaulting to 0", "symbol", s.Name, "dataType", s.DataType, "value", s.Value)
+				logCode(context.Background(), s.log(), slog.LevelWarn, CodeValueUnparsable, err, "symbol", s.Name, "dataType", s.DataType, "value", s.Value, "step", "numeric; defaulting to 0")
 			}
 			rData = v
 		}

@@ -135,7 +135,7 @@ func (sh *shell) runConn(a action) {
 		if a.Code == CodeSessionReconnectFailed {
 			level = sh.reconnectLog.level(time.Now()) // Warn, then Error while it lasts
 		}
-		logCode(context.Background(), sess.logger, level, a.Code, a.Err, a.Msg, a.Attrs...)
+		logCode(context.Background(), sess.logger, level, a.Code, a.Err, a.Attrs...)
 	case actEmit:
 		sh.connEmitted(a.Event)
 		sess.emit(a.Event)
@@ -151,7 +151,7 @@ func (sh *shell) connEmitted(ev Event) {
 	sess := sh.sess
 	switch ev.Kind {
 	case EventReconnecting:
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionDisconnected, ev.Err, "session disconnected; no data is read until it is connected again", "autoReconnect", sh.conn.opts.autoReconnect)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionDisconnected, ev.Err, "autoReconnect", sh.conn.opts.autoReconnect)
 		if !sess.lifecycle.toldDrop.Swap(false) {
 			sess.tellDisconnect()
 		}

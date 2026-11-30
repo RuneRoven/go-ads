@@ -290,12 +290,11 @@ type (
 		Codes   []ReturnCode
 		Err     error
 	}
-	// actLog writes one record through logCode.
+	// actLog writes one record through logCode; its message is the code's text.
 	actLog struct {
 		Level slog.Level
 		Code  Code
 		Err   error
-		Msg   string
 		Attrs []any
 	}
 	// actEmit hands an event to the callbacks goroutine.
@@ -483,7 +482,6 @@ func (m *subsMachine) passEnded() []action {
 		m.partialSaid = true
 		out = append(out, actLog{
 			Level: slog.LevelError, Code: CodeNotifResubscribePartial,
-			Msg:   "subscriptions were restored only partly; the missing ones deliver nothing until a later pass restores them",
 			Attrs: []any{"missing", short, "live", live, "requested", requested},
 		})
 	default:
@@ -558,19 +556,18 @@ func (m *subsMachine) armBeat(now time.Time) action {
 func (m *subsMachine) lossReport(lost []subKey, silence bool) []action {
 	m.recovering = true
 	requested, live, _, _ := m.counts()
-	code, msg := CodeNotifCyclicStalled, "cyclic subscriptions stopped delivering while the heartbeat arrives; re-subscribing them"
+	code := CodeNotifCyclicStalled
 	attrs := []any{"lost", len(lost)}
 	if r := m.requested[lost[0]]; r != nil {
 		attrs = append(attrs, "example", r.cfg.SymbolName)
 	}
 	if m.oldDropped {
-		code, msg = CodeNotifOldDropped, "the first heartbeat stopped while the last one arrives: the PLC dropped its older registrations; re-subscribing them"
+		code = CodeNotifOldDropped
 	}
 	if silence {
-		code, msg = CodeNotifHeartbeatSilent, "no notification heartbeat within the allowed window; treating this session's subscriptions as dead and re-subscribing"
+		code = CodeNotifHeartbeatSilent
 		if m.streak.failures > 0 {
-			msg = "the PLC dropped the subscriptions again soon after they were restored"
-			attrs = append(attrs, "retry", m.streak.failures)
+			attrs = append(attrs, "retry", m.streak.failures) // dropped again soon after a restore
 		}
 	}
 	emit := actEmit{Event: Event{
@@ -580,7 +577,7 @@ func (m *subsMachine) lossReport(lost []subKey, silence bool) []action {
 	if m.opts.mode == HeartbeatRecoveryObserve {
 		return []action{emit} // the stale report logs its Error once per episode
 	}
-	return []action{actLog{Level: slog.LevelError, Code: code, Msg: msg, Attrs: attrs}, emit}
+	return []action{actLog{Level: slog.LevelError, Code: code, Attrs: attrs}, emit}
 }
 
 // --- the table ---

@@ -155,7 +155,7 @@ func (sess *Session) checkTasks(prev map[int]taskStat) map[int]taskStat {
 		if sess.warnOncePerConnection("cpuLimit") {
 			level = slog.LevelWarn
 		}
-		logCode(ctx, sess.logger, level, CodeRuntimeCPUNearLimit, nil, "PLC real-time CPU load is near its configured limit", "cpu", fmt.Sprintf("%d%%", u.Percent), "limit", fmt.Sprintf("%d%%", u.Limit))
+		logCode(ctx, sess.logger, level, CodeRuntimeCPUNearLimit, nil, "cpu", fmt.Sprintf("%d%%", u.Percent), "limit", fmt.Sprintf("%d%%", u.Limit))
 	}
 	stats, err := sess.readTaskStats(ctx)
 	if err != nil {
@@ -176,14 +176,14 @@ func (sess *Session) checkTasks(prev map[int]taskStat) map[int]taskStat {
 			if sess.warnOncePerConnection("taskExceed:" + s.Name) {
 				level = slog.LevelWarn
 			}
-			logCode(ctx, sess.logger, level, CodeRuntimeTaskOverrun, nil, "PLC task overran its cycle", "task", s.Name, "overruns", overruns, "total", s.Exceeded, "cycleTime", s.CycleTime, "detail", "the task did not finish within its cycle; on the PLC's first task this also delays notifications")
+			logCode(ctx, sess.logger, level, CodeRuntimeTaskOverrun, nil, "task", s.Name, "overruns", overruns, "total", s.Exceeded, "cycleTime", s.CycleTime, "detail", "the task did not finish within its cycle; on the PLC's first task this also delays notifications")
 		}
 		if measured && load > taskLoadWarn {
 			level := slog.LevelDebug
 			if sess.warnOncePerConnection("taskLoad:" + s.Name) {
 				level = slog.LevelWarn
 			}
-			logCode(ctx, sess.logger, level, CodeRuntimeTaskLoadHigh, nil, "PLC task uses most of its cycle", "task", s.Name, "load", fmt.Sprintf("%.0f%%", 100*load), "cycleTime", s.CycleTime)
+			logCode(ctx, sess.logger, level, CodeRuntimeTaskLoadHigh, nil, "task", s.Name, "load", fmt.Sprintf("%.0f%%", 100*load), "cycleTime", s.CycleTime)
 		}
 	}
 	return next

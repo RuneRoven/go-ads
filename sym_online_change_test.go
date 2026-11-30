@@ -327,7 +327,7 @@ func TestOnlineChange_NoCounterRechecksPeriodically(t *testing.T) {
 		}
 	}
 	for deadline := time.Now().Add(time.Second); ; time.Sleep(10 * time.Millisecond) {
-		if r := logs.findByMessage("without an online-change signal"); r != nil && r.Level == slog.LevelWarn {
+		if r := logs.findByAttr("step", "changed without an online-change signal; re-subscribed"); r != nil && r.Level == slog.LevelWarn {
 			break
 		}
 		if time.Now().After(deadline) {

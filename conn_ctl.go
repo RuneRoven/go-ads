@@ -151,7 +151,6 @@ var (
 		m.emit(cvReady)
 		return []action{actLog{
 			Level: slog.LevelWarn, Code: CodeSessionRestoreSlow,
-			Msg:   "subscriptions are still being restored; the session is ready and the rest follow",
 			Attrs: []any{"budget", m.opts.restore},
 		}}
 	})
@@ -197,7 +196,6 @@ var (
 		m.emit(cvReady)
 		return []action{actLog{
 			Level: slog.LevelError, Code: CodeSymbolReloadFailed, Err: m.ev.Err,
-			Msg: "the online-change check failed and so did the full reload; symbols stay as they were",
 		}}
 	})
 	coCheckAgain = connDo("check again", func(m *connMachine) []action { return []action{m.startCheck()} })
@@ -209,8 +207,7 @@ var (
 		m.emit(cvReady)
 		return []action{actLog{
 			Level: slog.LevelWarn, Code: CodeSessionCloseTimeout,
-			Msg:   "close: releasing PLC resources took too long; closing without waiting",
-			Attrs: []any{"budget", m.opts.closeBudget},
+			Attrs: []any{"step", "release took too long", "budget", m.opts.closeBudget},
 		}}
 	})
 )
@@ -592,7 +589,6 @@ func (m *connMachine) fail(counted bool) []action {
 		m.unserved, m.heal = 0, true
 		return []action{actLog{
 			Level: slog.LevelError, Code: CodeRouteSilent, Err: ev.Err,
-			Msg:   "PLC accepted the connection but answered nothing; backing off completely before trying again",
 			Attrs: []any{"unservedAttempts", unservedAttemptsBeforeCooldown, "cooldown", m.opts.cooldown},
 		}}
 	default:
@@ -605,7 +601,7 @@ func (m *connMachine) fail(counted bool) []action {
 		m.wait = m.opts.backoffFor(max(m.attempts, 1))
 		return []action{actLog{
 			Level: slog.LevelWarn, Code: CodeSessionReconnectFailed, Err: ev.Err,
-			Msg: "reconnect step failed, retrying", Attrs: []any{"attempt", m.attempts, "servedNothing", ev.Unserved},
+			Attrs: []any{"attempt", m.attempts, "servedNothing", ev.Unserved},
 		}}
 	}
 }

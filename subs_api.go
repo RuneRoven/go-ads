@@ -147,8 +147,7 @@ func (sess *Session) postSettled(sh *shell, ev subsEvent) error {
 	select {
 	case <-settle:
 	case <-budget.C:
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionRestoreSlow, nil,
-			"subscriptions are still being restored; the session is ready and the rest follow", "budget", restoreBudget)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionRestoreSlow, nil, "budget", restoreBudget)
 	case <-sh.done:
 		return errSessionClosed
 	}
@@ -249,8 +248,8 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 		})
 	}
 	if fallbacks > 0 {
-		logCode(ctx, sess.logger, sess.gate.once(0, "inContextFallback", slog.LevelWarn), CodeNotifInContextFallback, nil, "in-context mode not possible for some symbols, falling back to the plain mode: they have no task context and no task runs at their CycleTime; taskCycles lists the CycleTimes that select a task, each symbol is logged at Debug",
-			"symbols", fallbacks, "first", firstFallback, "taskCycles", sess.taskCycles(ctx))
+		logCode(ctx, sess.logger, sess.gate.once(0, "inContextFallback", slog.LevelWarn), CodeNotifInContextFallback, nil,
+			"symbols", fallbacks, "first", firstFallback, "taskCycles", sess.taskCycles(ctx), "step", "no task context and no task at CycleTime")
 	}
 	if len(requests) == 0 {
 		return nil
@@ -277,7 +276,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 	onItem := func(i int, r SumNotificationResult) {
 		sess.subscribeProgress(tok)
 		if i < 0 || i >= len(todo) {
-			logCode(ctx, sess.logger, slog.LevelError, CodeInternalInvariant, nil, "notification batch callback got an out-of-range index", "index", i, "items", len(todo))
+			logCode(ctx, sess.logger, slog.LevelError, CodeInternalInvariant, nil, "index", i, "items", len(todo), "step", "notification batch index out of range")
 			return
 		}
 		p := todo[i]
@@ -293,7 +292,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 			refused.add(level, p.cfg.SymbolName, r.Error)
 			post(p.key, 0, r.Error, resolvedItem{})
 		case r.Handle == 0:
-			logCode(ctx, sess.logger, slog.LevelError, CodeNotifZeroHandle, nil, "notification batch: success with a zero handle", "symbol", p.cfg.SymbolName)
+			logCode(ctx, sess.logger, slog.LevelError, CodeNotifZeroHandle, nil, "symbol", p.cfg.SymbolName)
 			post(p.key, 0, newError(CodeNotifZeroHandle, "", fmt.Errorf("symbol %q", p.cfg.SymbolName)), resolvedItem{})
 		default:
 			post(p.key, r.Handle, nil, p.item)
@@ -343,8 +342,8 @@ func (t *refusalTally) log(ctx context.Context, logger *slog.Logger) {
 	for _, rc := range slices.Sorted(maps.Keys(t.byCode)) {
 		parts = append(parts, fmt.Sprintf("0x%04X=%d", uint32(rc), t.byCode[rc]))
 	}
-	logCode(ctx, logger, t.level, CodeNotifAddRefused, t.code, "notification batch: items rejected",
-		"refused", t.count, "by_code", strings.Join(parts, " "), "first", t.first)
+	logCode(ctx, logger, t.level, CodeNotifAddRefused, t.code,
+		"refused", t.count, "by_code", strings.Join(parts, " "), "first", t.first, "step", "batch")
 }
 
 // closeSubsGrace bounds how long Close waits for the subs table to release.
@@ -356,6 +355,6 @@ func (sess *Session) closeConnTable() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*closeSubsGrace)
 	defer cancel()
 	if err := sess.connCall(ctx, connKindClose); err != nil && ctx.Err() != nil {
-		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionCloseTimeout, nil, "Close proceeded before the subscriptions were released", "grace", closeSubsGrace)
+		logCode(context.Background(), sess.logger, slog.LevelWarn, CodeSessionCloseTimeout, nil, "grace", closeSubsGrace)
 	}
 }

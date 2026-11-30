@@ -9,15 +9,15 @@ import (
 	"time"
 )
 
-// logCode writes one record carrying code and its category, the PLC's return
-// code when err holds one, and err itself. The record's source is the caller.
-func logCode(ctx context.Context, lg *slog.Logger, level slog.Level, code Code, err error, msg string, args ...any) {
+// logCode writes one record whose message is the code's catalog text, with the
+// code, its category, the PLC's return code and err. Its source is the caller.
+func logCode(ctx context.Context, lg *slog.Logger, level slog.Level, code Code, err error, args ...any) {
 	if !lg.Enabled(ctx, level) {
 		return
 	}
 	var pcs [1]uintptr
 	runtime.Callers(2, pcs[:])
-	r := slog.NewRecord(time.Now(), level, msg, pcs[0])
+	r := slog.NewRecord(time.Now(), level, codeText(code), pcs[0])
 	r.AddAttrs(slog.String("code", string(code)), slog.String("category", string(categoryOf(code, err))))
 	if rc, ok := returnCodeOf(err); ok {
 		r.AddAttrs(slog.String("ads_code", fmt.Sprintf("0x%04X", uint32(rc))))
@@ -27,6 +27,14 @@ func logCode(ctx context.Context, lg *slog.Logger, level slog.Level, code Code, 
 	}
 	r.Add(args...)
 	_ = lg.Handler().Handle(ctx, r)
+}
+
+// codeText is the catalog text of code, or the code itself if it has none.
+func codeText(code Code) string {
+	if d := catalog[code].doc; d != "" {
+		return d
+	}
+	return string(code)
 }
 
 // returnCodeOf finds the PLC's or the router's return code inside err.

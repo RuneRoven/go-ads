@@ -388,7 +388,7 @@ func TestBaseTypeName_UnresolvableWarnsOnceWithARemedy(t *testing.T) {
 		t.Fatalf("BaseTypeName = %q, want \"\": a 4-byte width cannot be inferred", got)
 	}
 
-	rec := logs.findByMessage("cannot resolve the base type")
+	rec := logs.findByAttr("step", "unresolved")
 	if rec == nil {
 		t.Fatal("no warning for an unresolvable base type — this is the silent case the plugin worked around")
 	}
@@ -409,7 +409,7 @@ func TestBaseTypeName_UnresolvableWarnsOnceWithARemedy(t *testing.T) {
 	for i := 0; i < 5; i++ {
 		_ = view.BaseTypeName()
 	}
-	if n := logs.countByMessage("cannot resolve the base type"); n != 1 {
+	if n := logs.countByAttr("step", "unresolved"); n != 1 {
 		t.Errorf("warning count = %d after 6 calls, want 1: a per-sample caller would flood the log", n)
 	}
 }
@@ -448,7 +448,7 @@ func TestBaseTypeName_ResolvableDoesNotWarn(t *testing.T) {
 			if got := view.BaseTypeName(); got != tc.want {
 				t.Errorf("BaseTypeName = %q, want %q", got, tc.want)
 			}
-			if n := logs.countByMessage("cannot resolve the base type"); n != 0 {
+			if n := logs.countByAttr("step", "unresolved"); n != 0 {
 				t.Errorf("warned %d times for a base type it could resolve", n)
 			}
 		})
@@ -471,7 +471,7 @@ func TestWarnUnresolvedBaseType_SubscribeThenReadWarnsOnce(t *testing.T) {
 
 	// Subscribe-time call.
 	sess.warnUnresolvedBaseType(name)
-	if n := logs.countByMessage("cannot resolve the base type"); n != 1 {
+	if n := logs.countByAttr("step", "unresolved"); n != 1 {
 		t.Fatalf("warnings after subscribe = %d, want 1", n)
 	}
 
@@ -480,7 +480,7 @@ func TestWarnUnresolvedBaseType_SubscribeThenReadWarnsOnce(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		_ = view.BaseTypeName()
 	}
-	if n := logs.countByMessage("cannot resolve the base type"); n != 1 {
+	if n := logs.countByAttr("step", "unresolved"); n != 1 {
 		t.Errorf("warnings after reads = %d, want 1: the subscribe-time latch must cover the read path", n)
 	}
 }
@@ -500,7 +500,7 @@ func TestWarnUnresolvedBaseType_QuietOnceTheTableArrives(t *testing.T) {
 	sess.cache.datatypes = map[string]SymbolUploadDataType{"E_State": {DataType: "DINT"}}
 
 	sess.warnUnresolvedBaseType(name)
-	if n := logs.countByMessage("cannot resolve the base type"); n != 0 {
+	if n := logs.countByAttr("step", "unresolved"); n != 0 {
 		t.Errorf("warned %d times although the datatype table resolves this symbol", n)
 	}
 }

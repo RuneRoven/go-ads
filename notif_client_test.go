@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"log/slog"
 	"math"
-	"strings"
 	"testing"
 	"time"
 )
@@ -216,7 +215,7 @@ func TestDeviceNotification_UnknownHandleNormalCondition(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	rec := handler.findByMessage("received notification for unknown handle")
+	rec := handler.findByAttr("code", string(CodeNotifOrphanHandle))
 	if rec == nil {
 		t.Fatal("expected warn log for unknown handle in normal conditions")
 	}
@@ -765,7 +764,7 @@ func TestDeviceNotification_UnknownHandleWarnsOnceWhileInterleaved(t *testing.T)
 
 	warns := 0
 	for _, rec := range handler.recordsByLevel(slog.LevelWarn) {
-		if strings.Contains(rec.Message, "received notification for unknown handle") {
+		if rec.Attrs["code"] == string(CodeNotifOrphanHandle) {
 			warns++
 		}
 	}
@@ -784,12 +783,12 @@ func TestSlowConsumer_ReportsOncePerInterval(t *testing.T) {
 	for range 50 {
 		sess.deliverNotification(context.Background(), ch, &Update{Variable: "x"}, 42, "x")
 	}
-	if n := logs.countByMessage("notifications dropped (channel full, receiver too slow)"); n != 1 {
+	if n := logs.countByAttr("code", string(CodeNotifConsumerSlow)); n != 1 {
 		t.Errorf("%d drop lines for 50 dropped samples, want 1", n)
 	}
 	sess.gate.last["consumerDrop"] = time.Now().Add(-orphanReportInterval)
 	sess.deliverNotification(context.Background(), ch, &Update{Variable: "x"}, 42, "x")
-	rec := logs.lastByMessage("notifications dropped (channel full, receiver too slow)")
+	rec := logs.lastByMessage(codeText(CodeNotifConsumerSlow))
 	if rec == nil || rec.attr("sinceLastReport") != "50" {
 		t.Errorf("second report %+v, want sinceLastReport=50 (49 held back plus this one)", rec)
 	}

@@ -148,9 +148,9 @@ func TestLogDropVerdict_CarriesTheLocalPortAndFrameCounts(t *testing.T) {
 	}
 	c.logDropVerdict(io.EOF)
 
-	rec := logs.findByMessage("transport down")
+	rec := findTransportDown(logs)
 	if rec == nil {
-		t.Fatal(`no drop record containing "transport down" — the AST guard and two message-matching tests depend on that substring`)
+		t.Fatal("no drop record with a transport-down code")
 	}
 	if !rec.hasAttr("localPort") {
 		t.Error("the drop line carries no localPort: a packet capture cannot be correlated after the fact")
@@ -173,7 +173,7 @@ func TestLogDropVerdict_EstablishedDropDoesNotBlameTheRoute(t *testing.T) {
 
 	c.logDropVerdict(io.EOF)
 
-	rec := logs.findByMessage("PLC dropped an established connection, transport down")
+	rec := logs.findByMessage(codeText(CodeTCPDroppedEstablished))
 	if rec == nil {
 		t.Fatal("an established drop was not reported as one")
 	}
@@ -183,7 +183,7 @@ func TestLogDropVerdict_EstablishedDropDoesNotBlameTheRoute(t *testing.T) {
 	if got := rec.attr("hint"); !strings.Contains(got, "per-host TCP slot") {
 		t.Errorf("the established-drop hint does not name eviction, which is the top suspect: %q", got)
 	}
-	if logs.findByMessage("PLC closed connection, transport down") != nil {
+	if logs.findByMessage(codeText(CodeRouteNotServed)) != nil {
 		t.Error("an established drop also produced the route-suspect line")
 	}
 }
@@ -305,8 +305,8 @@ func TestReconnect_LogsWarnThenErrorOnGiveUp(t *testing.T) {
 	}
 
 	want := map[string]slog.Level{
-		"reconnect step failed":            slog.LevelWarn,
-		"max reconnect attempts exhausted": slog.LevelError,
+		codeText(CodeSessionReconnectFailed):    slog.LevelWarn,
+		codeText(CodeSessionReconnectExhausted): slog.LevelError,
 	}
 	for msg, level := range want {
 		rec := logs.findByMessage(msg)
@@ -322,7 +322,7 @@ func TestReconnect_LogsWarnThenErrorOnGiveUp(t *testing.T) {
 	}
 	var loud int
 	for _, rec := range logs.recordsByLevel(slog.LevelWarn) {
-		if strings.Contains(rec.Message, "reconnect step failed") {
+		if rec.Attrs["code"] == string(CodeSessionReconnectFailed) {
 			loud++
 		}
 	}
