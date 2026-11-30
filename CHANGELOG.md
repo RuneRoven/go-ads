@@ -207,6 +207,8 @@ CX7000) and two TwinCAT 2.
   bug) that says who acts. Match them with `errors.Is(err, ads.CodeSymbolNotFound)`;
   `ERRORS.md` lists every code with its meaning and a hint. Info records use the category
   event. One code names one situation; facts such as the symbol or command are attributes.
+- Log records carry the caller's context where one exists, so a context-aware `slog.Handler`
+  (trace IDs) sees the call that caused them.
 - `WithOnEvent` registers a callback for session events (`EventKind`): reconnects,
   lost and restored subscriptions, runtime state, reloads. `StaleInfo` gains a `Code` next to
   its `Reason`.

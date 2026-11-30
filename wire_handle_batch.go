@@ -115,10 +115,18 @@ func (c *Client) sumReadWrite(ctx context.Context, reqs []sumRWRequest, what str
 // getHandlesByName resolves names to handles in bounded SumReadWrite batches.
 // On error the results cover the completed chunks.
 func (c *Client) getHandlesByName(ctx context.Context, names []string) ([]handleResult, error) {
-	results := make([]handleResult, 0, len(names))
+	return inNameChunks(names, maxHandleBatch, 1, func(chunk []string) ([]handleResult, error) {
+		return c.getHandleChunk(ctx, chunk)
+	})
+}
+
+// inNameChunks runs do over names in chunks sized by nextNameChunk. On error
+// the results cover the completed chunks.
+func inNameChunks[T any](names []string, limit int, copies int, do func([]string) ([]T, error)) ([]T, error) {
+	results := make([]T, 0, len(names))
 	for start := 0; start < len(names); {
-		end := nextNameChunk(names, start, maxHandleBatch, 1)
-		got, err := c.getHandleChunk(ctx, names[start:end])
+		end := nextNameChunk(names, start, limit, copies)
+		got, err := do(names[start:end])
 		if err != nil {
 			return results, err
 		}
@@ -179,17 +187,9 @@ type resolveResult struct {
 // resolveByName looks up info (0xF009) and handle (0xF003) per name in one
 // SumReadWrite per chunk. On error the results cover the completed chunks.
 func (c *Client) resolveByName(ctx context.Context, names []string) ([]resolveResult, error) {
-	results := make([]resolveResult, 0, len(names))
-	for start := 0; start < len(names); {
-		end := nextNameChunk(names, start, maxResolveBatch, 2)
-		got, err := c.resolveChunk(ctx, names[start:end])
-		if err != nil {
-			return results, err
-		}
-		results = append(results, got...)
-		start = end
-	}
-	return results, nil
+	return inNameChunks(names, maxResolveBatch, 2, func(chunk []string) ([]resolveResult, error) {
+		return c.resolveChunk(ctx, chunk)
+	})
 }
 
 func (c *Client) resolveChunk(ctx context.Context, names []string) ([]resolveResult, error) {
@@ -501,38 +501,39 @@ func (c *Client) releaseHandles(ctx context.Context, handles []uint32) (int, err
 // infoByName reads each name's symbol entry (0xF009) in bounded SumReadWrite
 // batches, one name at a time where the PLC refuses those.
 func (c *Client) infoByName(ctx context.Context, names []string) ([]resolveResult, error) {
-	results := make([]resolveResult, 0, len(names))
-	for start := 0; start < len(names); {
-		end := nextNameChunk(names, start, maxResolveBatch, 1)
-		chunk := names[start:end]
-		reqs := make([]sumRWRequest, len(chunk))
-		for i, n := range chunk {
-			reqs[i] = sumRWRequest{group: uint32(GroupSymbolInfoByNameEx), readLen: resolveInfoReserve, name: n}
+	return inNameChunks(names, maxResolveBatch, 1, func(chunk []string) ([]resolveResult, error) {
+		return c.infoChunk(ctx, chunk)
+	})
+}
+
+func (c *Client) infoChunk(ctx context.Context, chunk []string) ([]resolveResult, error) {
+	reqs := make([]sumRWRequest, len(chunk))
+	for i, n := range chunk {
+		reqs[i] = sumRWRequest{group: uint32(GroupSymbolInfoByNameEx), readLen: resolveInfoReserve, name: n}
+	}
+	items, err := c.sumReadWrite(ctx, reqs, "batch symbol info", "reading symbol entries one at a time")
+	results := make([]resolveResult, 0, len(chunk))
+	switch {
+	case errors.Is(err, errSumReadWriteUnsupported):
+		for _, n := range chunk {
+			sym, oneErr := c.GetSymbolInfoByName(ctx, n)
+			results = append(results, resolveResult{sym: sym, err: oneErr})
 		}
-		items, err := c.sumReadWrite(ctx, reqs, "batch symbol info", "reading symbol entries one at a time")
-		switch {
-		case errors.Is(err, errSumReadWriteUnsupported):
-			for _, n := range chunk {
-				sym, oneErr := c.GetSymbolInfoByName(ctx, n)
-				results = append(results, resolveResult{sym: sym, err: oneErr})
+	case err != nil:
+		return nil, err
+	default:
+		for i, it := range items {
+			var r resolveResult
+			switch it.code {
+			case ReturnCodeNoErrors:
+				r.sym, r.err = parseSymbolInfo(it.data, chunk[i])
+			case ReturnCodeDeviceInvalidSize: // entry larger than the reserve
+				r.sym, r.err = c.GetSymbolInfoByName(ctx, chunk[i])
+			default:
+				r.err = it.code
 			}
-		case err != nil:
-			return results, err
-		default:
-			for i, it := range items {
-				var r resolveResult
-				switch it.code {
-				case ReturnCodeNoErrors:
-					r.sym, r.err = parseSymbolInfo(it.data, chunk[i])
-				case ReturnCodeDeviceInvalidSize: // entry larger than the reserve
-					r.sym, r.err = c.GetSymbolInfoByName(ctx, chunk[i])
-				default:
-					r.err = it.code
-				}
-				results = append(results, r)
-			}
+			results = append(results, r)
 		}
-		start = end
 	}
 	return results, nil
 }
