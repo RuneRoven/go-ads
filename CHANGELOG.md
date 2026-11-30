@@ -8,7 +8,8 @@ automated versioning and changelog generation.
 
 ## v2.4.0 (unreleased): on-demand datatypes, batched access, and notifications that survive overload
 
-A **minor** release. New API: `WithTaskMonitor`, `ReasonOnlineChange` and `ErrRouterMemoryLow`.
+A **minor** release. New API: `WithTaskMonitor`, `ReasonOnlineChange`, and the error
+codes (`Code*`, `ERRORS.md`).
 Everything else is behaviour. Each item was tested on four lab PLCs: two TwinCAT 3 (CX8190,
 CX7000) and two TwinCAT 2.
 
@@ -51,7 +52,7 @@ CX7000) and two TwinCAT 2.
   on-change subscriptions in its 10 ms task delivered 100,000 samples/s, where the standard
   mode dropped them all within seconds.
 - A subscribe stops before it would leave the PLC router below its reserve (subscriptions
-  skipped with `ErrRouterMemoryLow`). It also stops when the PLC answers neither of two
+  skipped with `CodeRouterMemoryLow`). It also stops when the PLC answers neither of two
   router reads (`ErrRouterUnresponsive`). On TwinCAT 2 a full router stopped the whole
   runtime, and only a power cycle recovered it.
 - Large subscribes go out in chunks of up to 100, largest symbols first, each chunk committed
@@ -83,8 +84,11 @@ CX7000) and two TwinCAT 2.
   write. `AddSymbolNotification` now returns errors that match
   `ErrNotificationDuplicate`, `ErrNotificationChannelMismatch` and
   `ErrNotificationSymbolVanished`, as the batch call did; before, only their text said so.
-- Every Warn and Error log record carries `code` and `category` (see `ERRORS.md`), and
-  `ads_code` when the PLC or router answered with a return code. Some levels change:
+- Every Info, Warn and Error log record carries `code` and `category` (see `ERRORS.md`), and
+  `ads_code` when the PLC or router answered with a return code. The message is the code's
+  catalog text, so most log and error texts changed: match the `code` attribute, or
+  `errors.Is` with a `Code`, never the text. Debug messages are fixed strings; wire-level
+  trace lines are gone. Some levels change:
   - A failed reconnect attempt logs Warn, then Error once a minute while the outage lasts,
     and Error when the session gives up. It used to log Error on every attempt. A log-based
     health check that treated any Error as down now sees a short outage as Warn only.
@@ -117,6 +121,9 @@ CX7000) and two TwinCAT 2.
 
 ### Deprecated
 
+- The v2.3 `Err*` error values (`ErrDisconnected`, `ErrRuntimeNotRunning`,
+  `ErrTransportClosed` and the rest): each names the codes that replace it. `errors.Is` with
+  them keeps working until v3.
 - `Client.AcceptPeerConn`, `NotificationStream`, `StampHeader` and `NotificationSample`. A
   Session adopts peer connections and decodes notifications itself. They go unexported in v3.
 
@@ -198,7 +205,8 @@ CX7000) and two TwinCAT 2.
 
 - Errors are `*ads.Error` values with a stable code and a category (transient, config, plc,
   bug) that says who acts. Match them with `errors.Is(err, ads.CodeSymbolNotFound)`;
-  `ERRORS.md` lists every code. The older `Err*` values still match.
+  `ERRORS.md` lists every code with its meaning and a hint. Info records use the category
+  event. One code names one situation; facts such as the symbol or command are attributes.
 - `WithOnEvent` registers a callback for session events (`EventKind`): reconnects,
   lost and restored subscriptions, runtime state, reloads. `StaleInfo` gains a `Code` next to
   its `Reason`.

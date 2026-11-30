@@ -72,7 +72,7 @@ func TestRouterGuard_PlentyOfMemorySubscribesAll(t *testing.T) {
 }
 
 // Only what leaves the reserve free is sent; the rest is skipped per item with
-// ErrRouterMemoryLow and logged at Error.
+// CodeRouterMemoryLow and logged at Error.
 func TestRouterGuard_StopsBeforeTheReserve(t *testing.T) {
 	srv := startScriptableServer(t)
 	defer srv.stop()
@@ -88,7 +88,7 @@ func TestRouterGuard_StopsBeforeTheReserve(t *testing.T) {
 		t.Fatalf("subscribe: %v", err)
 	}
 	for i, x := range res {
-		refused := errors.Is(x.Skipped, ErrRouterMemoryLow)
+		refused := errors.Is(x.Skipped, CodeRouterMemoryLow)
 		if refused != (i >= 3) {
 			t.Errorf("item %d: skipped=%v, want refused=%v", i, x.Skipped, i >= 3)
 		}
@@ -112,8 +112,8 @@ func TestRouterGuard_RefusesASingleSubscribe(t *testing.T) {
 	sess, f, cfgs := guardSession(t, srv)
 
 	_, err := sess.AddSymbolNotification(context.Background(), cfgs[0].SymbolName, 0, 100*time.Millisecond, TransModeServerCycle, make(chan *Update, 1))
-	if !errors.Is(err, ErrRouterMemoryLow) {
-		t.Fatalf("err = %v, want ErrRouterMemoryLow", err)
+	if !errors.Is(err, CodeRouterMemoryLow) {
+		t.Fatalf("err = %v, want CodeRouterMemoryLow", err)
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()

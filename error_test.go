@@ -149,7 +149,7 @@ func TestErrorCatalogue_EverySentinelMapped(t *testing.T) {
 		"ErrEstablishedDropped": ErrEstablishedDropped, "ErrNotificationChannelMismatch": ErrNotificationChannelMismatch,
 		"ErrNotificationDuplicate": ErrNotificationDuplicate, "ErrNotificationStrandedByReload": ErrNotificationStrandedByReload,
 		"ErrNotificationSymbolVanished": ErrNotificationSymbolVanished, "ErrNotificationTransportFailure": ErrNotificationTransportFailure,
-		"ErrRouteNotServed": ErrRouteNotServed, "ErrRouterMemoryLow": ErrRouterMemoryLow,
+		"ErrRouteNotServed":     ErrRouteNotServed,
 		"ErrRouterUnresponsive": ErrRouterUnresponsive, "ErrRuntimeNotRunning": ErrRuntimeNotRunning,
 		"ErrTransportClosed": ErrTransportClosed,
 	}
@@ -223,7 +223,7 @@ func sentinelNames() map[error]string {
 		ErrEstablishedDropped: "ErrEstablishedDropped", ErrNotificationChannelMismatch: "ErrNotificationChannelMismatch",
 		ErrNotificationDuplicate: "ErrNotificationDuplicate", ErrNotificationStrandedByReload: "ErrNotificationStrandedByReload",
 		ErrNotificationSymbolVanished: "ErrNotificationSymbolVanished", ErrNotificationTransportFailure: "ErrNotificationTransportFailure",
-		ErrRouteNotServed: "ErrRouteNotServed", ErrRouterMemoryLow: "ErrRouterMemoryLow",
+		ErrRouteNotServed:     "ErrRouteNotServed",
 		ErrRouterUnresponsive: "ErrRouterUnresponsive", ErrRuntimeNotRunning: "ErrRuntimeNotRunning",
 		ErrTransportClosed: "ErrTransportClosed", errTaskStatsUnsupported: "(task statistics unsupported)",
 	}

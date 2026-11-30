@@ -117,10 +117,6 @@ func (e sentinel) Error() string { return string(e) }
 // The v2.3 sentinels. Each is matched by the codes named in its Deprecated line;
 // errors.Is keeps working for old callers until the next major version.
 const (
-	// ErrRouterMemoryLow: a subscription not sent: the PLC router would drop below its reserve.
-	//
-	// Deprecated: match CodeRouterMemoryLow with errors.Is.
-	ErrRouterMemoryLow sentinel = "subscribing would leave the PLC router too little memory"
 	// ErrDisconnected: no connection: not connected yet, closed, or reconnecting gave up.
 	//
 	// Deprecated: match CodeSessionDisconnected, CodeSessionNotConnected or CodeSessionClosed with errors.Is.
