@@ -287,7 +287,7 @@ type AMSEndpoint struct {
 // port default so sessions cannot collide on the PLC's handle table.
 func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) (sess *Session, err error) {
 	if remote.IP == "" {
-		return nil, errors.New("ads: NewSession: remote.IP must be set")
+		return nil, newError(CodeConfigInvalidArgument, "NewSession", fmt.Errorf("remote.IP %q", remote.IP))
 	}
 	if remote.Port <= 0 {
 		remote.Port = 48898 // TwinCAT TCP default
@@ -360,8 +360,8 @@ func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) 
 func (sess *Session) discoverTarget(ctx context.Context) error {
 	id, err := sess.identify(ctx)
 	if err != nil {
-		return fmt.Errorf("ads: NewSession: target AMS address incomplete and discovery failed "+
-			"(set remote.AMS explicitly if the device does not answer the identify service): %w", err)
+		return newError(CodeTargetDiscoveryFailed, "NewSession", fmt.Errorf(
+			"set remote.AMS if the device does not answer the identify service: %w", err))
 	}
 	return sess.applyDiscoveredIdentity(id)
 }
@@ -376,9 +376,9 @@ func (sess *Session) applyDiscoveredIdentity(id RemoteIdentity) error {
 		// The port follows the major version; with none reported, a TC3 default would
 		// silently address a runtime that may not exist. Refuse and say what to do.
 		if id.Major == 0 {
-			return fmt.Errorf("ads: NewSession: %s (%s) reported no TwinCAT version, so the runtime "+
-				"AMS port cannot be inferred; set remote.AMS.Port explicitly (801 on TwinCAT 2, 851 on TwinCAT 3)",
-				sess.ip, id.HostName)
+			return newError(CodeTargetDiscoveryFailed, "NewSession", fmt.Errorf(
+				"%s (%s) reports no TwinCAT version; set remote.AMS.Port (801 TC2, 851 TC3)",
+				sess.ip, id.HostName))
 		}
 		// Logged because a multi-runtime project needs 811/852/... and must
 		// override it.
@@ -427,8 +427,8 @@ func (sess *Session) applyTargetCheck(id RemoteIdentity) error {
 	// the wanted NetID is not the responder's); nothing separates them, so the default warns.
 	const hint = "usually a wrong or stale target NetID; legitimate when this host is a router and the target sits behind it"
 	if sess.targetCheck == TargetCheckError {
-		return fmt.Errorf("ads: target NetID %s does not match the NetID %s reported by %s (%s, TwinCAT %s): %s",
-			sess.target.NetIDString(), id.AMS.NetIDString(), sess.ip, id.HostName, id.Version(), hint)
+		return newError(CodeTargetNetIDMismatch, "NewSession", fmt.Errorf("configured %s, %s (%s, TwinCAT %s) reports %s: %s",
+			sess.target.NetIDString(), sess.ip, id.HostName, id.Version(), id.AMS.NetIDString(), hint))
 	}
 	logCode(context.Background(), sess.logger, slog.LevelWarn, CodeTargetNetIDMismatch, nil, "target NetID differs from the NetID this device reports for itself", "host", sess.ip, "configured", sess.target.NetIDString(), "reported", id.AMS.NetIDString(), "hostName", id.HostName, "twinCAT", id.Version(), "hint", hint)
 	return nil
@@ -495,7 +495,7 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 		if !ok {
 			sess.sourceMu.Unlock()
 			_ = tcpConn.Close() // nothing else holds it yet
-			return fmt.Errorf("unexpected local address type: %T", tcpConn.LocalAddr())
+			return newError(CodeInternalInvariant, "", fmt.Errorf("local address type %T", tcpConn.LocalAddr()))
 		}
 		ip := localAddr.IP.To4()
 		if ip != nil {
@@ -1369,7 +1369,7 @@ func (sess *Session) requireClient() error {
 		return errSessionClosed
 	}
 	if sess.client.Load() == nil {
-		return newError(CodeSessionNotConnected, "", errors.New("call Connect first"))
+		return newError(CodeSessionNotConnected, "", nil)
 	}
 	return nil
 }
@@ -1671,7 +1671,7 @@ func isKnownPeerRouteHost(key string) bool {
 // then remembers the host so the next connect listens before probing.
 func (sess *Session) tryPeerFallback(ctx context.Context) (rescued bool, why error) {
 	if sess.peerFallbackDisabled {
-		return false, errors.New("peer-route fallback disabled by WithoutAmsPeerFallback")
+		return false, newError(CodeRoutePeerRoute, "WithoutAmsPeerFallback", nil)
 	}
 	sess.peerMu.Lock()
 	listening := sess.peerLn != nil
@@ -1727,11 +1727,11 @@ func (sess *Session) startPeerListener() error {
 		return nil // already listening
 	}
 	if sess.peerStopped {
-		return errors.New("session is shutting down; not binding the inbound AMS port")
+		return newError(CodeSessionClosed, "startPeerListener", nil)
 	}
 	select {
 	case <-sess.lifecycle.closedCh:
-		return errors.New("session is closed; not binding the inbound AMS port")
+		return newError(CodeSessionClosed, "startPeerListener", nil)
 	default:
 	}
 	port := sess.peerListenPort
@@ -1743,8 +1743,8 @@ func (sess *Session) startPeerListener() error {
 	if err != nil {
 		// Deliberately retryable: the port may be free by the next attempt, and a
 		// caller who retries Connect is entitled to a real answer either way.
-		return fmt.Errorf("listening for the PLC's own connection on port %d: %w "+
-			"(a local TwinCAT router or another ADS client may already own it)", port, err)
+		return newError(CodeRoutePeerListenFailed, "", fmt.Errorf(
+			"port %d (a local TwinCAT router or another ADS client may own it): %w", port, err))
 	}
 	sess.peerLn = ln
 	sess.logger.Info("listening for inbound PLC connections (peer-route support)", "port", port)

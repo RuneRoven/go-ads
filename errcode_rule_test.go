@@ -1,0 +1,138 @@
+package ads
+
+import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+// Every error the package makes carries a code: its message is the catalog
+// text, and the call site adds only facts (a format with values) or nothing.
+// Errors in detailFuncs are details: every caller wraps them in newError.
+func TestErrors_EveryErrorHasACode(t *testing.T) {
+	for _, v := range bareErrors(t) {
+		t.Error(v)
+	}
+}
+
+// detailFuncs return fact errors their callers code; value: the caller's code.
+var detailFuncs = map[string]Code{
+	"parse":                 CodeValueUnparsable,
+	"sizeErr":               CodeValueUnparsable,
+	"writeToNode":           CodeValueUnserializable,
+	"decodeNotification":    CodeNotifDecodeFailed,
+	"identifyRemoteFrom":    CodeTargetDiscoveryFailed, // codes every return in a defer
+	"parseIdentifyResponse": CodeTargetDiscoveryFailed,
+	"addRemoteRouteFrom":    CodeRouteRegisterFailed, // codes every return in a defer
+	"parseRouteResponse":    CodeRouteRegisterFailed,
+}
+
+func bareErrors(t *testing.T) []string {
+	t.Helper()
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		fset := token.NewFileSet()
+		f, err := parser.ParseFile(fset, name, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var stack []ast.Node
+		fn := ""
+		ast.Inspect(f, func(n ast.Node) bool {
+			if fd, ok := n.(*ast.FuncDecl); ok {
+				fn = fd.Name.Name
+			}
+			if n == nil {
+				stack = stack[:len(stack)-1]
+				return true
+			}
+			if call, ok := n.(*ast.CallExpr); ok {
+				if _, detail := detailFuncs[fn]; detail && !isErrorsNewCall(call) {
+					stack = append(stack, n)
+					return true
+				}
+				if v := judgeErrorCall(call, stack); v != "" {
+					out = append(out, fset.Position(call.Pos()).String()+": "+v)
+				}
+			}
+			stack = append(stack, n)
+			return true
+		})
+	}
+	return out
+}
+
+// judgeErrorCall returns why call breaks the rule, or "".
+func judgeErrorCall(call *ast.CallExpr, stack []ast.Node) string {
+	fn := selectorName(call.Fun)
+	if fn != "errors.New" && fn != "fmt.Errorf" {
+		return ""
+	}
+	format, literal := "", false
+	if len(call.Args) > 0 {
+		format, literal = stringConst(call.Args[0])
+	}
+	inNewError := len(stack) > 0 && isNewErrorCall(stack[len(stack)-1])
+	switch {
+	case fn == "fmt.Errorf" && strings.Contains(format, "%w"):
+		return "" // wraps an error that carries its own code
+	case inNewError && fn == "fmt.Errorf" && (!literal || strings.Contains(format, "%")):
+		return "" // a format with values: facts
+	case inNewError:
+		return "detail " + strconv.Quote(format) + " is a fixed sentence: the catalog text is the message"
+	default:
+		return fn + "(" + strconv.Quote(format) + ") has no code: wrap it in newError"
+	}
+}
+
+// stringConst is the value of a string literal or a + chain of them.
+func stringConst(e ast.Expr) (string, bool) {
+	switch v := e.(type) {
+	case *ast.BasicLit:
+		if v.Kind != token.STRING {
+			return "", false
+		}
+		s, err := strconv.Unquote(v.Value)
+		return s, err == nil
+	case *ast.BinaryExpr:
+		l, ok1 := stringConst(v.X)
+		r, ok2 := stringConst(v.Y)
+		return l + r, ok1 && ok2 && v.Op == token.ADD
+	default:
+		return "", false
+	}
+}
+
+func isErrorsNewCall(call *ast.CallExpr) bool { return selectorName(call.Fun) == "errors.New" }
+
+func isNewErrorCall(n ast.Node) bool {
+	call, ok := n.(*ast.CallExpr)
+	if !ok {
+		return false
+	}
+	id, ok := call.Fun.(*ast.Ident)
+	return ok && id.Name == "newError"
+}
+
+func selectorName(e ast.Expr) string {
+	sel, ok := e.(*ast.SelectorExpr)
+	if !ok {
+		return ""
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return ""
+	}
+	return pkg.Name + "." + sel.Sel.Name
+}

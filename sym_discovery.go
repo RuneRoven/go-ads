@@ -48,7 +48,7 @@ func (sess *Session) ListSymbols() (map[string]SymbolView, error) {
 	sess.cache.lock.Lock()
 	defer sess.cache.lock.Unlock()
 	if !sess.cache.symbolsFullyLoaded {
-		return nil, newError(CodeSymbolNotLoaded, "", errors.New("call LoadSymbols() or LoadSymbolsSlow() first"))
+		return nil, newError(CodeSymbolNotLoaded, "ListSymbols", nil)
 	}
 	out := make(map[string]SymbolView, len(sess.cache.symbols))
 	for _, v := range sess.cache.symbols {
@@ -213,7 +213,7 @@ func (c *Client) DownloadInChunks(ctx context.Context, group uint32, totalLength
 // chunked reads for the connection, so the loaders go straight to one request.
 func (c *Client) downloadInChunksMemo(ctx context.Context, group uint32, totalLength uint32, chunkSize uint32, delay time.Duration) ([]byte, error) {
 	if c.capabilities.chunkedDownloadChecked.Load() && !c.capabilities.chunkedDownloadSupported.Load() {
-		return nil, errors.New("chunked download not supported by this PLC")
+		return nil, newError(CodeCapabilityChunkedUnsupported, "", nil)
 	}
 	return c.downloadInChunks(ctx, group, totalLength, chunkSize, delay, true)
 }
@@ -224,7 +224,7 @@ func (c *Client) downloadInChunks(ctx context.Context, group uint32, totalLength
 	}
 	const maxDownloadSize = 64 * 1024 * 1024 // 64 MB sanity limit
 	if totalLength > maxDownloadSize {
-		return nil, fmt.Errorf("download size %d exceeds sanity limit of %d bytes", totalLength, maxDownloadSize)
+		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("download size %d exceeds sanity limit of %d bytes", totalLength, maxDownloadSize))
 	}
 	result := make([]byte, 0, totalLength)
 	var offset uint32
@@ -245,7 +245,7 @@ func (c *Client) downloadInChunks(ctx context.Context, group uint32, totalLength
 			return nil, fmt.Errorf("chunk read at offset %d failed: %w", offset, err)
 		}
 		if len(chunk) == 0 {
-			return nil, fmt.Errorf("chunk read at offset %d returned empty response", offset)
+			return nil, newError(CodeFrameMalformed, "", fmt.Errorf("chunk read at offset %d returned 0 bytes", offset))
 		}
 		result = append(result, chunk...)
 		offset += uint32(len(chunk))
@@ -260,7 +260,7 @@ func (c *Client) downloadInChunks(ctx context.Context, group uint32, totalLength
 		c.capabilities.chunkedDownloadChecked.Store(true)
 	}
 	if uint32(len(result)) != totalLength {
-		return nil, fmt.Errorf("downloaded %d bytes but expected %d", len(result), totalLength)
+		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("downloaded %d bytes, want %d", len(result), totalLength))
 	}
 	return result, nil
 }
@@ -464,7 +464,7 @@ func (c *Client) GetHandleByName(ctx context.Context, symbolName string) (uint32
 		return 0, fmt.Errorf("getting handle for %q: %w", symbolName, err)
 	}
 	if len(resp) < 4 {
-		return 0, fmt.Errorf("getting handle for %q: response too short (%d bytes)", symbolName, len(resp))
+		return 0, newError(CodeFrameMalformed, "", fmt.Errorf("handle for %q: %d bytes", symbolName, len(resp)))
 	}
 	return binary.LittleEndian.Uint32(resp), nil
 }
@@ -535,7 +535,7 @@ func (c *Client) GetSymbolVersion(ctx context.Context) (uint8, error) {
 		return 0, fmt.Errorf("failed to read symbol version: %w", err)
 	}
 	if len(data) < 1 {
-		return 0, fmt.Errorf("symbol version response too short: %d bytes", len(data))
+		return 0, newError(CodeFrameMalformed, "", fmt.Errorf("symbol version answer: %d bytes", len(data)))
 	}
 	return data[0], nil
 }

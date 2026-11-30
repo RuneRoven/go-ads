@@ -236,7 +236,7 @@ type sumRWItem struct {
 // data runs short, that item and all after it read ReturnCodeDeviceInvalidSize.
 func parseSumRWResponse(resp []byte, n int) ([]sumRWItem, error) {
 	if len(resp) < n*8 {
-		return nil, fmt.Errorf("SumReadWrite response too short: got %d bytes, want at least %d for %d items", len(resp), n*8, n)
+		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("SumReadWrite answer is %d bytes, want at least %d for %d items", len(resp), n*8, n))
 	}
 	items := make([]sumRWItem, n)
 	off := uint64(n * 8)

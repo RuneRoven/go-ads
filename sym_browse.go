@@ -2,7 +2,6 @@ package ads
 
 import (
 	"cmp"
-	"errors"
 	"slices"
 	"strings"
 )
@@ -26,7 +25,7 @@ func (sess *Session) BrowseSymbols(path string) ([]SymbolBrowseEntry, error) {
 	defer sess.cache.lock.Unlock()
 
 	if !sess.cache.symbolListLoaded && !sess.cache.symbolsFullyLoaded {
-		return nil, newError(CodeSymbolNotLoaded, "", errors.New("call LoadSymbolList() or LoadSymbols() first"))
+		return nil, newError(CodeSymbolNotLoaded, "BrowseSymbols", nil)
 	}
 
 	if path == "" {

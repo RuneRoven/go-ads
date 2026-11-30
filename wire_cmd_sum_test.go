@@ -181,8 +181,8 @@ func TestSumReadOverflowGuard(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected overflow error, got nil")
 	}
-	if !strings.Contains(err.Error(), "exceeds uint32 max") {
-		t.Errorf("expected 'exceeds uint32 max' error, got: %v", err)
+	if !errors.Is(err, CodeFrameEncodeFailed) {
+		t.Errorf("want %s, got: %v", CodeFrameEncodeFailed, err)
 	}
 }
 

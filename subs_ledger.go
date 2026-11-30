@@ -1,7 +1,6 @@
 package ads
 
 import (
-	"errors"
 	"fmt"
 	"log/slog"
 	"slices"
@@ -293,7 +292,7 @@ func (m *subsLedger) owedHandles() []uint32 {
 // oweUnreached keeps deletes no request reached for the next connection; after
 // owedTries connections they are left to the orphan path (R-RECON-018).
 func (m *subsLedger) oweUnreached(hs []uint32) []action {
-	notReached := newError(CodeNotifReleaseFailed, "", errors.New("no delete reached the PLC"))
+	notReached := newError(CodeNotifReleaseFailed, "", nil)
 	dropped := 0
 	for _, h := range hs {
 		for _, w := range m.waiters {

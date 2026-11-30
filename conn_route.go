@@ -162,9 +162,9 @@ func addRemoteRouteFrom(logger *slog.Logger, localIP net.IP, remoteHost string, 
 		}
 	}
 	if lastErr == nil {
-		lastErr = errors.New("no answer")
+		return fmt.Errorf("no answer in %v over %d attempts", routeRegisterTotalBudget, routeRegisterAttempts)
 	}
-	return fmt.Errorf("route registration got no usable answer in %v over %d attempts: %w",
+	return fmt.Errorf("no usable answer in %v over %d attempts: %w",
 		routeRegisterTotalBudget, routeRegisterAttempts, lastErr)
 }
 
@@ -290,7 +290,7 @@ func parseRouteResponse(logger *slog.Logger, data []byte, expectedInvokeID uint3
 
 	// The success path always carries the tag (errCode=0); absence means a malformed or
 	// truncated reply, and treating it as success hides ReturnCodeGlobalTargetNotFound later.
-	return errors.New("route registration response had no error tag (response truncated or malformed)")
+	return fmt.Errorf("route answer of %d bytes has no error tag", len(data))
 }
 
 // routeManager holds AMS route registration credentials and policy (set by WithRoute).

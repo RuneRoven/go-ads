@@ -473,8 +473,8 @@ func parseUploadSymbolInfoSymbols(data []byte, datatypes map[string]SymbolUpload
 
 		skip := int(item.SymbolEntry.EntryLength) - (begBuff - endBuff)
 		if skip < 0 {
-			return nil, fmt.Errorf("symbol %q: EntryLength %d is smaller than bytes consumed %d",
-				item.Name, item.SymbolEntry.EntryLength, begBuff-endBuff)
+			return nil, newError(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("symbol %q: EntryLength %d < %d bytes consumed",
+				item.Name, item.SymbolEntry.EntryLength, begBuff-endBuff))
 		}
 		if skip > 0 {
 			buff.Next(skip)
@@ -600,7 +600,7 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 	totalSize := data.Len()
 
 	if totalSize < 48 {
-		err = fmt.Errorf("%s - wrong size < 48 bytes", parent)
+		err = newError(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("%q: entry under 48 bytes", parent))
 		logCode(context.Background(), logOr(lg), slog.LevelError, CodeSymbolDatatypeDecodeFailed, err, "error during binary read", hexAttr("data", data.Bytes()))
 		return
 	}
@@ -646,7 +646,7 @@ func decodeSymbolUploadDataType(data *bytes.Buffer, parent string, lg *slog.Logg
 		return
 	}
 	if childLen > data.Len() {
-		return header, fmt.Errorf("childLen %d exceeds remaining data %d for %s", childLen, data.Len(), header.Name)
+		return header, newError(CodeSymbolDatatypeDecodeFailed, "", fmt.Errorf("%q: childLen %d exceeds remaining %d bytes", header.Name, childLen, data.Len()))
 	}
 
 	childData := make([]byte, childLen)

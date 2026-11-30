@@ -37,7 +37,7 @@ type taskStat struct {
 // decodeCounters fills Cycles, CPU and Total from the 16-byte counter block.
 func (s *taskStat) decodeCounters(b []byte) error {
 	if len(b) < 12 {
-		return fmt.Errorf("task counters: %d bytes, want at least 12", len(b))
+		return newError(CodeFrameMalformed, "", fmt.Errorf("task counters: %d bytes, want at least 12", len(b)))
 	}
 	s.Cycles = binary.LittleEndian.Uint32(b[0:])
 	s.CPU = binary.LittleEndian.Uint32(b[4:])
@@ -112,7 +112,7 @@ func (sess *Session) readTaskStats(ctx context.Context) ([]taskStat, error) {
 			return nil, fmt.Errorf("task %q exceed counter on port %d: %w", s.Name, s.Port, err)
 		}
 		if len(e) < 4 {
-			return nil, fmt.Errorf("task %q exceed counter on port %d: %d bytes, want 4", s.Name, s.Port, len(e))
+			return nil, newError(CodeFrameMalformed, "", fmt.Errorf("task %q exceed counter on port %d: %d bytes, want 4", s.Name, s.Port, len(e)))
 		}
 		s.Exceeded = binary.LittleEndian.Uint32(e)
 	}
@@ -228,7 +228,7 @@ func (sess *Session) readCPULoad(ctx context.Context) (cpuLoad, error) {
 			return cpuLoad{}, fmt.Errorf("real-time CPU usage (offset %d): %w", f.offset, err)
 		}
 		if len(b) < 4 {
-			return cpuLoad{}, fmt.Errorf("real-time CPU usage (offset %d): %d bytes", f.offset, len(b))
+			return cpuLoad{}, newError(CodeFrameMalformed, "", fmt.Errorf("real-time CPU usage (offset %d): %d bytes", f.offset, len(b)))
 		}
 		*f.dst = binary.LittleEndian.Uint32(b)
 	}

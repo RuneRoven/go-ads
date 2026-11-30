@@ -442,7 +442,7 @@ func chunkTimedOut(err error) bool {
 
 func notAttempted(cause error) error {
 	if cause == nil {
-		return newError(CodeNotifAddTransportFailed, "", errors.New("not attempted"))
+		return newError(CodeNotifAddTransportFailed, "", nil)
 	}
 	return newError(CodeNotifAddTransportFailed, "", cause)
 }

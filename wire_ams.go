@@ -41,13 +41,13 @@ const MaxAMSPayloadSize = 32 * 1024 * 1024 // 32 MiB
 func ParseAMSHeader(b []byte) (AMSHeader, error) {
 	var h AMSHeader
 	if len(b) < AMSHeaderSize {
-		return h, fmt.Errorf("ams: header too short: %d bytes, need %d", len(b), AMSHeaderSize)
+		return h, newError(CodeFrameMalformed, "", fmt.Errorf("header %d bytes, need %d", len(b), AMSHeaderSize))
 	}
 	if err := binary.Read(bytes.NewReader(b[:AMSHeaderSize]), binary.LittleEndian, &h); err != nil {
 		return h, fmt.Errorf("ams: parse header: %w", err)
 	}
 	if h.Length > MaxAMSPayloadSize {
-		return h, fmt.Errorf("ams: declared payload length %d exceeds MaxAMSPayloadSize %d (corrupt or hostile frame)", h.Length, MaxAMSPayloadSize)
+		return h, newError(CodeFrameMalformed, "", fmt.Errorf("payload length %d exceeds MaxAMSPayloadSize %d", h.Length, MaxAMSPayloadSize))
 	}
 	return h, nil
 }

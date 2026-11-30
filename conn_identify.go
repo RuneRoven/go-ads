@@ -4,7 +4,6 @@ import (
 	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -92,7 +91,7 @@ func identifyRemoteFrom(ctx context.Context, logger *slog.Logger, localIP net.IP
 		logger = getDefaultLogger()
 	}
 	if host == "" {
-		return RemoteIdentity{}, errors.New("identify: host must be set")
+		return RemoteIdentity{}, fmt.Errorf("host %q", host)
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return RemoteIdentity{}, fmt.Errorf("identify %s: %w", host, ctxErr)
@@ -239,7 +238,7 @@ func parseIdentifyResponse(data []byte, expectedInvokeID uint32) (RemoteIdentity
 	copy(id.AMS.NetID[:], data[12:18])
 	id.AMS.Port = binary.LittleEndian.Uint16(data[18:20])
 	if id.AMS.NetID == [6]byte{} {
-		return RemoteIdentity{}, errors.New("identify response reported a zero NetID")
+		return RemoteIdentity{}, fmt.Errorf("identify answer NetID %v is zero", id.AMS.NetID)
 	}
 
 	tagCount := binary.LittleEndian.Uint32(data[20:24])

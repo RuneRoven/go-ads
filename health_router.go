@@ -31,7 +31,7 @@ func (c *Client) routerMemory(ctx context.Context) (maxMem uint32, avail uint32,
 		return 0, 0, err
 	}
 	if len(data) < 8 {
-		return 0, 0, fmt.Errorf("router status answer is %d bytes", len(data))
+		return 0, 0, newError(CodeFrameMalformed, "", fmt.Errorf("router status answer is %d bytes", len(data)))
 	}
 	return binary.LittleEndian.Uint32(data), binary.LittleEndian.Uint32(data[4:]), nil
 }

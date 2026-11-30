@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -45,7 +44,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 	switch s.DataType {
 	case "BOOL":
 		if stop-start != 1 {
-			return "", errors.New("BOOL Size Wrong")
+			return "", sizeErr("BOOL", stop-start, 1)
 		}
 		if data[start:stop][0] > 0 {
 			newValue = "true"
@@ -54,61 +53,61 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		}
 	case "BYTE", "USINT": // Unsigned Short INT 0 to 255
 		if stop-start != 1 {
-			return "", errors.New("BYTE Size Wrong")
+			return "", sizeErr("BYTE", stop-start, 1)
 		}
 		newValue = strconv.FormatUint(uint64(data[start]), 10)
 	case "SINT": // Short INT -128 to 127
 		if stop-start != 1 {
-			return "", errors.New("SINT Size Wrong")
+			return "", sizeErr("SINT", stop-start, 1)
 		}
 		newValue = strconv.FormatInt(int64(int8(data[start])), 10)
 	case "UINT", "WORD", "UINT16":
 		if stop-start != 2 {
-			return "", errors.New("WORD Size Wrong")
+			return "", sizeErr("WORD", stop-start, 2)
 		}
 		i := binary.LittleEndian.Uint16(data[start:stop])
 		newValue = strconv.FormatUint(uint64(i), 10)
 	case "UDINT", "DWORD":
 		if stop-start != 4 {
-			return "", errors.New("DWORD Size Wrong")
+			return "", sizeErr("DWORD", stop-start, 4)
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		newValue = strconv.FormatUint(uint64(i), 10)
 	case "INT", "INT16":
 		if stop-start != 2 {
-			return "", errors.New("INT Size Wrong")
+			return "", sizeErr("INT", stop-start, 2)
 		}
 		i := int16(binary.LittleEndian.Uint16(data[start:stop]))
 		newValue = strconv.FormatInt(int64(i), 10)
 	case "DINT":
 		if stop-start != 4 {
-			return "", errors.New("DINT Size Wrong")
+			return "", sizeErr("DINT", stop-start, 4)
 		}
 		i := int32(binary.LittleEndian.Uint32(data[start:stop]))
 		newValue = strconv.FormatInt(int64(i), 10)
 	case "REAL":
 		if stop-start != 4 {
-			return "", errors.New("REAL Size Wrong")
+			return "", sizeErr("REAL", stop-start, 4)
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		f := math.Float32frombits(i)
 		newValue = strconv.FormatFloat(float64(f), 'f', -1, 32)
 	case "LREAL":
 		if stop-start != 8 {
-			return "", errors.New("LREAL Size Wrong")
+			return "", sizeErr("LREAL", stop-start, 8)
 		}
 		i := binary.LittleEndian.Uint64(data[start:stop])
 		f := math.Float64frombits(i)
 		newValue = strconv.FormatFloat(f, 'f', -1, 64)
 	case "LINT":
 		if stop-start != 8 {
-			return "", errors.New("LINT Size Wrong")
+			return "", sizeErr("LINT", stop-start, 8)
 		}
 		i := int64(binary.LittleEndian.Uint64(data[start:stop]))
 		newValue = strconv.FormatInt(i, 10)
 	case "ULINT", "LWORD":
 		if stop-start != 8 {
-			return "", errors.New("ULINT Size Wrong")
+			return "", sizeErr("ULINT", stop-start, 8)
 		}
 		i := binary.LittleEndian.Uint64(data[start:stop])
 		newValue = strconv.FormatUint(i, 10)
@@ -136,7 +135,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		newValue = string(utf16.Decode(runes))
 	case "TIME":
 		if stop-start != 4 {
-			return "", errors.New("TIME Size Wrong")
+			return "", sizeErr("TIME", stop-start, 4)
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		t := time.Unix(0, int64(uint64(i)*uint64(time.Millisecond))).UTC()
@@ -144,7 +143,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		newValue = t.Truncate(time.Millisecond).Format("15:04:05.999999999")
 	case "TOD", "TIME_OF_DAY":
 		if stop-start != 4 {
-			return "", errors.New("TOD Size Wrong")
+			return "", sizeErr("TOD", stop-start, 4)
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		t := time.Unix(0, int64(uint64(i)*uint64(time.Millisecond))).UTC()
@@ -152,7 +151,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		newValue = t.Truncate(time.Millisecond).Format("15:04")
 	case "DATE":
 		if stop-start != 4 {
-			return "", errors.New("DATE Size Wrong")
+			return "", sizeErr("DATE", stop-start, 4)
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		t := time.Unix(int64(i), 0).UTC()
@@ -160,7 +159,7 @@ func (s *symbol) parse(data []byte, offset int, datatypes map[string]SymbolUploa
 		newValue = t.Format("2006-01-02")
 	case "DT", "DATE_AND_TIME":
 		if stop-start != 4 {
-			return "", errors.New("DT Size Wrong")
+			return "", sizeErr("DT", stop-start, 4)
 		}
 		i := binary.LittleEndian.Uint32(data[start:stop])
 		t := time.Unix(int64(i), 0).UTC()
@@ -558,6 +557,11 @@ func (s *symbol) writeToNode(value string, datatypes map[string]SymbolUploadData
 		return nil, fmt.Errorf("datatype %q write is not implemented yet", s.DataType)
 	}
 	return buf.Bytes(), nil
+}
+
+// sizeErr is the detail for a value whose byte count does not match its type.
+func sizeErr(typ string, got int, want int) error {
+	return fmt.Errorf("%s: %d bytes, want %d", typ, got, want)
 }
 
 // ReadBit extracts a single bit from a byte slice.

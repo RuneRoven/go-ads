@@ -227,7 +227,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 		handle, length, ctxMask := sym.Handle, sym.Length, sym.ContextMask
 		sess.cache.lock.Unlock()
 		if handle == 0 {
-			post(key, 0, fmt.Errorf("resolve symbol %q: its handle was dropped by a reload", cfg.SymbolName), resolvedItem{})
+			post(key, 0, newError(CodeSymbolCacheStranded, "", fmt.Errorf("symbol %q", cfg.SymbolName)), resolvedItem{})
 			continue
 		}
 		mode, cycleField, ctxNo := sess.inContextField(ctx, cfg.TransmissionMode, ctxMask, cfg.CycleTime)

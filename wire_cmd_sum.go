@@ -62,10 +62,10 @@ func sumCommandOnce[Req any, Res any](ctx context.Context, c *Client, spec sumCm
 	n := len(requests)
 	// Guard uint32 overflow in the request and response size accounting, as SumRead does.
 	if uint64(n)*uint64(spec.itemReadSize) > uint64(math.MaxUint32) {
-		return nil, fmt.Errorf("sum command (group 0x%X) response size overflow: %d items × %d bytes", uint32(spec.group), n, spec.itemReadSize)
+		return nil, newError(CodeFrameEncodeFailed, "", fmt.Errorf("sum group 0x%X: response size overflows: %d items × %d bytes", uint32(spec.group), n, spec.itemReadSize))
 	}
 	if uint64(n)*uint64(spec.itemWriteSize) > uint64(math.MaxUint32) {
-		return nil, fmt.Errorf("sum command (group 0x%X) request size overflow: %d items × %d bytes", uint32(spec.group), n, spec.itemWriteSize)
+		return nil, newError(CodeFrameEncodeFailed, "", fmt.Errorf("sum group 0x%X: request size overflows: %d items × %d bytes", uint32(spec.group), n, spec.itemWriteSize))
 	}
 	writeData := make([]byte, n*spec.itemWriteSize)
 	for i, req := range requests {
@@ -79,7 +79,7 @@ func sumCommandOnce[Req any, Res any](ctx context.Context, c *Client, spec sumCm
 		return nil, fmt.Errorf("sum command (group 0x%X) failed: %w", uint32(spec.group), err)
 	}
 	if len(resp) < n*spec.itemReadSize {
-		return nil, fmt.Errorf("sum command (group 0x%X) response too short: got %d, expected at least %d", uint32(spec.group), len(resp), n*spec.itemReadSize)
+		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("sum group 0x%X answer is %d bytes, want at least %d", uint32(spec.group), len(resp), n*spec.itemReadSize))
 	}
 	return spec.decode(resp, n)
 }
@@ -128,7 +128,7 @@ func encodeSumRead(requests []SumReadRequest) (writeData []byte, readLen uint32,
 	// Response: [N × (error(4), length(4))][data]
 	total := uint64(n)*8 + totalReadLen
 	if total > math.MaxUint32 {
-		return nil, 0, fmt.Errorf("SumRead total response size %d exceeds uint32 max", total)
+		return nil, 0, newError(CodeFrameEncodeFailed, "", fmt.Errorf("SumRead response size %d exceeds uint32", total))
 	}
 	return writeData, uint32(total), nil
 }
@@ -217,7 +217,7 @@ func sumReadPlainLen(requests []SumReadRequest) uint32 {
 // not, fills its requested length (TwinCAT 2 and 3), so any other total size cannot be split.
 func (c *Client) parseSumReadPlainResponse(resp []byte, requests []SumReadRequest) ([]SumReadResult, error) {
 	if want := sumReadPlainLen(requests); uint32(len(resp)) != want {
-		return nil, fmt.Errorf("SumRead (0xF080) answer is %d bytes, want %d for %d items", len(resp), want, len(requests))
+		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("SumRead (0xF080) answer is %d bytes, want %d for %d items", len(resp), want, len(requests)))
 	}
 	results := make([]SumReadResult, len(requests))
 	off := uint32(len(requests)) * 4
@@ -235,7 +235,7 @@ func (c *Client) parseSumReadPlainResponse(resp []byte, requests []SumReadReques
 // a separate error array for 0xF083; TwinCAT 2 and 3 interleave it (PROTOCOL.md).
 func (c *Client) parseSumReadResponse(resp []byte, n int, requests []SumReadRequest) ([]SumReadResult, error) {
 	if len(resp) < n*8 {
-		return nil, fmt.Errorf("SumRead response too short: got %d bytes, expected at least %d", len(resp), n*8)
+		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("SumRead answer is %d bytes, want at least %d", len(resp), n*8))
 	}
 
 	results := make([]SumReadResult, n)
@@ -400,7 +400,7 @@ func (c *Client) sumWriteOnce(ctx context.Context, requests []SumWriteRequest) (
 		return nil, fmt.Errorf("SumWrite failed: %w", err)
 	}
 	if len(resp) < n*4 {
-		return nil, fmt.Errorf("SumWrite response too short: got %d bytes, expected %d", len(resp), n*4)
+		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("SumWrite answer is %d bytes, want %d", len(resp), n*4))
 	}
 
 	results := make([]SumWriteResult, n)
