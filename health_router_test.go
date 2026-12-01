@@ -387,3 +387,27 @@ func TestRuntimePoll_CounterBackwardsReportsRestart(t *testing.T) {
 		r.sess.Close()
 	})
 }
+
+// The levels change exactly at the reserve and at a quarter free: a reading on the
+// line is the better level.
+func TestRouterStatus_LevelBoundaries(t *testing.T) {
+	const size = 2_000_000
+	reserve := uint32(routerReserve(size))
+	quarter := uint32(size / routerLowDiv)
+	for _, tc := range []struct {
+		name string
+		free uint32
+		want string
+	}{
+		{name: "one below the reserve", free: reserve - 1, want: "Critical"},
+		{name: "at the reserve", free: reserve, want: "Low"},
+		{name: "one below a quarter", free: quarter - 1, want: "Low"},
+		{name: "at a quarter", free: quarter, want: "Ok"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := (RouterStatus{Size: size, Free: tc.free}).level(); got != tc.want {
+				t.Errorf("free %d of %d: %q, want %q", tc.free, size, got, tc.want)
+			}
+		})
+	}
+}
