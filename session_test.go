@@ -113,8 +113,8 @@ func TestNewSession_TotalConstruction(t *testing.T) {
 	}
 	// Default local AMS port is random in [32768, 49151] so each Session is a distinct
 	// AMS client identity; WithLocalAMS overrides it.
-	if sess.source.Port < 32768 || sess.source.Port > 49151 {
-		t.Errorf("localPort = %d, want random in [32768, 49151]", sess.source.Port)
+	if sess.sourceAddr().Port < 32768 || sess.sourceAddr().Port > 49151 {
+		t.Errorf("localPort = %d, want random in [32768, 49151]", sess.sourceAddr().Port)
 	}
 	if state := sess.lifecycle.state.load(); state != SessionStateConstructed {
 		t.Errorf("FSM state = %v, want Constructed", state)
@@ -137,8 +137,8 @@ func TestNewSession_OptionsApplied(t *testing.T) {
 	if sess.requestTimeout != 11*time.Second {
 		t.Errorf("requestTimeout = %v, want 11s", sess.requestTimeout)
 	}
-	if sess.source.Port != 1234 {
-		t.Errorf("localPort = %d, want 1234", sess.source.Port)
+	if sess.sourceAddr().Port != 1234 {
+		t.Errorf("localPort = %d, want 1234", sess.sourceAddr().Port)
 	}
 }
 
@@ -744,8 +744,8 @@ func TestNewSession_DefaultRandomLocalPort_InRange(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d: NewSession: %v", i, err)
 		}
-		if sess.source.Port < 32768 || sess.source.Port > 49151 {
-			t.Errorf("iter %d: port=%d, want [32768, 49151]", i, sess.source.Port)
+		if sess.sourceAddr().Port < 32768 || sess.sourceAddr().Port > 49151 {
+			t.Errorf("iter %d: port=%d, want [32768, 49151]", i, sess.sourceAddr().Port)
 		}
 		_ = sess.Close()
 	}
@@ -762,7 +762,7 @@ func TestNewSession_DefaultRandomLocalPort_Distribution(t *testing.T) {
 		if err != nil {
 			t.Fatalf("iter %d: NewSession: %v", i, err)
 		}
-		seen[sess.source.Port] = struct{}{}
+		seen[sess.sourceAddr().Port] = struct{}{}
 		_ = sess.Close()
 	}
 	if len(seen) < 50 {
@@ -782,11 +782,11 @@ func TestNewSession_WithLocalAMS_ZeroPort_KeepsRandomDefault(t *testing.T) {
 		t.Fatalf("NewSession: %v", err)
 	}
 	defer sess.Close()
-	if sess.source.Port < 32768 || sess.source.Port > 49151 {
-		t.Errorf("port=%d, want random default (Port=0 in WithLocalAMS must not override)", sess.source.Port)
+	if sess.sourceAddr().Port < 32768 || sess.sourceAddr().Port > 49151 {
+		t.Errorf("port=%d, want random default (Port=0 in WithLocalAMS must not override)", sess.sourceAddr().Port)
 	}
-	if sess.source.NetID != ([6]byte{10, 20, 30, 40, 1, 1}) {
-		t.Errorf("NetID override lost: got %v", sess.source.NetID)
+	if sess.sourceAddr().NetID != ([6]byte{10, 20, 30, 40, 1, 1}) {
+		t.Errorf("NetID override lost: got %v", sess.sourceAddr().NetID)
 	}
 }
 

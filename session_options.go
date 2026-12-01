@@ -57,12 +57,14 @@ func WithLocalBindIP(ip string) SessionOption {
 // address or WithSkipRouteRegistration, and never two NetIDs from one host.
 func WithLocalAMS(local AMSAddress) SessionOption {
 	return func(s *Session) {
+		src := s.sourceAddr()
 		if local.NetID != [6]byte{} {
-			s.source.NetID = local.NetID
+			src.NetID = local.NetID
 		}
 		if local.Port != 0 {
-			s.source.Port = local.Port
+			src.Port = local.Port
 		}
+		s.setSourceAddr(src)
 	}
 }
 

@@ -149,9 +149,7 @@ func TestClient_OptionsApplied(t *testing.T) {
 	if c.requestTimeout != 7*time.Second {
 		t.Errorf("requestTimeout: want 7s, got %v", c.requestTimeout)
 	}
-	c.notifyMu.RLock()
-	gotNotify := c.notify != nil
-	c.notifyMu.RUnlock()
+	gotNotify := c.notify.Load() != nil
 	if !gotNotify {
 		t.Error("notification handler not installed")
 	}
@@ -336,12 +334,9 @@ func TestEncodePacket(t *testing.T) {
 			NetID: [6]byte{5, 154, 236, 19, 1, 1},
 			Port:  851,
 		},
-		source: AMSAddress{
-			NetID: [6]byte{192, 168, 1, 100, 1, 1},
-			Port:  10500,
-		},
 	}
-	conn.client.Store(&Client{tx: &transport{}, logger: conn.logger, target: conn.target, source: conn.source})
+	conn.setSourceAddr(AMSAddress{NetID: [6]byte{192, 168, 1, 100, 1, 1}, Port: 10500})
+	conn.client.Store(&Client{tx: &transport{}, logger: conn.logger, target: conn.target, source: conn.sourceAddr()})
 
 	data := []byte{0x01, 0x02, 0x03, 0x04}
 	packet, err := conn.client.Load().encode(CommandIDRead, data, 7)
@@ -376,8 +371,8 @@ func TestEncodePacket(t *testing.T) {
 	// Source NetID at offset 14
 	var sourceNetID [6]byte
 	copy(sourceNetID[:], packet[14:20])
-	if sourceNetID != conn.source.NetID {
-		t.Errorf("source NetID = %v, want %v", sourceNetID, conn.source.NetID)
+	if sourceNetID != conn.sourceAddr().NetID {
+		t.Errorf("source NetID = %v, want %v", sourceNetID, conn.sourceAddr().NetID)
 	}
 
 	// Command at offset 22
@@ -414,9 +409,9 @@ func TestEncodePacket_EmptyData(t *testing.T) {
 	conn := &Session{
 		logger: getDefaultLogger(),
 		target: AMSAddress{NetID: [6]byte{1, 2, 3, 4, 5, 6}, Port: 851},
-		source: AMSAddress{NetID: [6]byte{10, 20, 30, 40, 1, 1}, Port: 10500},
 	}
-	conn.client.Store(&Client{tx: &transport{}, logger: conn.logger, target: conn.target, source: conn.source})
+	conn.setSourceAddr(AMSAddress{NetID: [6]byte{10, 20, 30, 40, 1, 1}, Port: 10500})
+	conn.client.Store(&Client{tx: &transport{}, logger: conn.logger, target: conn.target, source: conn.sourceAddr()})
 
 	packet, err := conn.client.Load().encode(CommandIDReadDeviceInfo, nil, 0)
 	if err != nil {
@@ -446,8 +441,8 @@ func TestEncodePacket_AllCommands(t *testing.T) {
 		lifecycle: &sessionLifecycle{ctx: ctx},
 		logger:    getDefaultLogger(),
 		target:    target,
-		source:    source,
 	}
+	conn.setSourceAddr(source)
 	conn.client.Store(&Client{tx: &transport{}, logger: conn.logger, target: target, source: source})
 
 	commands := []CommandID{

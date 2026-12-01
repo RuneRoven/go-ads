@@ -60,9 +60,7 @@ func TestRedialForRoute_LeavesOndropDisarmed(t *testing.T) {
 	if c == nil {
 		t.Fatal("no Client after the redial")
 	}
-	c.ondropMu.RLock()
-	armed := c.ondrop != nil
-	c.ondropMu.RUnlock()
+	armed := c.ondrop.Load() != nil
 	if armed {
 		t.Error("ondrop is armed on the new Client: a reset mid-handshake would reach the table as a drop")
 	}

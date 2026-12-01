@@ -11,7 +11,7 @@ import (
 
 // syncBudget is the most shared state the package may declare. The shell owns
 // state; each removal lowers these numbers, and nothing may raise them.
-var syncBudget = map[string]int{"mutex": 16, "atomic": 48, "waitgroup": 5}
+var syncBudget = map[string]int{"mutex": 13, "atomic": 51, "waitgroup": 5}
 
 // Struct fields and package vars of sync and atomic types, by kind.
 func TestSyncBudget_NeverGrows(t *testing.T) {

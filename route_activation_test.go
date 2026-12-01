@@ -55,9 +55,7 @@ func TestAwaitRouteActive_RestoresClientState(t *testing.T) {
 	if c.handshaking.Load() != 0 {
 		t.Error("handshaking count non-zero after return — later real faults would log at Debug")
 	}
-	c.ondropMu.RLock()
-	restored := c.ondrop != nil
-	c.ondropMu.RUnlock()
+	restored := c.ondrop.Load() != nil
 	if !restored {
 		t.Error("ondrop not restored after return — a later drop would not trigger reconnect")
 	}

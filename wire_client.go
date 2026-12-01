@@ -133,13 +133,11 @@ type Client struct {
 
 	// notify is invoked for each decoded notification sample; nil means raw Client
 	// (no dispatch). Session installs its handleNotification here.
-	notifyMu sync.RWMutex
-	notify   NotificationHandler
+	notify atomic.Pointer[NotificationHandler]
 
 	// ondrop is invoked once on a listen/transmitWorker error; nil means raw Client
 	// (callers see CodeTCPClosed). Session installs one that tells its conn table.
-	ondropMu    sync.RWMutex
-	ondrop      func()
+	ondrop      atomic.Pointer[func()]
 	ondropFired atomic.Bool // listen and transmitWorker can both report the same drop
 
 	// handshaking counts route probe/registration regions in flight (see beginHandshake).
@@ -333,17 +331,19 @@ func WithClientRequestTimeout(d time.Duration) ClientOption {
 // leave nil to drop them silently.
 func WithNotificationHandler(fn NotificationHandler) ClientOption {
 	return func(c *Client) {
-		c.notify = fn
+		c.SetNotificationHandler(fn)
 	}
 }
 
 // SetNotificationHandler installs (or replaces) the callback for inbound
 // DeviceNotification packets. nil disables dispatch (packets dropped after
-// a Debug log entry). Concurrent-safe; the recvWorker reads under RLock.
+// a Debug log entry). Concurrent-safe.
 func (c *Client) SetNotificationHandler(fn NotificationHandler) {
-	c.notifyMu.Lock()
-	c.notify = fn
-	c.notifyMu.Unlock()
+	if fn == nil {
+		c.notify.Store(nil)
+		return
+	}
+	c.notify.Store(&fn)
 }
 
 // WithOnDrop registers a callback fired on unexpected transport drop.
@@ -357,9 +357,11 @@ func WithOnDrop(fn func()) ClientOption {
 // SetOnDrop registers a callback fired on unexpected transport drop.
 // Prefer WithOnDrop at construction time.
 func (c *Client) SetOnDrop(fn func()) {
-	c.ondropMu.Lock()
-	c.ondrop = fn
-	c.ondropMu.Unlock()
+	if fn == nil {
+		c.ondrop.Store(nil)
+		return
+	}
+	c.ondrop.Store(&fn)
 }
 
 // beginHandshake marks a route probe/registration in flight, when drops and unanswered
@@ -404,11 +406,8 @@ func (c *Client) callOnDrop() {
 	if !c.ondropFired.CompareAndSwap(false, true) {
 		return
 	}
-	c.ondropMu.RLock()
-	fn := c.ondrop
-	c.ondropMu.RUnlock()
-	if fn != nil {
-		fn()
+	if fn := c.ondrop.Load(); fn != nil {
+		(*fn)()
 	}
 }
 
@@ -959,14 +958,12 @@ func (c *Client) queueOverflow(code Code, args ...any) {
 }
 
 func (c *Client) dispatchNotification(ctx context.Context, handle uint32, ts uint64, content []byte) {
-	c.notifyMu.RLock()
-	fn := c.notify
-	c.notifyMu.RUnlock()
-	if fn == nil {
+	fnp := c.notify.Load()
+	if fnp == nil {
 		c.logger.Debug("DeviceNotification dropped (no handler installed)", "handle", handle)
 		return
 	}
-	fn(ctx, handle, ts, content)
+	(*fnp)(ctx, handle, ts, content)
 }
 
 // capabilities: per-connection feature detection, zeroed per dial. sumReadCmd: 0 unchecked, a group

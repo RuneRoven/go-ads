@@ -260,11 +260,9 @@ func TestAddRoute_ReadsTheSourceNetIDUnderItsLock(t *testing.T) {
 
 	first := [6]byte{10, 0, 0, 1, 1, 1}
 	second := [6]byte{192, 168, 3, 52, 1, 1}
-	sess.sourceMu.Lock()
-	sess.source = AMSAddress{NetID: first, Port: 10500}
-	sess.sourceMu.Unlock()
+	sess.setSourceAddr(AMSAddress{NetID: first, Port: 10500})
 
-	// The writer does what localHandshake does: replace the whole address under sourceMu. Every byte
+	// The writer does what localHandshake does: replace the whole address whole. Every byte
 	// differs between the two NetIDs, so a torn read shows in the value, not only to the detector.
 	writerDone := make(chan struct{})
 	go func() {
@@ -274,9 +272,7 @@ func TestAddRoute_ReadsTheSourceNetIDUnderItsLock(t *testing.T) {
 			if i%2 == 0 {
 				next = second
 			}
-			sess.sourceMu.Lock()
-			sess.source = AMSAddress{NetID: next, Port: 10500}
-			sess.sourceMu.Unlock()
+			sess.setSourceAddr(AMSAddress{NetID: next, Port: 10500})
 		}
 	}()
 

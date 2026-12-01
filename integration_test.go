@@ -2958,9 +2958,9 @@ func TestIntegrationDockerRoute(t *testing.T) {
 	conn := setupConnection(t)
 
 	t.Logf("source NetID: %d.%d.%d.%d.%d.%d",
-		conn.source.NetID[0], conn.source.NetID[1],
-		conn.source.NetID[2], conn.source.NetID[3],
-		conn.source.NetID[4], conn.source.NetID[5])
+		conn.sourceAddr().NetID[0], conn.sourceAddr().NetID[1],
+		conn.sourceAddr().NetID[2], conn.sourceAddr().NetID[3],
+		conn.sourceAddr().NetID[4], conn.sourceAddr().NetID[5])
 	t.Logf("callbackIP: %q", conn.callbackIP)
 
 	hostIP := os.Getenv("ADS_HOST_IP")

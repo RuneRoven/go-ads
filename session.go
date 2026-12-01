@@ -151,9 +151,9 @@ type Session struct {
 	// invokeIDs numbers every request of every connection this session makes.
 	invokeIDs atomic.Uint32
 
-	target      AMSAddress
-	sourceMu    sync.Mutex // guards source
-	source      AMSAddress
+	target AMSAddress
+	// source is the AMS address stamped on requests; replaced whole, read from any goroutine.
+	source      atomic.Pointer[AMSAddress]
 	callbackIP  string // IP PLC uses to reach us (for Docker/VPN; set via WithHostIP)
 	localBindIP net.IP // Force outbound TCP source IP (multi-session per host; set via WithLocalBindIP). nil = OS default routing.
 	// dial replaces the TCP dial when set: tests serve the fake PLC over net.Pipe.
@@ -339,7 +339,7 @@ func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) 
 	sess.targetCheck = TargetCheckWarn
 	// Default local AMS port: random, so each session presents a distinct AMS source identity
 	// (see randomAMSPort). WithLocalAMS overrides it for firewalled or allow-listed deployments.
-	sess.source.Port = randomAMSPort()
+	sess.setSourceAddr(AMSAddress{Port: randomAMSPort()})
 	for _, opt := range opts {
 		opt(sess)
 	}
@@ -497,9 +497,8 @@ func (sess *Session) connectDial(ctx context.Context, gen uint64) error {
 // deriveSource sets an all-zero source NetID from the local IP (or WithHostIP's)
 // and warns when TCP and UDP leave from different IPs (NAT, Docker, VPN).
 func (sess *Session) deriveSource(ctx context.Context, tcpConn net.Conn) error {
-	sess.sourceMu.Lock()
-	defer sess.sourceMu.Unlock()
-	if sess.source.NetID != [6]byte{} {
+	src := sess.sourceAddr()
+	if src.NetID != [6]byte{} {
 		return nil
 	}
 	localAddr, ok := tcpConn.LocalAddr().(*net.TCPAddr)
@@ -515,8 +514,9 @@ func (sess *Session) deriveSource(ctx context.Context, tcpConn net.Conn) error {
 	if cbIP := net.ParseIP(sess.callbackIP).To4(); cbIP != nil {
 		ip = cbIP
 	}
-	sess.source.NetID = [6]byte{ip[0], ip[1], ip[2], ip[3], 1, 1}
-	logCode(ctx, sess.logger, slog.LevelInfo, CodeSourceNetIDDerived, nil, "netid", sess.source.NetIDString())
+	src.NetID = [6]byte{ip[0], ip[1], ip[2], ip[3], 1, 1}
+	sess.setSourceAddr(src)
+	logCode(ctx, sess.logger, slog.LevelInfo, CodeSourceNetIDDerived, nil, "netid", src.NetIDString())
 	if sess.callbackIP == "" {
 		sess.checkSourceIPs(ctx, ip)
 	}
@@ -1620,13 +1620,16 @@ func (sess *Session) dialAndStart(ctx context.Context) error {
 	return nil
 }
 
-// sourceAddr returns the source AMS address under the lock that guards it;
-// AddRoute is callable from any goroutine.
+// sourceAddr returns the source AMS address; AddRoute is callable from any goroutine.
 func (sess *Session) sourceAddr() AMSAddress {
-	sess.sourceMu.Lock()
-	defer sess.sourceMu.Unlock()
-	return sess.source
+	if p := sess.source.Load(); p != nil {
+		return *p
+	}
+	return AMSAddress{}
 }
+
+// setSourceAddr replaces the source AMS address whole, so no reader sees it torn.
+func (sess *Session) setSourceAddr(a AMSAddress) { sess.source.Store(&a) }
 
 // publishWiredClient makes the Client for conn, wires it to the session and
 // starts it. Published before its workers start: a drop in between must find it.
@@ -1831,9 +1834,7 @@ func (sess *Session) localHandshake(ctx context.Context) error {
 		return coded(CodeSessionLocalHandshakeFailed, "localHandshake", err)
 	}
 	logCode(ctx, sess.logger, slog.LevelInfo, CodeSessionLocalHandshake, nil, "result", result)
-	sess.sourceMu.Lock()
-	sess.source = result
-	sess.sourceMu.Unlock()
+	sess.setSourceAddr(result)
 	// The Client was published before the handshake could run, holding the
 	// placeholder address; later requests must carry the one the router gave.
 	if c := sess.client.Load(); c != nil {
