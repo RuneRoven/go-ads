@@ -2,6 +2,7 @@ package ads
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -218,12 +219,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 	// Refusals log one line per chunk; each symbol is at Debug.
 	var refused refusalTally
 	defer refused.log(ctx, sess.logger)
-	onItem := func(i int, r SumNotificationResult) {
-		sess.subscribeProgress(tok)
-		if i < 0 || i >= len(todo) {
-			logCode(ctx, sess.logger, slog.LevelError, CodeInternalInvariant, nil, "index", i, "items", len(todo))
-			return
-		}
+	settle := func(i int, r SumNotificationResult) {
 		p := todo[i]
 		switch {
 		case r.Skipped != nil:
@@ -247,10 +243,29 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 			sess.warnUnresolvedBaseType(ctx, p.cfg.SymbolName)
 		}
 	}
+	// A batch refusal with 0x704 is asked once more as a single add: a PLC
+	// answered that per item while it accepted the same subscription alone.
+	var single []int
+	onItem := func(i int, r SumNotificationResult) {
+		sess.subscribeProgress(tok)
+		if i < 0 || i >= len(todo) {
+			logCode(ctx, sess.logger, slog.LevelError, CodeInternalInvariant, nil, "index", i, "items", len(todo))
+			return
+		}
+		if r.Skipped == nil && r.Error == ReturnCodeDeviceInvalidAccess {
+			single = append(single, i)
+			return
+		}
+		settle(i, r)
+	}
 	results, err := sess.client.Load().sumAddDeviceNotificationFunc(ctx, requests, onItem)
 	if err != nil {
+		for _, i := range single {
+			settle(i, SumNotificationResult{Error: ReturnCodeDeviceInvalidAccess})
+		}
 		return newError(CodeNotifAddTransportFailed, "AddSymbolNotifications", err)
 	}
+	sess.addSingly(ctx, single, requests, todo, settle)
 	for _, r := range results {
 		if stale, _ := detectStaleCache(r.Error); stale {
 			sess.handleStaleDetection(ctx, r.Error) // once per chunk (R-SES-011)
@@ -258,6 +273,38 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 		}
 	}
 	return nil
+}
+
+// addSingly asks each held-back item once as a single add in its standard
+// mode and settles the answer; one line says how many the PLC took that way.
+func (sess *Session) addSingly(ctx context.Context, items []int, requests []SumNotificationRequest, todo []pendingAdd, settle func(int, SumNotificationResult)) {
+	if len(items) == 0 {
+		return
+	}
+	c := sess.client.Load()
+	accepted := 0
+	for _, i := range items {
+		req := requests[i]
+		mode, cycle := downgradeTransMode(req.TransmissionMode), req.CycleTime
+		if mode != req.TransmissionMode {
+			cycle = todo[i].cfg.CycleTime // the in-context field held a task number
+		}
+		var r SumNotificationResult
+		h, err := c.AddDeviceNotification(ctx, req.Group, req.Offset, req.Length, mode, req.MaxDelay, cycle)
+		var rc ReturnCode
+		switch {
+		case err == nil:
+			r.Handle = h
+			accepted++
+		case errors.As(err, &rc):
+			r.Error = rc
+		default:
+			r.Skipped = newError(CodeNotifAddTransportFailed, "", err)
+		}
+		settle(i, r)
+	}
+	logCode(ctx, sess.logger, slog.LevelWarn, CodeNotifAddSingleRetry, nil,
+		"refusedInBatch", len(items), "acceptedSingly", accepted, "first", todo[items[0]].cfg.SymbolName)
 }
 
 // pendingAdd is one resolved config of an add batch.

@@ -316,8 +316,8 @@ func WithOnEvent(fn func(Event)) SessionOption {
 
 // WithSymbolVersionStrategy selects the online-change handling strategy. Default
 // SymbolVersionAutoReload. Values outside AutoReload/Close/Ignore are rejected with a Warn and fall
-// back to AutoReload. It governs handleStaleDetection on stale-cache codes (0x711, 0x705, 0x710,
-// 0x704, 0x703, 0x702).
+// back to AutoReload. It governs handleStaleDetection on stale-cache codes (0x711, 0x710, 0x705,
+// 0x703, 0x714, 0x722).
 func WithSymbolVersionStrategy(s SymbolVersionStrategy) SessionOption {
 	return func(sess *Session) {
 		switch s {

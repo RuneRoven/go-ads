@@ -25,6 +25,7 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.internal.panic_recovered` | bug | panic recovered in library goroutine |  |  |
 | `ads.notif.add_refused` | by return code | the PLC refused a notification add |  |  |
 | `ads.notif.add_reply_malformed` | bug | the PLC's reply to a notification add could not be decoded |  |  |
+| `ads.notif.add_single_retry` | plc | the PLC refused items of a batched notification add with 0x704; each was asked once more as a single add | acceptedSingly says how many it took that way; if none, the PLC refuses notifications for these symbols or this client (route or TwinCAT security settings) |  |
 | `ads.notif.add_transport_failed` | transient | notification adds could not be sent; the transport failed |  | `ErrNotificationTransportFailure` |
 | `ads.notif.add_unbound` | transient | the PLC accepted a subscription the session could not bind; it stays requested and is retried until Close |  |  |
 | `ads.notif.alias_collision` | transient | the PLC handed out a handle number the caller holds for another subscription; adding again |  |  |

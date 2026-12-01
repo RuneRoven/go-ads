@@ -105,6 +105,7 @@ const (
 	CodeNotifAddRefused               Code = "ads.notif.add_refused"
 	CodeNotifSubscriptionDormant      Code = "ads.notif.subscription_dormant"
 	CodeNotifAddUnbound               Code = "ads.notif.add_unbound"
+	CodeNotifAddSingleRetry           Code = "ads.notif.add_single_retry"
 	CodeNotifAddTransportFailed       Code = "ads.notif.add_transport_failed"
 	CodeNotifChunkTimeout             Code = "ads.notif.chunk_timeout"
 	CodeNotifDuplicate                Code = "ads.notif.duplicate"
@@ -301,6 +302,7 @@ var catalog = map[Code]codeDef{
 	CodeNotifAddRefused:                 {category: CategoryPLC, byReturnCode: true, doc: "the PLC refused a notification add"},
 	CodeNotifSubscriptionDormant:        {category: CategoryConfig, doc: "a subscription stopped being retried after its attempts were refused; it stays requested"},
 	CodeNotifAddUnbound:                 {category: CategoryTransient, doc: "the PLC accepted a subscription the session could not bind; it stays requested and is retried until Close"},
+	CodeNotifAddSingleRetry:             {category: CategoryPLC, doc: "the PLC refused items of a batched notification add with 0x704; each was asked once more as a single add", hint: "acceptedSingly says how many it took that way; if none, the PLC refuses notifications for these symbols or this client (route or TwinCAT security settings)"},
 	CodeNotifAddTransportFailed:         {category: CategoryTransient, sentinels: []error{ErrNotificationTransportFailure}, doc: "notification adds could not be sent; the transport failed"},
 	CodeNotifChunkTimeout:               {category: CategoryPLC, doc: "subscribe chunk timed out; halving"},
 	CodeNotifDuplicate:                  {category: CategoryConfig, sentinels: []error{ErrNotificationDuplicate}, doc: "symbol already subscribed"},

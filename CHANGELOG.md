@@ -119,6 +119,12 @@ CX7000) and two TwinCAT 2.
   the ADS state) for the item; it is added when RUN returns. `DeleteDeviceNotification` of a
   number that is not one of the session's while disconnected returns `ErrDisconnected`.
 
+- An item of a batched notification add that the PLC refuses with 0x704 is asked once more as a
+  single add in the standard mode, and one Warn (`ads.notif.add_single_retry`) says how many the
+  PLC took that way. Seen in the field: a PLC answered 0x704 per item to every batched add. A
+  refusal that stands counts against the symbol like any other: after three attempts the
+  subscription goes dormant instead of being retried every minute.
+
 ### Deprecated
 
 - The v2.3 `Err*` error values (`ErrDisconnected`, `ErrRuntimeNotRunning`,
