@@ -108,12 +108,12 @@ func TestErrorCatalogue_CodesWellFormed(t *testing.T) {
 	}
 }
 
-// declaredCodes parses errcodes.go for the Code constants it declares.
+// declaredCodes parses error.go for the Code constants it declares.
 func declaredCodes(t *testing.T) []Code {
 	t.Helper()
-	f, err := parser.ParseFile(token.NewFileSet(), "errcodes.go", nil, 0)
+	f, err := parser.ParseFile(token.NewFileSet(), "error.go", nil, 0)
 	if err != nil {
-		t.Fatalf("parse errcodes.go: %v", err)
+		t.Fatalf("parse error.go: %v", err)
 	}
 	var out []Code
 	for _, d := range f.Decls {
@@ -184,7 +184,7 @@ func TestErrorCatalogueMatchesDoc(t *testing.T) {
 func errorsDoc() string {
 	var b strings.Builder
 	b.WriteString("# Error and warning codes\n\n")
-	b.WriteString("Generated from `errcodes.go`; do not edit. Every error the library returns is an `*ads.Error`")
+	b.WriteString("Generated from `error.go`; do not edit. Every error the library returns is an `*ads.Error`")
 	b.WriteString(" with one of these codes; match it with `errors.Is(err, ads.CodeX)`. Every Info, Warn and Error")
 	b.WriteString(" log record carries the attributes `code` and `category`.\n\n")
 	b.WriteString("| Category | Who acts |\n|---|---|\n")

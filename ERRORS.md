@@ -1,6 +1,6 @@
 # Error and warning codes
 
-Generated from `errcodes.go`; do not edit. Every error the library returns is an `*ads.Error` with one of these codes; match it with `errors.Is(err, ads.CodeX)`. Every Info, Warn and Error log record carries the attributes `code` and `category`.
+Generated from `error.go`; do not edit. Every error the library returns is an `*ads.Error` with one of these codes; match it with `errors.Is(err, ads.CodeX)`. Every Info, Warn and Error log record carries the attributes `code` and `category`.
 
 | Category | Who acts |
 |---|---|

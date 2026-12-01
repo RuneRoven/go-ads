@@ -74,11 +74,11 @@ Files are grouped by prefix.
 | `wire_` | AMS/TCP framing, the raw `Client` and its capabilities, simple and sum commands, transport |
 | `conn_` | conn and link tables, their shell glue, route registration and redial, identify |
 | `session_` | `Session`, options, shell loop, steps, public state, events, callbacks |
-| `subs_` | subscriptions: API, table, ledger, shell glue, task cycles |
+| `subs_` | subscriptions: API, table, ledger, shell glue |
 | `notif_` | notification dispatch and the notification manager |
 | `sym_` | symbol cache, discovery, codec, access, browse, online change |
-| `health_` | diagnostics, delivery rate, router memory, runtime state, task monitor, watchdog |
-| `error.go`, `errcodes.go` | sentinels and the error catalog ([ERRORS.md](../ERRORS.md)) |
+| `health_` | diagnostics, delivery rate, router memory, runtime state, task table and cycles, watchdog |
+| `error.go` | sentinels and the error catalog ([ERRORS.md](../ERRORS.md)) |
 | `limits.go` | tunables: router reserve, delivery check, heartbeat and backoff limits |
 | `log.go` | `logCode`, the default logger and the log gate |
 | `internal/ctl` | the table engine; its types are aliased in `session_shell.go` |
@@ -106,7 +106,7 @@ Most session state has no lock: the shell goroutine owns it (see [Architecture](
 
 - **Only the shell starts session goroutines**, through `sh.spawn`. Each one is counted in `sess.wg` before it starts, and Close waits for `sess.wg` once. Code off the shell uses `sess.goViaShell`, which refuses after Close.
 - **Never `postWait` from the shell goroutine.** It waits for the shell and deadlocks. Shell code calls the shell-side variant (for example `sh.requestedNames`, not `sess.requestedNames`).
-- **Never hold `notifications.lock` and `cache.lock` together.** Take `cache.lock`, release it, then take `notifications.lock`. The dispatch path in `notif_client.go` shows the pattern.
+- **Never hold `notifications.lock` and `cache.lock` together.** Take `cache.lock`, release it, then take `notifications.lock`. The dispatch path in `notif.go` shows the pattern.
 - **No lock across a network request**, except `plcTasksMu` (see the table).
 
 ### Lock order
@@ -119,7 +119,9 @@ handleOrder.mu → notifications.lock    (consumeStaleFlag, handleStaleDetection
 handleOrder.mu → onlineChange.mu       (onlineChangeChecking)
 ```
 
-All other locks are leaves: nothing else is taken while one is held.
+All other locks are leaves: nothing else is taken while one is held. Single values replaced whole
+(the session's source address, the Client's notification handler and drop callback) are
+`atomic.Pointer`s, not locks.
 
 | Lock | Guards | Rule |
 |---|---|---|
@@ -130,11 +132,9 @@ All other locks are leaves: nothing else is taken while one is held.
 | `orphanMu` | `orphanSeen`, the last report time per orphan handle | Leaf. |
 | `onlineChange.mu` | the last counter value and the running check | Leaf except under `handleOrder.mu`. |
 | `plcTasksMu` | the cached task table and the warnings already given per connection | Held across task-table reads on purpose. Never take it while holding `notifications.lock`. |
-| `sourceMu` | the session's source AMS address | Public `AddRoute` reads it from any goroutine. |
 | `peerMu` (Session) | the peer listener | Close stops the listener without the shell. |
 | `callbacks.mu` | the user-callback queue | Leaf. |
 | `loggate.mu` | the log gate's state | Leaf. |
-| `Client.notifyMu`, `Client.ondropMu` | the Client's notification handler and drop callback | Read-locked on the hot path. |
 | `Client.peerMu` | adopted peer sockets | Adds to the Client's WaitGroup happen under it. |
 | `tx.connMu` | the socket and the Client's source address | Leaf. |
 | `tx.activeRequestLock` | `activeRequests`, keyed by invoke ID | Leaf. |

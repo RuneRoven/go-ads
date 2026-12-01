@@ -175,7 +175,7 @@ func TestCacheEpoch_BumpsOnSwapNotInsert(t *testing.T) {
 }
 
 // R-CACHE-008 (never hold cache.lock and notifications.lock together) has no runtime test: it is
-// static (notif_manager.go, dispatchSample ordering comments); no one-site mutation breaks it.
+// static (notif.go, dispatchSample ordering comments); no one-site mutation breaks it.
 
 // A deadlock reporting as a failure, not a package timeout, is covered by the bounded wg.Wait in
 // TestCacheLock_GuardsMutations.
