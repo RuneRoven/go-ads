@@ -221,6 +221,8 @@ CX7000) and two TwinCAT 2.
   event. One code names one situation; facts such as the symbol or command are attributes.
 - Log records carry the caller's context where one exists, so a context-aware `slog.Handler`
   (trace IDs) sees the call that caused them.
+- A rejected or clamped session option logs once `NewSession` has applied them all, so the
+  Warn reaches the `WithLogger` logger whatever the option order, with `NewSession`'s context.
 - `Health()` reports the link, the runtime state, whether subscriptions deliver, and the router's
   last memory reading (Ok, Low below a quarter free, Critical below the subscribe reserve). It never
   blocks on the PLC. `RouterStatus(ctx)` reads the router's size and free memory on demand.

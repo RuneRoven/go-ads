@@ -1,7 +1,6 @@
 package ads
 
 import (
-	"context"
 	"log/slog"
 	"net"
 	"time"
@@ -9,6 +8,18 @@ import (
 
 // SessionOption configures optional parameters for NewSession.
 type SessionOption func(*Session)
+
+// optionNote is a rejected or clamped option; NewSession logs it with its ctx and final logger.
+type optionNote struct {
+	code  Code
+	err   error
+	attrs []any
+}
+
+// noteOption records a rejected or clamped option: WithLogger may come later in the list.
+func (sess *Session) noteOption(code Code, err error, attrs ...any) {
+	sess.optionNotes = append(sess.optionNotes, optionNote{code: code, err: err, attrs: attrs})
+}
 
 // WithLogger sets the logger for the Session and the underlying Client.
 // Without it the Session logs nothing (see SetDefaultLogger).
@@ -42,9 +53,7 @@ func WithLocalBindIP(ip string) SessionOption {
 		}
 		parsed := net.ParseIP(ip)
 		if parsed == nil {
-			if s.logger != nil {
-				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "ip", ip, "option", "WithLocalBindIP")
-			}
+			s.noteOption(CodeConfigOptionRejected, nil, "ip", ip, "option", "WithLocalBindIP")
 			return
 		}
 		s.localBindIP = parsed
@@ -175,9 +184,7 @@ func (c BackoffConfig) Validate() error {
 func WithBackoff(cfg BackoffConfig) SessionOption {
 	return func(s *Session) {
 		if err := cfg.Validate(); err != nil {
-			if s.logger != nil {
-				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, err, "option", "WithBackoff")
-			}
+			s.noteOption(CodeConfigOptionRejected, err, "option", "WithBackoff")
 			return
 		}
 		s.lifecycle.backoffConfig = cfg
@@ -326,9 +333,7 @@ func WithSymbolVersionStrategy(s SymbolVersionStrategy) SessionOption {
 		case SymbolVersionAutoReload, SymbolVersionClose, SymbolVersionIgnore:
 			sess.versionStrategy = s
 		default:
-			if sess.logger != nil {
-				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "got", uint8(s), "option", "SymbolVersionStrategy")
-			}
+			sess.noteOption(CodeConfigOptionRejected, nil, "got", uint8(s), "option", "SymbolVersionStrategy")
 			sess.versionStrategy = SymbolVersionAutoReload
 		}
 	}
@@ -341,9 +346,7 @@ func WithSymbolVersionStrategy(s SymbolVersionStrategy) SessionOption {
 func WithMaxSymbolVersionReloadAttempts(n int) SessionOption {
 	return func(sess *Session) {
 		if n < 1 {
-			if sess.logger != nil {
-				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "n", n, "option", "WithMaxSymbolVersionReloadAttempts")
-			}
+			sess.noteOption(CodeConfigOptionRejected, nil, "n", n, "option", "WithMaxSymbolVersionReloadAttempts")
 			return
 		}
 		sess.maxReloadAttempts = n
@@ -355,9 +358,7 @@ func WithMaxSymbolVersionReloadAttempts(n int) SessionOption {
 func WithSymbolVersionReloadWindow(d time.Duration) SessionOption {
 	return func(sess *Session) {
 		if d <= 0 {
-			if sess.logger != nil {
-				logCode(context.Background(), sess.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "d", d, "option", "WithSymbolVersionReloadWindow")
-			}
+			sess.noteOption(CodeConfigOptionRejected, nil, "d", d, "option", "WithSymbolVersionReloadWindow")
 			return
 		}
 		sess.reloadWindow = d
@@ -384,9 +385,7 @@ func WithNotificationHeartbeat(interval time.Duration, missed int) SessionOption
 			// ADS cycle times are 32-bit 100ns ticks (max ~429s); a larger value would be rejected, leaving
 			// no heartbeat at all, so clamp rather than fail.
 			if interval > maxADSCycleTime {
-				if s.logger != nil {
-					logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionClamped, nil, "requested", interval, "using", maxADSCycleTime, "option", "WithNotificationHeartbeat")
-				}
+				s.noteOption(CodeConfigOptionClamped, nil, "requested", interval, "using", maxADSCycleTime, "option", "WithNotificationHeartbeat")
 				interval = maxADSCycleTime
 			}
 			s.heartbeatInterval = interval
@@ -426,9 +425,7 @@ func WithHeartbeatRecovery(mode HeartbeatRecovery) SessionOption {
 		case HeartbeatRecoveryImmediate, HeartbeatRecoveryConfirm, HeartbeatRecoveryObserve:
 			s.heartbeatRecovery = mode
 		default:
-			if s.logger != nil {
-				logCode(context.Background(), s.logger, slog.LevelWarn, CodeConfigOptionRejected, nil, "mode", int(mode), "using", HeartbeatRecoveryImmediate.String(), "option", "WithHeartbeatRecovery")
-			}
+			s.noteOption(CodeConfigOptionRejected, nil, "mode", int(mode), "using", HeartbeatRecoveryImmediate.String(), "option", "WithHeartbeatRecovery")
 		}
 	}
 }

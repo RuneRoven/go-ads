@@ -136,6 +136,8 @@ type Session struct {
 	ip   string
 	port int
 
+	// optionNotes holds rejected options until NewSession logs them.
+	optionNotes []optionNote
 	// gate keeps recurring warnings to one per scope or interval; the rest go to Debug.
 	gate logGate
 
@@ -343,6 +345,10 @@ func NewSession(ctx context.Context, remote AMSEndpoint, opts ...SessionOption) 
 	for _, opt := range opts {
 		opt(sess)
 	}
+	for _, n := range sess.optionNotes {
+		logCode(ctx, sess.logger, slog.LevelWarn, n.code, n.err, n.attrs...)
+	}
+	sess.optionNotes = nil
 	sess.normalizeHeartbeatOptions()
 	// Look up an omitted target via the router, read from sess.target AFTER the options ran.
 	// Never in local mode, where Connect overwrites NetID and IP anyway.

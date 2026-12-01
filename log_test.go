@@ -540,9 +540,12 @@ func TestDefaultClient_WritesNothing(t *testing.T) {
 
 func TestWithLogger_ReceivesCodeAndCategory(t *testing.T) {
 	logs := &testLogHandler{}
-	sess := &Session{lifecycle: newTestLifecycle(), logger: getDefaultLogger()}
-	WithLogger(slog.New(logs))(sess)
-	WithLocalBindIP("not an ip")(sess)
+	sess, err := NewSession(context.Background(), testEndpoint(),
+		WithLogger(slog.New(logs)), WithLocalBindIP("not an ip"))
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
 
 	r := logs.findByAttr("option", "WithLocalBindIP")
 	if r == nil {

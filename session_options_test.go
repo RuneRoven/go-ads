@@ -2,6 +2,7 @@ package ads
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"net"
 	"strings"
@@ -74,13 +75,32 @@ func TestWithSymbolVersionReloadWindow_RejectsZeroAndNeg(t *testing.T) {
 func TestWithSymbolVersionStrategy_InvalidFallsBack(t *testing.T) {
 	var buf bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	s := &Session{lifecycle: newTestLifecycle(), logger: logger}
-	WithSymbolVersionStrategy(SymbolVersionStrategy(99))(s)
+	s, err := NewSession(context.Background(), testEndpoint(),
+		WithLogger(logger), WithSymbolVersionStrategy(SymbolVersionStrategy(99)))
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer s.Close()
 	if s.versionStrategy != SymbolVersionAutoReload {
 		t.Errorf("strategy = %v, want fallback AutoReload", s.versionStrategy)
 	}
 	if !strings.Contains(buf.String(), "option=SymbolVersionStrategy") {
 		t.Errorf("expected Warn log; got %q", buf.String())
+	}
+}
+
+// A rejected option logs to the caller's logger even when WithLogger comes later in the list.
+func TestNewSession_RejectedOptionLogsToTheLoggerGivenLater(t *testing.T) {
+	var buf bytes.Buffer
+	sess, err := NewSession(context.Background(), testEndpoint(),
+		WithHeartbeatRecovery(HeartbeatRecovery(99)),
+		WithLogger(slog.New(slog.NewTextHandler(&buf, nil))))
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	defer sess.Close()
+	if !strings.Contains(buf.String(), "code=ads.config.option_rejected") {
+		t.Errorf("want the rejection in the caller's logger; got %q", buf.String())
 	}
 }
 
@@ -188,8 +208,12 @@ func TestWithLocalBindIP(t *testing.T) {
 
 	t.Run("invalid IP ignored with Warn", func(t *testing.T) {
 		handler := &testLogHandler{}
-		s := &Session{lifecycle: newTestLifecycle(), logger: slog.New(handler)}
-		WithLocalBindIP("not-an-ip-address")(s)
+		s, err := NewSession(context.Background(), testEndpoint(),
+			WithLogger(slog.New(handler)), WithLocalBindIP("not-an-ip-address"))
+		if err != nil {
+			t.Fatalf("NewSession: %v", err)
+		}
+		defer s.Close()
 		if s.localBindIP != nil {
 			t.Errorf("invalid IP should leave localBindIP nil, got %v", s.localBindIP)
 		}
