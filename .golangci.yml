@@ -77,6 +77,9 @@ linters:
     rules:
       - linters: [errcheck, forbidigo, wrapcheck]
         path: _test\.go$
+      # The example CLI talks to its user on stdout.
+      - linters: [forbidigo]
+        path: ^examples/
       # A test reads top to bottom as one scenario; splitting it hides the story.
       - linters: [gocognit, nestif]
         path: _test\.go$

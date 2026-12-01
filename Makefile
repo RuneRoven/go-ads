@@ -20,8 +20,10 @@ hardware-log:
 	echo "Log: $$LOGFILE"; \
 	$(MAKE) hardware 2>"$$LOGFILE"
 
+# examples/cli is its own module; ./... from the root does not reach it.
 lint:
 	golangci-lint run
+	cd examples/cli && golangci-lint run ./...
 
 # The formatters (gofumpt, gci) live in .golangci.yml, so formatting follows
 # the golangci-lint version CI pins.

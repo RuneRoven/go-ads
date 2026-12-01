@@ -75,7 +75,7 @@ func run() int {
 				continue
 			}
 			if err := d.run(ctx, logger); err != nil {
-				logger.Error(d.key+" demo failed", "error", err)
+				logger.Error("demo failed", "demo", d.key, "error", err)
 				return 1
 			}
 		}
@@ -91,7 +91,7 @@ type extraDemo struct {
 
 var extraDemos []extraDemo
 
-// selectMode prompts the user to pick a demo. Honours ADS_DEMO=session|client
+// selectMode prompts the user to pick a demo. Honors ADS_DEMO=session|client
 // (or an extra demo's key) to skip the prompt for scripted runs.
 func selectMode() string {
 	v := strings.ToLower(os.Getenv("ADS_DEMO"))
@@ -141,7 +141,7 @@ func selectMode() string {
 // repl holds shared state for the REPL command loop.
 type repl struct {
 	sess    *ads.Session
-	ctx     context.Context
+	ctx     context.Context //nolint:containedctx // the REPL's lifetime: every command runs under it
 	logger  *slog.Logger
 	updates chan *ads.Update
 	subs    map[uint32]string // handle -> symbol name (for unsub + state output)
@@ -202,9 +202,9 @@ func runSessionDemo(ctx context.Context, logger *slog.Logger) error {
 	}
 	opts = append(opts, ads.WithLocalAMS(ads.AMSAddress{Port: uint16(localPort)}))
 	if localAMS != "auto" && localAMS != "" {
-		local, err := ads.NewAMSAddress(localAMS, uint16(localPort))
-		if err != nil {
-			return fmt.Errorf("invalid local AMS: %w", err)
+		local, lerr := ads.NewAMSAddress(localAMS, uint16(localPort))
+		if lerr != nil {
+			return fmt.Errorf("invalid local AMS: %w", lerr)
 		}
 		opts = append(opts, ads.WithLocalAMS(local))
 	}
@@ -213,16 +213,17 @@ func runSessionDemo(ctx context.Context, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("NewSession: %w", err)
 	}
-	defer sess.Close()
+	defer func() { _ = sess.Close() }() //nolint:contextcheck // Close is an io.Closer, no ctx
 
 	if err := sess.Connect(ctx); err != nil {
 		// Branch on the verdict, not the message: never served points at route,
 		// NetID or port; dropped after serving means the route was fine.
 		switch {
-		case errors.Is(err, ads.ErrEstablishedDropped):
+		case errors.Is(err, ads.CodeTCPDroppedEstablished):
 			fmt.Println("[session] the connection was serving and then dropped — not a route problem")
-		case errors.Is(err, ads.ErrRouteNotServed):
+		case errors.Is(err, ads.CodeRouteNotServed):
 			fmt.Println("[session] the PLC never served this connection — check route, NetID, credentials and AMS port")
+		default:
 		}
 		return fmt.Errorf("connect: %w", err)
 	}
@@ -625,20 +626,20 @@ func (r *repl) cmdSlowLoad(args []string) {
 		ChunkDelay: 100 * time.Millisecond,
 	}
 	if len(args) >= 1 {
-		if v, err := strconv.ParseUint(args[0], 10, 32); err == nil {
-			cfg.ChunkSize = uint32(v)
-		} else {
+		v, err := strconv.ParseUint(args[0], 10, 32)
+		if err != nil {
 			fmt.Printf("  invalid chunkSize %q: %v\n", args[0], err)
 			return
 		}
+		cfg.ChunkSize = uint32(v)
 	}
 	if len(args) >= 2 {
-		if v, err := strconv.Atoi(args[1]); err == nil {
-			cfg.ChunkDelay = time.Duration(v) * time.Millisecond
-		} else {
+		v, err := strconv.Atoi(args[1])
+		if err != nil {
 			fmt.Printf("  invalid delayMs %q: %v\n", args[1], err)
 			return
 		}
+		cfg.ChunkDelay = time.Duration(v) * time.Millisecond
 	}
 	fmt.Printf("  loading symbols (chunkSize=%d, delay=%s)...\n", cfg.ChunkSize, cfg.ChunkDelay)
 	if err := r.sess.LoadSymbolsSlow(r.ctx, cfg); err != nil {
@@ -699,7 +700,8 @@ func runClientDemo(ctx context.Context, logger *slog.Logger) error {
 		source = ads.AMSAddress{Port: uint16(localPort)}
 	}
 
-	c, err := ads.Dial(ip, 48898, target, source, 5*time.Second,
+	c, err := ads.Dial(ip, 48898, target, source, 5*time.Second, //nolint:contextcheck // Dial has no ctx form
+
 		ads.WithClientLogger(logger),
 		ads.WithOnDrop(func() {
 			logger.Warn("client: transport dropped (no auto-reconnect — Session does that)")
@@ -711,8 +713,8 @@ func runClientDemo(ctx context.Context, logger *slog.Logger) error {
 	defer func() { _ = c.Close() }()
 	logger.Info("client: dialed", "plc", ip, "ams", targetAMS)
 
-	if info, err := c.ReadDeviceInfo(ctx); err != nil {
-		logger.Warn("ReadDeviceInfo failed", "error", err)
+	if info, ierr := c.ReadDeviceInfo(ctx); ierr != nil {
+		logger.Warn("ReadDeviceInfo failed", "error", ierr)
 	} else {
 		name := strings.TrimRight(string(info.DeviceName[:]), "\x00")
 		logger.Info("client: device info",
@@ -720,8 +722,8 @@ func runClientDemo(ctx context.Context, logger *slog.Logger) error {
 			"version", fmt.Sprintf("%d.%d.%d", info.Major, info.Minor, info.Version))
 	}
 
-	if state, err := c.ReadState(ctx); err != nil {
-		logger.Warn("ReadState failed", "error", err)
+	if state, serr := c.ReadState(ctx); serr != nil {
+		logger.Warn("ReadState failed", "error", serr)
 	} else {
 		logger.Info("client: ads state", "ads", state.ADSState, "device", state.DeviceState)
 	}
@@ -768,17 +770,18 @@ func runClientDemo(ctx context.Context, logger *slog.Logger) error {
 
 // ----- shared helpers -------------------------------------------------------
 
-func readEnv() (ip string, targetAMS string, targetPort int, localAMS string, localPort int, symbolName string, routeName string, routeUser string, routePass string) {
-	ip = getEnvOrDefault("ADS_PLC_IP", "192.168.1.100")
-	targetAMS = getEnvOrDefault("ADS_TARGET_AMS", "5.1.2.3.1.1")
-	targetPort = getEnvIntOrDefault("ADS_TARGET_PORT", 851)
-	localAMS = getEnvOrDefault("ADS_LOCAL_AMS", "auto")
-	localPort = getEnvIntOrDefault("ADS_LOCAL_PORT", 10500)
-	symbolName = getEnvOrDefault("ADS_SYMBOL_NAME", "MAIN.bCounter")
-	routeName = getEnvOrDefault("ADS_ROUTE_NAME", "go-ads-example")
-	routeUser = os.Getenv("ADS_ROUTE_USER")
-	routePass = os.Getenv("ADS_ROUTE_PASS")
-	return
+// readEnv returns, in order: PLC IP, target AMS NetID and port, local AMS NetID and port,
+// demo symbol, route name, user and password.
+func readEnv() (string, string, int, string, int, string, string, string, string) {
+	return getEnvOrDefault("ADS_PLC_IP", "192.168.1.100"),
+		getEnvOrDefault("ADS_TARGET_AMS", "5.1.2.3.1.1"),
+		getEnvIntOrDefault("ADS_TARGET_PORT", 851),
+		getEnvOrDefault("ADS_LOCAL_AMS", "auto"),
+		getEnvIntOrDefault("ADS_LOCAL_PORT", 10500),
+		getEnvOrDefault("ADS_SYMBOL_NAME", "MAIN.bCounter"),
+		getEnvOrDefault("ADS_ROUTE_NAME", "go-ads-example"),
+		os.Getenv("ADS_ROUTE_USER"),
+		os.Getenv("ADS_ROUTE_PASS")
 }
 
 func getEnvOrDefault(key string, def string) string {
