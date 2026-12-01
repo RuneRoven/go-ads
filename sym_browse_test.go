@@ -1,91 +1,85 @@
-//go:build integration
-
 package ads
 
 import (
-	"context"
-	"fmt"
-	"os"
-	"sort"
-	"strings"
 	"testing"
-	"time"
 )
 
-// TestBrowseAllSymbols loads all symbols slowly (chunked) and writes a .var file listing every
-// symbol with its type, size, group and offset. Run per PLC after sourcing .env.integration, with
-// -tags integration -run TestBrowseAllSymbols -timeout 60s.
-// Validates: R-CACHE-001, R-VIEW-005.
-func TestBrowseAllSymbols(t *testing.T) {
-	conn := browseSetupConnection(t)
+// TestBrowseSymbols_VirtualRootGroupingPreservesCase validates that virtual
+// root-level groupings (where no symbol exists for the prefix itself, only
+// for child paths) display in the original PLC casing, not the lowercased
+// cache-key form. Regression test for sym_browse.go::browseRoot.
+func TestBrowseSymbols_VirtualRootGroupingPreservesCase(t *testing.T) {
+	sess := newTestConnection()
+	defer sess.lifecycle.shutdown()
 
-	ip := getEnvOrDefault("ADS_PLC_IP", "192.168.0.1")
+	// Seed cache: only "MAIN_DP1.nCounter" exists, no symbol named "MAIN_DP1" itself.
+	sess.cache.symbols[symbolKey("MAIN_DP1.nCounter")] = &symbol{
+		FullName: "MAIN_DP1.nCounter",
+		Name:     "nCounter",
+		DataType: "DINT",
+		Length:   4,
+	}
+	sess.cache.symbolListLoaded = true
 
-	// Load all symbols + datatypes slowly to avoid disrupting PLC real-time tasks.
-	err := conn.LoadSymbolsSlow(context.Background(), SlowDiscoveryConfig{
-		ChunkSize:  4096,
-		ChunkDelay: 100 * time.Millisecond,
-	})
+	entries, err := sess.BrowseSymbols("")
 	if err != nil {
-		t.Fatalf("LoadSymbolsSlow failed: %v", err)
+		t.Fatalf("BrowseSymbols: %v", err)
 	}
 
-	symbols, err := conn.ListSymbols()
-	if err != nil {
-		t.Fatalf("ListSymbols failed: %v", err)
-	}
-
-	t.Logf("Loaded %d symbols from %s", len(symbols), ip)
-
-	// Get device info for the header.
-	info, err := conn.client.Load().ReadDeviceInfo(context.Background())
-	if err != nil {
-		t.Fatalf("ReadDeviceInfo failed: %v", err)
-	}
-
-	// Collect and sort symbol names for deterministic output.
-	names := make([]string, 0, len(symbols))
-	for name := range symbols {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-
-	// Build .var file content.
-	var buf strings.Builder
-	fmt.Fprintf(&buf, "(* symbol dump from %s — %s v%d.%d.%d *)\n",
-		ip, info.DeviceName, info.Major, info.Minor, info.Version)
-	fmt.Fprintf(&buf, "(* %d symbols, generated %s *)\n\n",
-		len(symbols), time.Now().Format("2006-01-02 15:04:05"))
-
-	// Header line
-	fmt.Fprintf(&buf, "%-60s %-20s %6s  %10s  %10s  %s\n",
-		"Name", "DataType", "Size", "Group", "Offset", "Comment")
-	buf.WriteString(strings.Repeat("-", 120) + "\n")
-
-	for _, name := range names {
-		sym := symbols[name]
-		comment := ""
-		if sym.Comment != "" {
-			comment = sym.Comment
+	var found *SymbolBrowseEntry
+	for i := range entries {
+		if entries[i].FullName == "MAIN_DP1" {
+			found = &entries[i]
+			break
 		}
-		fmt.Fprintf(&buf, "%-60s %-20s %6d  0x%08X  0x%08X  %s\n",
-			sym.FullName, sym.DataType, sym.Length, sym.Group, sym.Offset, comment)
 	}
-
-	filename := fmt.Sprintf("plc_%s.var", strings.ReplaceAll(ip, ".", "_"))
-	err = os.WriteFile(filename, []byte(buf.String()), 0o600)
-	if err != nil {
-		t.Fatalf("failed to write %s: %v", filename, err)
+	if found == nil {
+		t.Fatalf("expected MAIN_DP1 (original case) virtual grouping, got entries: %+v", entries)
 	}
-
-	t.Logf("Wrote %s (%d symbols)", filename, len(symbols))
+	if found.Name != "MAIN_DP1" {
+		t.Errorf("Name = %q, want MAIN_DP1", found.Name)
+	}
+	if !found.HasChildren {
+		t.Errorf("HasChildren = false, want true for virtual grouping")
+	}
 }
 
-func browseSetupConnection(t *testing.T) *Session {
-	t.Helper()
-	return setupConnectionWithDefaults(t, connDefaults{
-		ip:        "192.168.0.1",
-		targetAMS: "5.0.0.1.1.1",
-		routeName: "go-ads-browse",
-	})
+// TestBrowseSymbols_VirtualChildGroupingPreservesCase validates the same
+// case-preservation behavior for nested (middle-segment) virtual groupings
+// in browseChildren's fallback prefix-scan path.
+func TestBrowseSymbols_VirtualChildGroupingPreservesCase(t *testing.T) {
+	sess := newTestConnection()
+	defer sess.lifecycle.shutdown()
+
+	// Seed has only "MAIN_DP1.stStruct.nField", no symbol for its parents, so
+	// browseChildren("MAIN_DP1") takes the prefix-scan branch (virtual middle grouping).
+	sess.cache.symbols[symbolKey("MAIN_DP1.stStruct.nField")] = &symbol{
+		FullName: "MAIN_DP1.stStruct.nField",
+		Name:     "nField",
+		DataType: "INT",
+		Length:   2,
+	}
+	sess.cache.symbolListLoaded = true
+
+	entries, err := sess.BrowseSymbols("MAIN_DP1")
+	if err != nil {
+		t.Fatalf("BrowseSymbols: %v", err)
+	}
+
+	var found *SymbolBrowseEntry
+	for i := range entries {
+		if entries[i].FullName == "MAIN_DP1.stStruct" {
+			found = &entries[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("expected MAIN_DP1.stStruct (original case) virtual grouping, got: %+v", entries)
+	}
+	if found.Name != "stStruct" {
+		t.Errorf("Name = %q, want stStruct", found.Name)
+	}
+	if !found.HasChildren {
+		t.Errorf("HasChildren = false, want true for virtual grouping")
+	}
 }

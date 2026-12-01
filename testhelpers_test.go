@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf16"
 )
@@ -591,4 +594,231 @@ func (b *syncBuffer) String() string {
 // Session literal; its goroutines log under the context it carries.
 func newTestLifecycle() *sessionLifecycle {
 	return &sessionLifecycle{ctx: context.Background()}
+}
+
+// pipeSession is a Session wired to srv through net.Pipe: the public Connect
+// path, no socket, no route registration, no peer listener.
+func pipeSession(t *testing.T, srv *scriptableServer, opts ...SessionOption) *Session {
+	t.Helper()
+	base := []SessionOption{
+		WithRequestTimeout(time.Second),
+		WithTargetCheck(TargetCheckOff),
+		WithAutoReconnect(false),
+		WithoutAmsPeerFallback(),
+		WithLocalAMS(AMSAddress{NetID: [6]byte{10, 0, 0, 1, 1, 1}, Port: 32905}), // a pipe has no IP to derive one from
+	}
+	sess, err := NewSession(context.Background(),
+		AMSEndpoint{IP: srv.host, Port: srv.port, AMS: AMSAddress{NetID: [6]byte{5, 1, 2, 3, 1, 1}, Port: 851}},
+		append(base, opts...)...)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	sess.dial = srv.pipe
+	return sess
+}
+
+func TestFakePLC_PipeSmoke(t *testing.T) {
+	srv := startPipeServer(t)
+	sess := pipeSession(t, srv)
+	defer sess.Close()
+	if err := sess.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect over the pipe: %v", err)
+	}
+	state, err := sess.RuntimeState(context.Background())
+	if err != nil || state != ADSStateRun {
+		t.Errorf("RuntimeState = %v, %v; want RUN", state, err)
+	}
+}
+
+// The pipe must count as durably blocked inside a synctest bubble, or fake time
+// never advances and every later timing test would hang instead of running.
+func TestFakePLC_SynctestSmoke(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := startPipeServer(t)
+		sess := pipeSession(t, srv)
+		if err := sess.Connect(context.Background()); err != nil {
+			t.Fatalf("Connect over the pipe: %v", err)
+		}
+		start := time.Now()
+		time.Sleep(10 * time.Minute) // fake time: returns once every goroutine waits
+		if got := time.Since(start); got != 10*time.Minute {
+			t.Errorf("fake clock advanced %v, want exactly 10m", got)
+		}
+		if state, err := sess.RuntimeState(context.Background()); err != nil || state != ADSStateRun {
+			t.Errorf("RuntimeState after 10 min of fake time = %v, %v; want RUN", state, err)
+		}
+		sess.Close()
+		srv.stop()
+	})
+}
+
+// ctlNoLoops settles every state of table under every input combination that
+// groups allow; each group holds alternatives, "" meaning none of them.
+func ctlNoLoops[S comparable](t *testing.T, name string, table ctlTable[S], groups [][]ctlValue) int {
+	t.Helper()
+	n := 0
+	var walk func(i int, in ctlInputs)
+	walk = func(i int, in ctlInputs) {
+		if i == len(groups) {
+			for st := range table {
+				m := ctlMachine[S]{Name: name, State: st, Table: table.engine()}
+				if err := m.Settle(maps.Clone(in), func([]action) {}); err != nil {
+					t.Fatalf("%v with %v", err, in)
+				}
+				n++
+			}
+			return
+		}
+		for _, v := range groups[i] {
+			if v != "" {
+				in[v] = true
+			}
+			walk(i+1, in)
+			delete(in, v)
+		}
+	}
+	walk(0, ctlInputs{})
+	return n
+}
+
+// ctlCombos calls f with every input combination groups allow; the first
+// group holds the one-shot values and is always varied.
+func ctlCombos(groups [][]ctlValue, f func(in ctlInputs)) {
+	var walk func(i int, in ctlInputs)
+	walk = func(i int, in ctlInputs) {
+		if i == len(groups) {
+			f(maps.Clone(in))
+			return
+		}
+		for _, v := range groups[i] {
+			if v != "" {
+				in[v] = true
+			}
+			walk(i+1, in)
+			delete(in, v)
+		}
+	}
+	walk(0, ctlInputs{})
+}
+
+// ctlFor narrows groups to the values st's rows read; any other group takes
+// its first alternative, as it cannot change what st does.
+func ctlFor[S comparable](st ctlState[S], groups [][]ctlValue) [][]ctlValue {
+	read := map[ctlValue]bool{}
+	for _, ia := range st.Input {
+		for _, t := range ia.When {
+			for _, v := range t {
+				read[v] = true
+			}
+		}
+	}
+	for _, tr := range st.Next {
+		for _, t := range tr.When {
+			for _, v := range t {
+				read[v] = true
+			}
+		}
+	}
+	out := make([][]ctlValue, 0, len(groups))
+	for i, g := range groups {
+		if i == 0 || slices.ContainsFunc(g, func(v ctlValue) bool { return read[v] }) {
+			out = append(out, g)
+			continue
+		}
+		out = append(out, g[:1])
+	}
+	return out
+}
+
+// ctlStarved lists the transition terms that never fire from their state under
+// any combination: a higher row always wins, or a value never comes.
+func ctlStarved[S comparable](table ctlTable[S], groups [][]ctlValue) []string {
+	fired := map[string]bool{}
+	for st, def := range table {
+		ctlCombos(ctlFor(def, groups), func(in ctlInputs) {
+			m := ctlMachine[S]{State: st, Table: table.engine(), Trace: func(l string) { fired[l] = true }}
+			_ = m.Settle(in, func([]action) {})
+		})
+	}
+	var out []string
+	for st, def := range table {
+		for _, tr := range def.Next {
+			for _, t := range tr.When {
+				l := fmt.Sprintf(": %v -> %v because %v", st, tr.To, cond{t})
+				if !fired[l] {
+					out = append(out, strings.TrimPrefix(l, ": "))
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ctlOrderFree checks that the input actions of every state give the same
+// result in reverse order: same final state, same actions, same leftovers.
+func ctlOrderFree[S comparable](t *testing.T, table ctlTable[S], groups [][]ctlValue) {
+	t.Helper()
+	reversed := ctlTable[S]{}
+	for st, def := range table {
+		def.Input = slices.Clone(def.Input)
+		slices.Reverse(def.Input)
+		reversed[st] = def
+	}
+	result := func(tb ctlTable[S], st S, in ctlInputs) string {
+		m := ctlMachine[S]{State: st, Table: tb.engine()}
+		var acts []string
+		_ = m.Settle(in, func(as []action) {
+			for _, a := range as {
+				acts = append(acts, fmt.Sprint(a))
+			}
+		})
+		slices.Sort(acts)
+		return fmt.Sprint(m.State, acts, in)
+	}
+	for st, def := range table {
+		ctlCombos(ctlFor(def, groups), func(in ctlInputs) {
+			a, b := result(table, st, maps.Clone(in)), result(reversed, st, maps.Clone(in))
+			if a != b {
+				t.Fatalf("%v with %v depends on input order:\n  %s\n  %s", st, in, a, b)
+			}
+		})
+	}
+}
+
+// Production helpers only tests use; they drive the shell the way the tables do.
+
+// restoreSubscriptions starts a pass on a new connection and waits for it; out
+// of RUN it refuses, so the reconnect waits for RUN without spending an attempt.
+func (sess *Session) restoreSubscriptions() error {
+	if sess.subsRequested.Load() > 0 {
+		if err := sess.requireRunningRuntime("restoring subscriptions"); err != nil {
+			return err
+		}
+	}
+	return sess.postSettled(context.Background(), sess.startShell(), subsEvent{Kind: subsKindRestore, Gen: sess.subsGen.Add(1)})
+}
+
+// suspendSubscriptions parks the subscriptions for the next connection: what
+// the PLC may still hold is deleted before the next pass adds anything.
+func (sess *Session) suspendSubscriptions() {
+	if sh := sess.sh.Load(); sh != nil {
+		sh.postWait(shellMsg{subs: &subsEvent{Kind: subsKindSuspend}})
+	}
+}
+
+// lastOnlineChange returns the most recent online change this session saw,
+// and false if it has seen none.
+func (sess *Session) lastOnlineChange() (onlineChangeEvent, bool) {
+	sess.onlineChange.mu.Lock()
+	defer sess.onlineChange.mu.Unlock()
+	return sess.onlineChange.last, sess.onlineChange.haveLast
+}
+
+// rtPermits reports whether a call gated on the runtime may go to the PLC.
+func rtPermits(s rtState) bool { return s != rtNotServing }
+
+// reconnectAttemptsForTest exposes the dial counter to tests in this package.
+func (l *sessionLifecycle) reconnectAttemptsForTest() int64 {
+	return l.reconnectAttempts.Load()
 }

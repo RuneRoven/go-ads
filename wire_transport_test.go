@@ -1,6 +1,8 @@
 package ads
 
 import (
+	"bytes"
+	"errors"
 	"go/ast"
 	"go/parser"
 	"go/printer"
@@ -359,4 +361,192 @@ func exprText(expr ast.Expr) string {
 		return "<unprintable>"
 	}
 	return sb.String()
+}
+
+// TestDroppedDoesNotDiscardArrivedReply: a PLC that answers and then closes must still yield its
+// answer. listen() queues the frame for a recvWorker but closes the dropped channel on its own
+// goroutine at once, so the drop signal can overtake the response and sendRequest returns
+// ErrTransportClosed for an answered request.
+func TestDroppedDoesNotDiscardArrivedReply(t *testing.T) {
+	const runs = 40
+	lost, got := 0, 0
+	for i := 0; i < runs; i++ {
+		srv := startScriptableServer(t)
+		srv.onRead(GroupSymbolVersion, func(_ uint32, _ uint32, _ uint32) (ReturnCode, []byte) {
+			return ReturnCodeNoErrors, []byte{42}
+		})
+		srv.answerThenClose(CommandIDRead, 1)
+
+		c, err := Dial(srv.host, srv.port, AMSAddress{}, AMSAddress{}, 2*time.Second,
+			WithClientLogger(slog.New(&testLogHandler{})))
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		v, err := c.GetSymbolVersion(t.Context())
+		switch {
+		case err == nil && v == 42:
+			got++
+		case errors.Is(err, ErrTransportClosed):
+			lost++
+		default:
+			t.Logf("run %d: unexpected outcome v=%d err=%v", i, v, err)
+		}
+		_ = c.Close()
+		srv.stop()
+	}
+	t.Logf("answered-then-closed: %d/%d replies delivered, %d lost to ErrTransportClosed", got, runs, lost)
+	if lost > 0 {
+		t.Errorf("%d of %d replies were discarded despite having arrived", lost, runs)
+	}
+	// Without this the test passes vacuously: an unexpected error every run leaves got and lost at
+	// 0, the default branch only logs, and the check above is satisfied by delivering nothing.
+	if got+lost != runs {
+		t.Errorf("only %d of %d runs reached a known outcome (%d delivered, %d lost); the rest failed some other way "+
+			"and this test cannot speak to the behavior it exists to pin", got+lost, runs, got, lost)
+	}
+}
+
+func TestAMSHeaderSize_Constant(t *testing.T) {
+	if AMSHeaderSize != 32 {
+		t.Errorf("AMSHeaderSize = %d, want 32", AMSHeaderSize)
+	}
+}
+
+func TestEncodeAMSHeader_LengthIs32(t *testing.T) {
+	h := AMSHeader{
+		Target:    AMSAddress{NetID: [6]byte{5, 154, 236, 19, 1, 1}, Port: 851},
+		Source:    AMSAddress{NetID: [6]byte{192, 168, 3, 52, 1, 1}, Port: 40000},
+		Command:   CommandIDRead,
+		State:     4,
+		Length:    12,
+		ErrorCode: 0,
+		InvokeID:  42,
+	}
+	got := EncodeAMSHeader(h)
+	if len(got) != AMSHeaderSize {
+		t.Errorf("EncodeAMSHeader returned %d bytes, want %d", len(got), AMSHeaderSize)
+	}
+}
+
+func TestEncodeAMSHeader_ParseRoundTrip(t *testing.T) {
+	original := AMSHeader{
+		Target:    AMSAddress{NetID: [6]byte{5, 154, 236, 19, 1, 1}, Port: 851},
+		Source:    AMSAddress{NetID: [6]byte{192, 168, 3, 52, 1, 1}, Port: 40000},
+		Command:   CommandIDDeviceNotification,
+		State:     5,
+		Length:    256,
+		ErrorCode: 0,
+		InvokeID:  0xDEADBEEF,
+	}
+	encoded := EncodeAMSHeader(original)
+	parsed, err := ParseAMSHeader(encoded)
+	if err != nil {
+		t.Fatalf("ParseAMSHeader: %v", err)
+	}
+	if parsed != original {
+		t.Errorf("round-trip mismatch:\n got  %+v\n want %+v", parsed, original)
+	}
+}
+
+func TestParseAMSHeader_RejectsShort(t *testing.T) {
+	cases := [][]byte{
+		nil,
+		{},
+		make([]byte, 31), // one byte short
+	}
+	for i, b := range cases {
+		t.Run("", func(t *testing.T) {
+			if _, err := ParseAMSHeader(b); err == nil {
+				t.Errorf("case %d (len=%d): expected error, got nil", i, len(b))
+			}
+		})
+	}
+}
+
+func TestParseAMSHeader_IgnoresTrailingBytes(t *testing.T) {
+	h := AMSHeader{
+		Target:   AMSAddress{NetID: [6]byte{1, 2, 3, 4, 1, 1}, Port: 851},
+		Source:   AMSAddress{NetID: [6]byte{5, 6, 7, 8, 1, 1}, Port: 40000},
+		Command:  CommandIDRead,
+		State:    4,
+		Length:   8,
+		InvokeID: 1,
+	}
+	header := EncodeAMSHeader(h)
+	withPayload := make([]byte, 0, len(header)+6)
+	withPayload = append(withPayload, header...)
+	withPayload = append(withPayload, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF)
+	got, err := ParseAMSHeader(withPayload)
+	if err != nil {
+		t.Fatalf("ParseAMSHeader with trailing payload: %v", err)
+	}
+	if got != h {
+		t.Errorf("header mismatch:\n got  %+v\n want %+v", got, h)
+	}
+}
+
+func TestEncodeAMSHeader_WireFormat(t *testing.T) {
+	// Wire layout per the Beckhoff spec: offsets 0-7 target, 8-15 source, 16-17 command, 18-19
+	// state, 20-23 length, 24-27 errorcode, 28-31 invokeID.
+	h := AMSHeader{
+		Target:    AMSAddress{NetID: [6]byte{1, 2, 3, 4, 5, 6}, Port: 0x0851},
+		Source:    AMSAddress{NetID: [6]byte{0xA, 0xB, 0xC, 0xD, 0xE, 0xF}, Port: 0x9C40},
+		Command:   0x0009,
+		State:     0x0004,
+		Length:    0x00000020,
+		ErrorCode: 0x00000000,
+		InvokeID:  0x00000001,
+	}
+	b := EncodeAMSHeader(h)
+
+	// Target NetID at 0..5
+	if !bytes.Equal(b[0:6], []byte{1, 2, 3, 4, 5, 6}) {
+		t.Errorf("target netid bytes wrong: %x", b[0:6])
+	}
+	// Target Port at 6..7 (little-endian 0x0851)
+	if b[6] != 0x51 || b[7] != 0x08 {
+		t.Errorf("target port bytes wrong: %x %x", b[6], b[7])
+	}
+	// Source NetID at 8..13
+	if !bytes.Equal(b[8:14], []byte{0xA, 0xB, 0xC, 0xD, 0xE, 0xF}) {
+		t.Errorf("source netid bytes wrong: %x", b[8:14])
+	}
+	// Command at 16..17 (little-endian 0x0009)
+	if b[16] != 0x09 || b[17] != 0x00 {
+		t.Errorf("command bytes wrong: %x %x", b[16], b[17])
+	}
+	// InvokeID at 28..31 (little-endian 0x00000001)
+	if b[28] != 0x01 || b[29] != 0x00 || b[30] != 0x00 || b[31] != 0x00 {
+		t.Errorf("invokeID bytes wrong: %x %x %x %x", b[28], b[29], b[30], b[31])
+	}
+}
+
+func TestParseAMSHeader_RejectsOversizedLength(t *testing.T) {
+	h := AMSHeader{
+		Target:   AMSAddress{NetID: [6]byte{1, 2, 3, 4, 1, 1}, Port: 851},
+		Source:   AMSAddress{NetID: [6]byte{5, 6, 7, 8, 1, 1}, Port: 40000},
+		Command:  CommandIDRead,
+		State:    4,
+		Length:   MaxAMSPayloadSize + 1, // one byte over the cap
+		InvokeID: 1,
+	}
+	bad := EncodeAMSHeader(h)
+	if _, err := ParseAMSHeader(bad); err == nil {
+		t.Errorf("ParseAMSHeader should reject Length=%d > MaxAMSPayloadSize=%d", h.Length, MaxAMSPayloadSize)
+	}
+}
+
+func TestParseAMSHeader_AcceptsExactCapLength(t *testing.T) {
+	h := AMSHeader{
+		Target:   AMSAddress{NetID: [6]byte{1, 2, 3, 4, 1, 1}, Port: 851},
+		Source:   AMSAddress{NetID: [6]byte{5, 6, 7, 8, 1, 1}, Port: 40000},
+		Command:  CommandIDRead,
+		State:    4,
+		Length:   MaxAMSPayloadSize, // exact cap is allowed
+		InvokeID: 1,
+	}
+	ok := EncodeAMSHeader(h)
+	if _, err := ParseAMSHeader(ok); err != nil {
+		t.Errorf("ParseAMSHeader rejected exact-cap Length=%d: %v", h.Length, err)
+	}
 }

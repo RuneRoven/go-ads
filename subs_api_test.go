@@ -2,10 +2,12 @@ package ads
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -346,4 +348,152 @@ func countEvents(l *eventLog, k EventKind) int {
 		}
 	}
 	return n
+}
+
+// A subscribe still waiting for the PLC's answer when Close runs is bound and
+// released, not left registered on the PLC for the next session to find.
+func TestClose_SubscribeInFlightIsReleased(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := startPipeServer(t)
+		plc := startLivePLC(t, srv, "MAIN.a", "MAIN.slow")
+		sess := pipeSession(t, srv)
+		if err := sess.Connect(context.Background()); err != nil {
+			t.Fatalf("Connect: %v", err)
+		}
+		ch := make(chan *Update, 64)
+		if _, err := sess.AddSymbolNotification(context.Background(), "MAIN.a", 0, sampleEvery, TransModeServerCycle, ch); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		hold := make(chan struct{})
+		plc.hold.Store(&hold)
+		go func() {
+			_, _ = sess.AddSymbolNotification(context.Background(), "MAIN.slow", 0, sampleEvery, TransModeServerCycle, ch)
+		}()
+		synctest.Wait()
+		closed := make(chan struct{})
+		go func() { _ = sess.Close(); close(closed) }()
+		time.Sleep(200 * time.Millisecond)
+		plc.hold.Store(nil)
+		close(hold)
+		<-closed
+		if n := plc.liveAll(); n != 0 {
+			t.Errorf("%d registrations left on the PLC after Close, want 0: live %v dels %v adds %d", n, plc.live, plc.dels, len(plc.adds))
+		}
+	})
+}
+
+// Close releases each registration once: the caller's and the heartbeat.
+func TestClose_ReleasesOwedAndSystemHandles(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := contractSession(t, contractNames)
+		if err := r.sess.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		r.plc.mu.Lock()
+		defer r.plc.mu.Unlock()
+		if n := len(r.plc.live); n != 0 {
+			t.Errorf("%d registrations left after Close, want 0", n)
+		}
+		seen := map[uint32]int{}
+		for _, h := range r.plc.dels {
+			seen[h]++
+		}
+		for h, n := range seen {
+			if n != 1 {
+				t.Errorf("handle 0x%X deleted %d times, want once (deletes %v)", h, n, r.plc.dels)
+			}
+		}
+	})
+}
+
+// A PLC that refuses an item of a batched add with 0x704 may still accept the
+// same subscription as a single add in a standard mode; the session asks once.
+func TestAddSymbolNotifications_BatchRefusal704RetriesOnceAsSingleAdd(t *testing.T) {
+	cases := []struct {
+		name       string
+		single     ReturnCode
+		wantHandle uint32
+		wantErr    ReturnCode
+	}{
+		{name: "single add accepted", single: ReturnCodeNoErrors, wantHandle: 0x2001},
+		{name: "single add refused too", single: ReturnCodeDeviceInvalidAccess, wantErr: ReturnCodeDeviceInvalidAccess},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
+				return buildSumAddNotifPayload([]sumNotifResponse{{Error: ReturnCodeDeviceInvalidAccess}})
+			})
+			var singles atomic.Int32
+			var sentMode atomic.Uint32
+			srv.onAddDeviceNotification(func(req addNotifRequest) addNotifResponse {
+				singles.Add(1)
+				sentMode.Store(req.TransMode)
+				if tc.single != ReturnCodeNoErrors {
+					return addNotifResponse{Error: tc.single}
+				}
+				return addNotifResponse{Handle: 0x2001}
+			})
+			sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+			seedContextSymbol(sess, "MAIN.x", 1)
+
+			ch := make(chan *Update, 1)
+			cfg := NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerCycle2, CycleTime: 10 * time.Millisecond}
+			res, err := sess.AddSymbolNotifications(context.Background(), []NotificationConfig{cfg}, ch)
+			if err != nil {
+				t.Fatalf("AddSymbolNotifications: %v", err)
+			}
+			if n := singles.Load(); n != 1 {
+				t.Fatalf("single adds = %d, want exactly 1", n)
+			}
+			if m := TransMode(sentMode.Load()); m != TransModeServerCycle {
+				t.Errorf("single add mode = %v, want the standard mode %v", m, TransModeServerCycle)
+			}
+			if len(res) != 1 || res[0].Handle != tc.wantHandle || res[0].Error != tc.wantErr {
+				t.Errorf("result = %+v, want handle %#x error %v", res, tc.wantHandle, tc.wantErr)
+			}
+		})
+	}
+}
+
+// A handle the PLC returns together with an error is registered on the PLC
+// all the same; the session deletes it rather than leaving it to stream.
+func TestAddSymbolNotifications_HandleWithErrorIsDeleted(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	const stray = 0x3003
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
+		return buildSumAddNotifPayload([]sumNotifResponse{{Error: ReturnCodeDeviceInvalidData, Handle: stray}})
+	})
+	deleted := make(chan uint32, 8)
+	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
+		for i := 0; i+4 <= len(req); i += 4 {
+			deleted <- binary.LittleEndian.Uint32(req[i:])
+		}
+		return buildSumDeleteNotifPayload(make([]ReturnCode, len(req)/4))
+	})
+	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
+		deleted <- h
+		return ReturnCodeNoErrors
+	})
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	seedContextSymbol(sess, "MAIN.x", 0)
+
+	ch := make(chan *Update, 1)
+	cfg := NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerCycle, CycleTime: 10 * time.Millisecond}
+	if _, err := sess.AddSymbolNotifications(context.Background(), []NotificationConfig{cfg}, ch); err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case h := <-deleted:
+			if h == stray {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("handle %#x returned with an error was never deleted", stray)
+		}
+	}
 }

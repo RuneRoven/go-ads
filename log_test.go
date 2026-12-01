@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // dynamicMsg stands for a message that is not a string literal.
@@ -66,7 +68,7 @@ func TestLogCode_SourceIsCaller(t *testing.T) {
 	lg := slog.New(recordFunc(func(r slog.Record) { got = r }))
 	logCode(context.Background(), lg, slog.LevelWarn, CodeSessionClosed, nil)
 	fn, file := recordSite(got)
-	if filepath.Base(file) != "logcode_test.go" || !strings.HasSuffix(fn, "TestLogCode_SourceIsCaller") {
+	if filepath.Base(file) != "log_test.go" || !strings.HasSuffix(fn, "TestLogCode_SourceIsCaller") {
 		t.Errorf("record source = %s in %s, want this test", fn, file)
 	}
 }
@@ -416,5 +418,137 @@ func TestLogCode_SameCodeErrorLogsOnlyItsDetail(t *testing.T) {
 	}
 	if got := r.Attrs["error"]; got != ErrTransportClosed.Error() {
 		t.Errorf("error attr %q, want only the detail %q", got, ErrTransportClosed.Error())
+	}
+}
+
+func TestLogGate_OnceThenDebug(t *testing.T) {
+	var g logGate
+	if got := g.once(0, "k", slog.LevelWarn); got != slog.LevelWarn {
+		t.Errorf("first once = %v, want Warn", got)
+	}
+	if got := g.once(0, "k", slog.LevelWarn); got != slog.LevelDebug {
+		t.Errorf("second once = %v, want Debug", got)
+	}
+	if got := g.once(0, "other", slog.LevelError); got != slog.LevelError {
+		t.Errorf("another key = %v, want Error", got)
+	}
+}
+
+func TestLogGate_OncePerConnection(t *testing.T) {
+	var g logGate
+	g.once(1, "k", slog.LevelWarn)
+	if got := g.once(1, "k", slog.LevelWarn); got != slog.LevelDebug {
+		t.Errorf("same connection = %v, want Debug", got)
+	}
+	if got := g.once(2, "k", slog.LevelWarn); got != slog.LevelWarn {
+		t.Errorf("new connection = %v, want Warn", got)
+	}
+}
+
+func TestLogGate_ForgetStartsAgain(t *testing.T) {
+	var g logGate
+	g.once(0, "k", slog.LevelWarn)
+	g.forget(0, "k")
+	if got := g.once(0, "k", slog.LevelWarn); got != slog.LevelWarn {
+		t.Errorf("after forget = %v, want Warn", got)
+	}
+}
+
+func TestLogGate_EveryCountsWhatItHeld(t *testing.T) {
+	var g logGate
+	t0 := time.Now()
+	if ok, held := g.every("k", time.Minute, t0); !ok || held != 0 {
+		t.Fatalf("first every = %v, %d; want true, 0", ok, held)
+	}
+	for i := range 3 {
+		if ok, _ := g.every("k", time.Minute, t0.Add(time.Duration(i+1)*time.Second)); ok {
+			t.Fatalf("every inside the interval reported")
+		}
+	}
+	ok, held := g.every("k", time.Minute, t0.Add(time.Minute))
+	if !ok || held != 3 {
+		t.Errorf("every after the interval = %v, %d; want true, 3", ok, held)
+	}
+}
+
+func TestLogGate_ZeroValueAndNilAreUsable(t *testing.T) {
+	var g *logGate
+	if got := g.once(0, "k", slog.LevelWarn); got != slog.LevelWarn {
+		t.Errorf("nil gate once = %v, want Warn", got)
+	}
+	if ok, _ := g.every("k", time.Second, time.Now()); !ok {
+		t.Error("nil gate every held a line")
+	}
+}
+
+// monoAt is a monoNanos reading offset by d, for seeding windows in tests.
+func monoAt(d time.Duration) int64 { return monoNanos() + int64(d) }
+
+// withProductionLoggers runs fn with the package default as it ships and
+// slog.Default recording, then puts both back.
+func withProductionLoggers(t *testing.T, fn func(slogDefault *testLogHandler)) {
+	t.Helper()
+	pkgDefault, stdDefault := getDefaultLogger(), slog.Default()
+	defaultLoggerPtr.Store(slog.New(slog.DiscardHandler))
+	rec := &testLogHandler{}
+	slog.SetDefault(slog.New(rec))
+	defer func() {
+		defaultLoggerPtr.Store(pkgDefault)
+		slog.SetDefault(stdDefault)
+	}()
+	fn(rec)
+}
+
+// A library logs only when asked to: a session given no logger writes nothing,
+// not even to slog.Default, through connect, warnings, reads, a drop and close.
+func TestDefaultSession_WritesNothingToSlogDefault(t *testing.T) {
+	withProductionLoggers(t, func(slogDefault *testLogHandler) {
+		synctest.Test(t, func(t *testing.T) {
+			srv := startPipeServer(t)
+			newFakeHandlePLC(t, srv, "MAIN.a")
+			sess := pipeSession(t, srv, WithLocalBindIP("not an ip"), WithAutoReconnect(true))
+			if err := sess.Connect(context.Background()); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			_, _ = sess.ReadFromSymbol(context.Background(), "MAIN.a")
+			srv.closeClientConns()
+			time.Sleep(5 * time.Second)
+			sess.Close()
+		})
+		if n := len(slogDefault.all()); n != 0 {
+			t.Errorf("a session without a logger wrote %d records to slog.Default, want 0; first: %+v", n, slogDefault.all()[0])
+		}
+	})
+}
+
+func TestDefaultClient_WritesNothing(t *testing.T) {
+	withProductionLoggers(t, func(slogDefault *testLogHandler) {
+		srv := startScriptableServer(t)
+		defer srv.stop()
+		c, err := Dial(srv.host, srv.port, AMSAddress{}, AMSAddress{}, 200*time.Millisecond)
+		if err != nil {
+			t.Fatalf("Dial: %v", err)
+		}
+		srv.delayBefore(CommandIDRead, uint32(GroupSymbolVersion), time.Second)
+		_, _ = c.GetSymbolVersion(t.Context()) // a timeout logs Warn when a logger is set
+		_ = c.Close()
+		if n := len(slogDefault.all()); n != 0 {
+			t.Errorf("a client without a logger wrote %d records to slog.Default, want 0", n)
+		}
+	})
+}
+
+func TestWithLogger_ReceivesCodeAndCategory(t *testing.T) {
+	logs := &testLogHandler{}
+	sess := &Session{lifecycle: newTestLifecycle(), logger: getDefaultLogger()}
+	WithLogger(slog.New(logs))(sess)
+	WithLocalBindIP("not an ip")(sess)
+
+	r := logs.findByAttr("option", "WithLocalBindIP")
+	if r == nil {
+		t.Fatal("the rejected option logged nothing to the given logger")
+	}
+	if r.Level != slog.LevelWarn || r.Attrs["code"] != string(CodeConfigOptionRejected) || r.Attrs["category"] != string(CategoryConfig) {
+		t.Errorf("record = %+v, want Warn with code %s and category %s", r, CodeConfigOptionRejected, CategoryConfig)
 	}
 }
