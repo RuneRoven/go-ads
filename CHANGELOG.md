@@ -134,7 +134,8 @@ CX7000) and two TwinCAT 2.
 
 - The v2.3 `Err*` error values (`ErrDisconnected`, `ErrRuntimeNotRunning`,
   `ErrTransportClosed` and the rest): each names the codes that replace it. `errors.Is` with
-  them keeps working until v3.
+  them keeps working until v3. They are now constants, so code that assigns to one or takes
+  its address no longer compiles; `errors.Is` and `==` are unaffected.
 - `Client.AcceptPeerConn`, `NotificationStream`, `StampHeader` and `NotificationSample`. A
   Session adopts peer connections and decodes notifications itself. They go unexported in v3.
 
