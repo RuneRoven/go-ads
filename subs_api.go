@@ -260,6 +260,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 	}
 	results, err := sess.client.Load().sumAddDeviceNotificationFunc(ctx, requests, onItem)
 	if err != nil {
+		// Unreached today (items are reported only on success); keeps every item settled.
 		for _, i := range single {
 			settle(i, SumNotificationResult{Error: ReturnCodeDeviceInvalidAccess})
 		}

@@ -457,6 +457,27 @@ func TestAddSymbolNotifications_BatchRefusal704RetriesOnceAsSingleAdd(t *testing
 	}
 }
 
+// A single retry that loses the connection is not the PLC's verdict: the item is
+// skipped for a later restore, not marked refused.
+func TestAddSymbolNotifications_SingleRetryLostConnectionSkips(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
+		return buildSumAddNotifPayload([]sumNotifResponse{{Error: ReturnCodeDeviceInvalidAccess}})
+	})
+	srv.dropConnAfter(CommandIDAddDeviceNotification, 1)
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	seedContextSymbol(sess, "MAIN.x", 1)
+	cfg := NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerCycle, CycleTime: 10 * time.Millisecond}
+	res, err := sess.AddSymbolNotifications(context.Background(), []NotificationConfig{cfg}, make(chan *Update, 1))
+	if err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	if len(res) != 1 || res[0].Handle != 0 || res[0].Skipped == nil || res[0].Error == ReturnCodeDeviceInvalidAccess {
+		t.Errorf("result = %+v, want skipped (connection lost), not refused", res)
+	}
+}
+
 // A handle the PLC returns together with an error is registered on the PLC
 // all the same; the session deletes it rather than leaving it to stream.
 func TestAddSymbolNotifications_HandleWithErrorIsDeleted(t *testing.T) {

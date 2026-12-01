@@ -1123,6 +1123,7 @@ func sessionCalls(ctx context.Context, want error) map[string]func(s *Session) e
 		"RefreshSymbols":              func(s *Session) error { return s.RefreshSymbols(ctx) },
 		"CheckSymbolVersion":          func(s *Session) error { _, err := s.CheckSymbolVersion(ctx); return err },
 		"RuntimeState":                func(s *Session) error { _, err := s.RuntimeState(ctx); return err },
+		"RouterStatus":                func(s *Session) error { _, err := s.RouterStatus(ctx); return err },
 		"DeleteDeviceNotification":    func(s *Session) error { return s.DeleteDeviceNotification(ctx, 1) },
 		"SumDeleteDeviceNotification": func(s *Session) error { _, err := s.SumDeleteDeviceNotification(ctx, []uint32{1}); return err },
 	}
