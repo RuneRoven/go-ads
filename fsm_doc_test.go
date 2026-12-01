@@ -20,7 +20,7 @@ const (
 func TestFSMTablesMatchDoc(t *testing.T) {
 	want := fsmDocBegin + renderTable("conn", connTable) + renderTable("link", linkTable) +
 		renderTable("subs", subsTable) + fsmDocEnd
-	doc, err := os.ReadFile("IMPLEMENTATION.md")
+	doc, err := os.ReadFile("docs/IMPLEMENTATION.md")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -33,7 +33,7 @@ func TestFSMTablesMatchDoc(t *testing.T) {
 		t.Fatal("IMPLEMENTATION.md has no end fsm tables marker")
 	}
 	if *updateFSMDoc {
-		if err := os.WriteFile("IMPLEMENTATION.md", []byte(before+want+after), 0o600); err != nil { //nolint:gosec // fixed path, test-only rewrite
+		if err := os.WriteFile("docs/IMPLEMENTATION.md", []byte(before+want+after), 0o600); err != nil { //nolint:gosec // fixed path, test-only rewrite
 			t.Fatal(err)
 		}
 		return

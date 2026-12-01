@@ -526,7 +526,7 @@ the session then re-adds every subscription, and logs that the PLC dropped the
 client. The gap is the heartbeat's detection time plus about a
 second. A TwinCAT 2.11 PLC and TwinCAT 3 PLCs held a 10 s stall and sent the
 backlog afterwards. Use a wired link to such a PLC, or poll, if the gap matters.
-See [PROTOCOL.md](PROTOCOL.md#send-stall-on-twincat-ce-210).
+See [PROTOCOL.md](docs/PROTOCOL.md#send-stall-on-twincat-ce-210).
 
 Notification delivery is **non-blocking**: if the receiver's channel is full, the notification is dropped and a warning is logged. This prevents goroutine accumulation and ensures the receive pipeline is never stalled by a slow consumer.
 
@@ -566,7 +566,7 @@ The library actively prevents PLC notification-handle accumulation
    dropped client identity) is treated as cleanup-success.
 
 No user action needed; the strategies fire automatically. Documented
-in detail in [IMPLEMENTATION.md → Notification handle hygiene](IMPLEMENTATION.md#notification-handle-hygiene).
+in detail in [IMPLEMENTATION.md → Notification handle hygiene](docs/IMPLEMENTATION.md#notification-handle-hygiene).
 
 Symbol handles, which reads, writes and subscriptions use, go back to the PLC in sum writes of
 up to 256 when a session closes or the symbol table is replaced. A TwinCAT 2.10 system refuses
@@ -638,7 +638,7 @@ On TwinCAT 3, ServerCycle and ServerOnChange are checked in the PLC's first task
 - Its cycle is the fastest delivery. For 1 ms, the 1 ms task must be the first task: give it the highest priority, then rebuild and download the PLC project. The order is fixed at build time; check `_TaskInfo[1].TaskName`.
 - If that task is disabled, no notification arrives at all, although subscribing succeeds.
 
-ServerCycle2 and ServerOnChange2 are checked in the task that owns the variable and ignore the CycleTime: a 1 ms task delivers every 1 ms even when 100 ms was requested. Beckhoff advises against them "in the default case". Details in [PROTOCOL.md, Transmission Modes](PROTOCOL.md#transmission-modes).
+ServerCycle2 and ServerOnChange2 are checked in the task that owns the variable and ignore the CycleTime: a 1 ms task delivers every 1 ms even when 100 ms was requested. Beckhoff advises against them "in the default case". Details in [PROTOCOL.md, Transmission Modes](docs/PROTOCOL.md#transmission-modes).
 
 Global variables report no owning task. For them, the CycleTime of an in-context mode picks the task whose cycle is exactly that CycleTime. The library logs the chosen task at Info, once per task and connection. When no task has that cycle, or the CycleTime is 0, the subscription uses the standard mode with the requested CycleTime. The library logs a warning whose `taskCycles` lists the cycle times that would select a task. TwinCAT 2 reports no task contexts, so it always uses the standard modes.
 
@@ -848,7 +848,7 @@ packet. Auto-derived NetID from the container IP works because ADS uses the exis
 connection for all communication including notifications.
 
 > **Note:** Tested with TwinCAT 3 via Colima on macOS. More extensive testing across
-> TwinCAT versions and container runtimes is ongoing. See `PROTOCOL.md` for details.
+> TwinCAT versions and container runtimes is ongoing. See `docs/PROTOCOL.md` for details.
 
 ### Integration tests
 

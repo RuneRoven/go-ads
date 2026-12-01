@@ -2,7 +2,7 @@
 
 Library-specific implementation details, fallback strategies, and API reference for the go-ads library. For protocol-level documentation, see [PROTOCOL.md](PROTOCOL.md).
 
-This document is the source-of-truth for architectural detail. godoc comments stay short and point here; this file holds the longer explanation. Historical behavioral specs for the v2.0 → v2.2 redesign live in [`docs/archive/specs/`](docs/archive/specs/) — kept for design-rationale reference, not maintained for v2.2.1+.
+This document is the source-of-truth for architectural detail. godoc comments stay short and point here; this file holds the longer explanation. Historical behavioral specs for the v2.0 → v2.2 redesign live in [`docs/archive/specs/`](archive/specs/) — kept for design-rationale reference, not maintained for v2.2.1+.
 
 ## Table of Contents
 
@@ -71,16 +71,17 @@ Files are grouped by prefix.
 
 | Prefix | Area |
 |---|---|
-| `wire_` | AMS/TCP framing, the raw `Client`, simple and sum commands, transport |
-| `conn_` | conn and link tables, their shell glue, route registration, identify, capabilities |
+| `wire_` | AMS/TCP framing, the raw `Client` and its capabilities, simple and sum commands, transport |
+| `conn_` | conn and link tables, their shell glue, route registration and redial, identify |
 | `session_` | `Session`, options, shell loop, steps, public state, events, callbacks |
 | `subs_` | subscriptions: API, table, ledger, shell glue, task cycles |
 | `notif_` | notification dispatch and the notification manager |
 | `sym_` | symbol cache, discovery, codec, access, browse, online change |
 | `health_` | diagnostics, delivery rate, router memory, runtime state, task monitor, watchdog |
-| `error.go`, `errcodes.go` | sentinels and the error catalog ([ERRORS.md](ERRORS.md)) |
+| `error.go`, `errcodes.go` | sentinels and the error catalog ([ERRORS.md](../ERRORS.md)) |
 | `limits.go` | tunables: router reserve, delivery check, heartbeat and backoff limits |
-| `ctl_alias.go`, `internal/ctl` | the table types and the engine |
+| `log.go` | `logCode`, the default logger and the log gate |
+| `internal/ctl` | the table engine; its types are aliased in `session_shell.go` |
 
 ### Composition
 

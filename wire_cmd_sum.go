@@ -233,7 +233,7 @@ func (c *Client) parseSumReadPlainResponse(resp []byte, requests []SumReadReques
 }
 
 // parseSumReadResponse parses [N × (error, length)][data] of 0xF083 and 0xF084. Beckhoff documents
-// a separate error array for 0xF083; TwinCAT 2 and 3 interleave it (PROTOCOL.md).
+// a separate error array for 0xF083; TwinCAT 2 and 3 interleave it (docs/PROTOCOL.md).
 func (c *Client) parseSumReadResponse(ctx context.Context, resp []byte, n int, requests []SumReadRequest) ([]SumReadResult, error) {
 	if len(resp) < n*8 {
 		return nil, newError(CodeFrameMalformed, "", fmt.Errorf("SumRead answer is %d bytes, want at least %d", len(resp), n*8))

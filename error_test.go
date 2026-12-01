@@ -231,7 +231,7 @@ func sentinelNames() map[error]string {
 
 // Every return code the category table names is one PROTOCOL.md documents.
 func TestReturnCodeCategory_MatchesProtocolDoc(t *testing.T) {
-	doc, err := os.ReadFile("PROTOCOL.md")
+	doc, err := os.ReadFile("docs/PROTOCOL.md")
 	if err != nil {
 		t.Fatalf("read PROTOCOL.md: %v", err)
 	}

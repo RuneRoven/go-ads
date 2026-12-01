@@ -1,6 +1,9 @@
 package ads
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
 
 // Names of the checks Health reports.
 const (
@@ -38,4 +41,104 @@ func (sess *Session) Health() []HealthCheck {
 		}
 	}})
 	return out
+}
+
+// stalledCycles is how many expected intervals a cyclic subscription may stay
+// silent before it counts as stalled.
+const stalledCycles = 10
+
+var monoBase = time.Now()
+
+// monoNow is a monotonic clock reading, immune to wall-clock steps.
+func monoNow() time.Duration { return time.Since(monoBase) }
+
+// stalledHandles returns the live cyclic subscriptions silent beyond
+// stalledCycles of their interval and floor, plus their MaxDelay.
+func (sess *Session) stalledHandles(floor time.Duration) []uint32 {
+	now := monoNow()
+	var stalled []uint32
+	sess.notifications.lock.Lock()
+	defer sess.notifications.lock.Unlock()
+	for h, e := range sess.notifications.activeNotifications {
+		if e.rate == nil {
+			continue
+		}
+		expect := time.Duration(e.rate.expect.Load())
+		if expect <= 0 {
+			continue
+		}
+		limit := max(stalledCycles*expect, floor) + time.Duration(e.rate.maxDelay.Load())
+		if now-time.Duration(e.rate.lastArrival.Load()) > limit {
+			stalled = append(stalled, h)
+		}
+	}
+	return stalled
+}
+
+// diagnostics runs the checks that only log: delivery rate, router memory and
+// the opt-in task monitor. It never recovers anything, so it needs no heartbeat.
+type diagnostics struct {
+	gen    uint64
+	rates  map[*symbolRate]uint64
+	router routerWatch
+	tasks  map[int]taskStat
+}
+
+// startDiagnostics starts the diagnostics goroutine once per session.
+func (sh *shell) startDiagnostics() {
+	sh.sess.diagOnce.Do(func() { sh.spawn(sh.sess.runDiagnostics) })
+}
+
+func (sess *Session) runDiagnostics() {
+	rate := time.NewTicker(deliveryCheckWindow)
+	defer rate.Stop()
+	router := time.NewTicker(routerWatchEvery)
+	defer router.Stop()
+	var taskC <-chan time.Time
+	if sess.taskMonitorInterval > 0 {
+		t := time.NewTicker(sess.taskMonitorInterval)
+		defer t.Stop()
+		taskC = t.C
+	}
+	var d diagnostics
+	for {
+		select {
+		case <-sess.lifecycle.closedCh:
+			return
+		case <-rate.C:
+			if d.ready(sess) && sess.subscribed() && !sess.subscribeInProgress() {
+				d.rates = sess.checkDeliveryRates(d.rates, deliveryCheckWindow)
+			}
+		case <-router.C:
+			if d.ready(sess) && sess.subscribed() {
+				sess.watchRouter(sess.currentLifecycleCtx(), &d.router)
+			}
+		case <-taskC:
+			if d.ready(sess) {
+				d.tasks = sess.checkTasks(d.tasks)
+			}
+		}
+	}
+}
+
+// ready reports whether a check can reach the PLC now. A new connection resets
+// the rate and task counts, which are per handle and per runtime.
+func (d *diagnostics) ready(sess *Session) bool {
+	if sess.lifecycle.state.load() != SessionStateConnected {
+		return false
+	}
+	if c := sess.client.Load(); c == nil || (c.ctx != nil && c.ctx.Err() != nil) {
+		return false
+	}
+	if gen := sess.connectedGen(); gen != d.gen {
+		d.gen, d.rates, d.tasks = gen, nil, nil
+	}
+	return true
+}
+
+// subscribed reports whether any notification is live.
+func (sess *Session) subscribed() bool {
+	sess.notifications.lock.Lock()
+	defer sess.notifications.lock.Unlock()
+	return len(sess.notifications.activeNotifications) > 0
 }
