@@ -8,8 +8,8 @@ automated versioning and changelog generation.
 
 ## v2.4.0 (unreleased): on-demand datatypes, batched access, and notifications that survive overload
 
-A **minor** release. New API: `WithTaskMonitor`, `ReasonOnlineChange`, and the error
-codes (`Code*`, `ERRORS.md`).
+A **minor** release. New API: `WithTaskMonitor`, `ReasonOnlineChange`, `Session.Health`,
+`Session.RouterStatus`, and the error codes (`Code*`, `ERRORS.md`).
 Everything else is behaviour. Each item was tested on four lab PLCs: two TwinCAT 3 (CX8190,
 CX7000) and two TwinCAT 2.
 
@@ -215,6 +215,9 @@ CX7000) and two TwinCAT 2.
   event. One code names one situation; facts such as the symbol or command are attributes.
 - Log records carry the caller's context where one exists, so a context-aware `slog.Handler`
   (trace IDs) sees the call that caused them.
+- `Health()` reports the link, the runtime state, whether subscriptions deliver, and the router's
+  last memory reading (Ok, Low below a quarter free, Critical below the subscribe reserve). It never
+  blocks on the PLC. `RouterStatus(ctx)` reads the router's size and free memory on demand.
 - `WithOnEvent` registers a callback for session events (`EventKind`): reconnects,
   lost and restored subscriptions, runtime state, reloads. `StaleInfo` gains a `Code` next to
   its `Reason`.

@@ -37,6 +37,50 @@ func (c *Client) routerMemory(ctx context.Context) (uint32, uint32, error) {
 	return binary.LittleEndian.Uint32(data), binary.LittleEndian.Uint32(data[4:]), nil
 }
 
+// RouterStatus is one reading of the PLC's AMS router memory, in bytes.
+type RouterStatus struct {
+	Size uint32
+	Free uint32
+	At   time.Time
+}
+
+// level is how Health names a reading: Critical below the subscribe reserve,
+// Low below a quarter free, Unknown before the first one.
+func (r RouterStatus) level() string {
+	switch {
+	case r.Size == 0:
+		return "Unknown"
+	case int64(r.Free) < routerReserve(r.Size):
+		return "Critical"
+	case r.Free < r.Size/routerLowDiv:
+		return "Low"
+	default:
+		return "Ok"
+	}
+}
+
+// RouterStatus reads the PLC router's size and free memory now. Subscriptions
+// cost router memory; on TwinCAT 2 a full router stopped the whole runtime.
+func (sess *Session) RouterStatus(ctx context.Context) (RouterStatus, error) {
+	if err := sess.requireClient(); err != nil {
+		return RouterStatus{}, err
+	}
+	size, free, err := sess.client.Load().routerMemory(ctx)
+	if err != nil || size == 0 {
+		return RouterStatus{}, newError(CodeRouterMemoryUnreadable, "RouterStatus", err)
+	}
+	st := RouterStatus{Size: size, Free: free, At: time.Now()}
+	sess.noteRouter(st)
+	return st, nil
+}
+
+// noteRouter keeps a reading for Health; the shell owns it.
+func (sess *Session) noteRouter(st RouterStatus) {
+	if sh := sess.sh.Load(); sh != nil {
+		sh.postAsync(shellMsg{do: func(sh *shell) { sh.router = st }})
+	}
+}
+
 // routerMemoryAnswered reads the router, retrying once on no answer (one lost answer is not an
 // overloaded PLC). unanswered is true only when neither read was answered.
 func (c *Client) routerMemoryAnswered(ctx context.Context) (uint32, uint32, bool, error) {
@@ -96,6 +140,7 @@ func (sess *Session) routerBudget(ctx context.Context, reqs []SumNotificationReq
 		logCode(ctx, sess.logger, sess.gate.once(0, "routerUnreadable", slog.LevelWarn), CodeRouterMemoryUnreadable, err)
 		return len(reqs), nil
 	}
+	sess.noteRouter(RouterStatus{Size: maxMem, Free: avail, At: time.Now()})
 	reserve := routerReserve(maxMem)
 	budget := int64(avail) - reserve
 	var need int64
@@ -144,6 +189,7 @@ func (sess *Session) watchRouter(ctx context.Context, w *routerWatch) {
 	if err != nil || maxMem == 0 {
 		return
 	}
+	sess.noteRouter(RouterStatus{Size: maxMem, Free: avail, At: time.Now()})
 	w.free = append(w.free, avail)
 	if keep := int(time.Minute / routerWatchEvery); len(w.free) > keep {
 		w.free = w.free[len(w.free)-keep:]

@@ -51,6 +51,7 @@ type shell struct {
 	countKick     chan struct{}  // the online-change counter moved
 	// reconnectLog sets the level of the failed reconnect attempts of one outage.
 	reconnectLog persistLog
+	router       RouterStatus // the last router reading; zero Size: none yet
 }
 
 // shellMsg is one event for the shell; ack, when set, is closed once it ran.
