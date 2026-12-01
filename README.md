@@ -902,9 +902,9 @@ CI runs on pull requests to `main` with 4 parallel jobs: lint, test (with covera
 
 ## TODO
 
-- **Enum string resolution**: Add an option to return enum constant names (e.g. `"RUNNING"`) instead of numeric values (e.g. `"2"`). Requires parsing enum constant values from the datatype table's extra data. Only possible for TC3 non-strict enums; TC3 strict enums and TC2 do not expose constant names in the datatype table.
-- **TCP-based route registration**: Investigate whether AMS routes can be created via ADS system service commands over the existing TCP connection (AMS port 10000) instead of the UDP protocol (port 48899). This would eliminate the UDP 48899 firewall requirement and simplify deployment in locked-down networks. The Beckhoff `TcAmsRemoteMgr` service handles UDP route requests — a TCP equivalent may exist via the ADS system service but is unconfirmed.
-- **In-process AMS router subpackage (`router/`)**: Embeddable Go AMS router that lets a single process host multiple `Session`s targeting the same PLC, and that doubles as a standalone daemon (`cmd/ads-router/`) front-end for multi-process deployments. Bypasses the TwinCAT 1-TCP-per-source-IP constraint (see §Limitations) without requiring Beckhoff's .NET `Beckhoff.TwinCAT.Ads.TcpRouter`. Lib internals already prepped: `AMSHeader` / `ParseAMSHeader` / `EncodeAMSHeader` wire codec exported, `NotificationHandler` callback type exported, `WithSkipRouteRegistration` option for router-fronted Sessions, `WithLocalBindIP` for multi-NIC host setups. Passthrough mode planned for v2.3.0 (no notification coalescing — each client gets its own PLC handle, matching Beckhoff's official TcpRouter behavior).
+- **Enum names**: an option to return an enum's constant name (`"RUNNING"`) instead of its number (`"2"`).
+- **TCP-based route registration**: register the AMS route over the TCP connection (system service, AMS port 10000) instead of UDP 48899, so locked-down networks need one port less. Unconfirmed: in a lab test port 10000 did not answer a client without a route, which suggests a route is needed to add one.
+- **In-process AMS router (`router/`)**: an embeddable router so one process can host several `Session`s to the same PLC, past the one-TCP-connection-per-source-IP limit (see §Limitations), and run as a daemon for several processes. Not scheduled. The wire codec (`AMSHeader`, `ParseAMSHeader`, `EncodeAMSHeader`), `NotificationHandler`, `WithSkipRouteRegistration` and `WithLocalBindIP` are exported for it.
 
 ## License
 
