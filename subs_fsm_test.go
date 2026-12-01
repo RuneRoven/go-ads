@@ -1377,3 +1377,33 @@ func TestSubs_RestoreDuringReleaseDeletesEachOnce(t *testing.T) {
 		t.Errorf("the late answer left %d handles releasing", len(r.m.releasing))
 	}
 }
+
+// A PLC that drops every restore at once is flapping: the backoff grows to the ceiling, but
+// the table must keep re-adding at that pace, never stop for good.
+func TestRecovery_FlappingKeepsRetryingAtTheCeiling(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	maxGap := int(r.m.opts.ceiling/r.m.opts.cycle) + r.m.opts.baseTicks + 2
+	last, gaps, ticks := r.addsOf("MAIN.a"), 0, 0
+	for gaps < 2*flappingAfter+2 {
+		beatAt, beat := r.m.timers[subsTimerBeat]
+		backAt, back := r.m.timers[subsTimerBackoff]
+		switch {
+		case back && (!beat || backAt.Before(beatAt)):
+			r.backoff()
+		case beat:
+			r.tick(beatSnapshot{Beats: 1}) // the beat never moves again
+			ticks++
+		default:
+			t.Fatalf("in %v after %d re-adds no timer is armed: recovery stopped for good", r.s, gaps)
+		}
+		if n := r.addsOf("MAIN.a"); n > last {
+			last, gaps, ticks = n, gaps+1, 0
+		}
+		if ticks > maxGap {
+			t.Fatalf("no re-add for %d ticks after %d re-adds (ceiling %v): recovery stopped",
+				ticks, gaps, r.m.opts.ceiling)
+		}
+	}
+}
