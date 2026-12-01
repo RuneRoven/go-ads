@@ -2,6 +2,7 @@ package ads
 
 import (
 	"context"
+	"encoding/binary"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -55,5 +56,46 @@ func TestAddSymbolNotifications_BatchRefusal704RetriesOnceAsSingleAdd(t *testing
 				t.Errorf("result = %+v, want handle %#x error %v", res, tc.wantHandle, tc.wantErr)
 			}
 		})
+	}
+}
+
+// A handle the PLC returns together with an error is registered on the PLC
+// all the same; the session deletes it rather than leaving it to stream.
+func TestAddSymbolNotifications_HandleWithErrorIsDeleted(t *testing.T) {
+	srv := startScriptableServer(t)
+	defer srv.stop()
+	const stray = 0x3003
+	srv.onWriteRead(GroupSumupAddDeviceNotification, func(_ []byte) []byte {
+		return buildSumAddNotifPayload([]sumNotifResponse{{Error: ReturnCodeDeviceInvalidData, Handle: stray}})
+	})
+	deleted := make(chan uint32, 8)
+	srv.onWriteRead(GroupSumupDeleteDeviceNotification, func(req []byte) []byte {
+		for i := 0; i+4 <= len(req); i += 4 {
+			deleted <- binary.LittleEndian.Uint32(req[i:])
+		}
+		return buildSumDeleteNotifPayload(make([]ReturnCode, len(req)/4))
+	})
+	srv.onDeleteDeviceNotification(func(h uint32) ReturnCode {
+		deleted <- h
+		return ReturnCodeNoErrors
+	})
+	sess, _ := newWiredTestSession(t, srv, WithoutNotificationHeartbeat())
+	seedContextSymbol(sess, "MAIN.x", 0)
+
+	ch := make(chan *Update, 1)
+	cfg := NotificationConfig{SymbolName: "MAIN.x", TransmissionMode: TransModeServerCycle, CycleTime: 10 * time.Millisecond}
+	if _, err := sess.AddSymbolNotifications(context.Background(), []NotificationConfig{cfg}, ch); err != nil {
+		t.Fatalf("AddSymbolNotifications: %v", err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case h := <-deleted:
+			if h == stray {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("handle %#x returned with an error was never deleted", stray)
+		}
 	}
 }

@@ -155,6 +155,9 @@ func (m *subsLedger) item(it subsItem) []action {
 	if it.Err == nil {
 		return m.bind(it.Key, r, it.Handle)
 	}
+	if it.Handle != 0 {
+		m.reclaim(subsItem{Handle: it.Handle}, false) // the PLC holds it despite the error
+	}
 	if r == nil {
 		return nil
 	}

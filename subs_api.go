@@ -231,7 +231,7 @@ func (sess *Session) addOnPLC(ctx context.Context, configs []NotificationConfig,
 			}
 			sess.logger.Debug("error adding notification in batch", "symbol", p.cfg.SymbolName, "error", r.Error)
 			refused.add(level, p.cfg.SymbolName, r.Error)
-			post(p.key, 0, r.Error, resolvedItem{})
+			post(p.key, r.Handle, r.Error, resolvedItem{}) // a handle with an error is deleted
 		case r.Handle == 0:
 			logCode(ctx, sess.logger, slog.LevelError, CodeNotifZeroHandle, nil, "symbol", p.cfg.SymbolName)
 			post(p.key, 0, newError(CodeNotifZeroHandle, "", fmt.Errorf("symbol %q", p.cfg.SymbolName)), resolvedItem{})
