@@ -72,6 +72,7 @@ const (
 	CodeRuntimeTaskLoadHigh           Code = "ads.runtime.task_load_high"
 	CodeRuntimeTaskStatsUnsupported   Code = "ads.runtime.task_stats_unsupported"
 	CodeRuntimeTaskStatsFailed        Code = "ads.runtime.task_stats_failed"
+	CodeRuntimeRestartUnseen          Code = "ads.runtime.restart_unseen"
 	CodeNotifHeartbeatSilent          Code = "ads.notif.heartbeat_silent"
 	CodeNotifDroppedAfterRestore      Code = "ads.notif.dropped_after_restore"
 	CodeNotifHeartbeatObserveOnly     Code = "ads.notif.heartbeat_observe_only"
@@ -268,6 +269,7 @@ var catalog = map[Code]codeDef{
 	CodeRuntimeTaskOverrun:              {category: CategoryPLC, doc: "a PLC task overran its cycle", hint: "the task did not finish within its cycle; on the PLC's first task this also delays notifications"},
 	CodeRuntimeTaskLoadHigh:             {category: CategoryPLC, doc: "a PLC task uses most of its cycle"},
 	CodeRuntimeTaskStatsUnsupported:     {category: CategoryPLC, sentinels: []error{errTaskStatsUnsupported}, doc: "no task statistics exposed"},
+	CodeRuntimeRestartUnseen:            {category: CategoryPLC, doc: "the PLC runtime restarted between two state polls: the first task's cycle counter went back; symbol handles are resolved again", hint: "a restart hands out handle numbers again, so an old handle can read another variable"},
 	CodeRuntimeTaskStatsFailed:          {category: CategoryTransient, doc: "task statistics could not be read"},
 	CodeNotifHeartbeatSilent:            {category: CategoryTransient, doc: "no notification heartbeat within the allowed window; re-subscribing"},
 	CodeNotifDroppedAfterRestore:        {category: CategoryPLC, doc: "the PLC dropped the subscriptions again soon after they were restored"},

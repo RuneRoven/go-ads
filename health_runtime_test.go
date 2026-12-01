@@ -222,3 +222,38 @@ func TestRuntime_ObservedStateCountsLikeAnAnswer(t *testing.T) {
 		t.Error("Start in a known state did not read")
 	}
 }
+
+// A task cycle counter that runs backwards between two RUN answers means the
+// runtime restarted between the polls; a 32-bit wrap and a new connection do not.
+func TestRuntime_CycleCounterBackwardsIsARestart(t *testing.T) {
+	cases := []struct {
+		name     string
+		gens     []uint64
+		counters []uint32
+		want     bool
+	}{
+		{name: "counter runs on", gens: []uint64{1, 1}, counters: []uint32{1000, 2000}},
+		{name: "counter went back", gens: []uint64{1, 1}, counters: []uint32{100_000, 50}, want: true},
+		{name: "counter wrapped", gens: []uint64{1, 1}, counters: []uint32{0xFFFF_FFF0, 10}},
+		{name: "new connection", gens: []uint64{1, 2}, counters: []uint32{100_000, 50}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRtRig(t)
+			var got bool
+			for i, g := range tc.gens {
+				if g != r.c.gen {
+					r.step(rtEvent{Kind: rtKindStart, Gen: g})
+				}
+				if i > 0 {
+					r.poll()
+				}
+				acts := r.step(rtEvent{Kind: rtKindAnswered, Gen: g, State: ADSStateRun, Cycles: tc.counters[i], HaveCycles: true})
+				got = got || hasAction[actRuntimeRestarted](acts)
+			}
+			if got != tc.want {
+				t.Errorf("restart reported = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

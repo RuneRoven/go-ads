@@ -80,6 +80,7 @@ Generated from `errcodes.go`; do not edit. Every error the library returns is an
 | `ads.read.sum_response_invalid` | bug | sum response lengths inconsistent |  |  |
 | `ads.runtime.cpu_near_limit` | plc | PLC real-time CPU load is near its configured limit |  |  |
 | `ads.runtime.not_running` | plc | PLC runtime not in RUN (CONFIG/STOP); waiting for it | in CONFIG the runtime port does not exist, so those calls cannot succeed | `ErrRuntimeNotRunning` |
+| `ads.runtime.restart_unseen` | plc | the PLC runtime restarted between two state polls: the first task's cycle counter went back; symbol handles are resolved again | a restart hands out handle numbers again, so an old handle can read another variable |  |
 | `ads.runtime.state_changed` | event | the PLC runtime state changed |  |  |
 | `ads.runtime.state_unavailable` | plc | system service gives no runtime state |  |  |
 | `ads.runtime.task_load_high` | plc | a PLC task uses most of its cycle |  |  |

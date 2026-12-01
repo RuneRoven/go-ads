@@ -62,6 +62,9 @@ type rtEvent struct {
 	Kind  int
 	Gen   uint64
 	State ADSState // for rtKindAnswered and rtKindObserved
+	// Cycles is the first task's cycle counter, read with a RUN answer.
+	Cycles     uint32
+	HaveCycles bool
 }
 
 // Control values of the runtime check, for the tables to test.
@@ -82,6 +85,9 @@ type runtimeCheck struct {
 	inFlight bool     // a read was asked for and its result not yet taken
 	refusals int      // refused reads in a row
 	last     ADSState // the last state the PLC answered, Invalid before any
+	// cycles is the first task's counter at the last RUN answer on this connection.
+	cycles     uint32
+	haveCycles bool
 }
 
 func newRuntimeCheck(interval time.Duration) *runtimeCheck {
@@ -112,7 +118,7 @@ func (c *runtimeCheck) handle(now time.Time, ev rtEvent) []action {
 	}
 	switch ev.Kind {
 	case rtKindStart:
-		c.gen, c.inFlight = ev.Gen, false
+		c.gen, c.inFlight, c.haveCycles = ev.Gen, false, false
 		return c.read()
 	case rtKindPoll, rtKindTTL:
 		return c.timerFired(now, ev.Kind)
@@ -156,7 +162,8 @@ func (c *runtimeCheck) result(now time.Time, ev rtEvent) []action {
 	switch ev.Kind {
 	case rtKindAnswered:
 		c.refusals = 0
-		return append(c.rearmPoll(now), c.observe(now, ev.State)...)
+		out := append(c.rearmPoll(now), c.restartedUnseen(ev)...)
+		return append(out, c.observe(now, ev.State)...)
 	case rtKindRefused:
 		c.refusals++
 		if c.refusals >= rtRefusalsToOff {
@@ -169,6 +176,20 @@ func (c *runtimeCheck) result(now time.Time, ev rtEvent) []action {
 	default:
 		return c.rearmPoll(now)
 	}
+}
+
+// restartedUnseen reports a restart between two RUN answers: the first task's
+// cycle counter ran backwards, beyond what a 32-bit wrap explains.
+func (c *runtimeCheck) restartedUnseen(ev rtEvent) []action {
+	prev, had := c.cycles, c.haveCycles && c.last == ADSStateRun
+	c.cycles, c.haveCycles = ev.Cycles, ev.HaveCycles && ev.State == ADSStateRun
+	if !had || !c.haveCycles || ev.Cycles >= prev {
+		return nil
+	}
+	if prev > 0xF000_0000 && ev.Cycles < 0x1000_0000 {
+		return nil // wrapped
+	}
+	return []action{actRuntimeRestarted{Before: prev, After: ev.Cycles}}
 }
 
 // observe takes a state the PLC answered, by the poll or by a read elsewhere:
@@ -226,12 +247,16 @@ type actRuntimeChanged struct{ From, To ADSState }
 // runtime that left or entered RUN invalidated them.
 type actZeroSymbolHandles struct{}
 
+// actRuntimeRestarted reports a restart no state poll saw: handles are stale.
+type actRuntimeRestarted struct{ Before, After uint32 }
+
 // actRuntimeOff reports that the device has no system service.
 type actRuntimeOff struct{ Refusals int }
 
 func (actReadState) isAction()         {}
 func (actRuntimeChanged) isAction()    {}
 func (actZeroSymbolHandles) isAction() {}
+func (actRuntimeRestarted) isAction()  {}
 func (actRuntimeOff) isAction()        {}
 
 // rtStateFor sorts an answered state: only CONFIG and RECONFIG are known not to

@@ -28,6 +28,8 @@ type plcTasks struct {
 	// count is the task table's upper bound once read; counted says it was.
 	count   int
 	counted bool
+	// noCounter: the first task's cycle counter could not be read on this connection.
+	noCounter bool
 }
 
 // notifRequest is the part of a subscription the task checks look at.

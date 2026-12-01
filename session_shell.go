@@ -263,6 +263,12 @@ func (sh *shell) runRuntime(a action) {
 		zeroOldSymbolHandles(sess.cache.symbols)
 		sess.cache.lock.Unlock()
 		sess.forgetOnlineChangeWatch()
+	case actRuntimeRestarted:
+		logCode(sess.lifecycle.ctx, sess.logger, slog.LevelWarn, CodeRuntimeRestartUnseen, nil, "cyclesBefore", a.Before, "cyclesNow", a.After)
+		sess.cache.lock.Lock()
+		zeroOldSymbolHandles(sess.cache.symbols)
+		sess.cache.lock.Unlock()
+		sess.forgetOnlineChangeWatch()
 	case actRuntimeOff:
 		logCode(sess.lifecycle.ctx, sess.logger, slog.LevelInfo, CodeRuntimeStateUnavailable, nil, "port", uint32(PortSystemService), "attempts", a.Refusals)
 	case actLogUnexpected:
@@ -323,10 +329,15 @@ func (sh *shell) pollState(gen uint64) {
 	// Quietly: on a device with no system service every poll fails.
 	c.beginHandshake()
 	state, err := c.ReadStateOnPort(ctx, PortSystemService)
+	var cycles uint32
+	var haveCycles bool
+	if err == nil && state.ADSState == ADSStateRun {
+		cycles, haveCycles = sess.firstTaskCycles(ctx, c)
+	}
 	c.endHandshake()
 	switch {
 	case err == nil:
-		sh.postWait(shellMsg{rt: &rtEvent{Kind: rtKindAnswered, Gen: gen, State: state.ADSState}})
+		sh.postWait(shellMsg{rt: &rtEvent{Kind: rtKindAnswered, Gen: gen, State: state.ADSState, Cycles: cycles, HaveCycles: haveCycles}})
 		if state.ADSState == ADSStateRun {
 			sh.postAsync(shellMsg{do: (*shell).watchCounter})
 		}

@@ -119,6 +119,36 @@ func (sess *Session) readTaskStats(ctx context.Context) ([]taskStat, error) {
 	return stats, nil
 }
 
+// firstTaskCycles reads the first task's cycle counter, which restarts with the
+// runtime. TwinCAT 2 has no task table; its first task is on the runtime port + 1.
+func (sess *Session) firstTaskCycles(ctx context.Context, c *Client) (uint32, bool) {
+	sess.plcTasksMu.Lock()
+	sess.plcTasksFor(c)
+	if sess.plcTasks.noCounter {
+		sess.plcTasksMu.Unlock()
+		return 0, false
+	}
+	t, err := sess.taskAt(ctx, c, 1)
+	sess.plcTasksMu.Unlock()
+	if err != nil {
+		return 0, false
+	}
+	port := t.port
+	if !t.exists || port == 0 {
+		port = c.target.Port + 1
+	}
+	b, err := c.readOnPort(ctx, port, taskCountersGroup, taskCountersOffset, 16)
+	if err != nil || len(b) < 4 {
+		if isDeviceAnswer(err) {
+			sess.plcTasksMu.Lock()
+			sess.plcTasks.noCounter = sess.plcTasks.client == c
+			sess.plcTasksMu.Unlock()
+		}
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(b), true
+}
+
 // twinCAT2Tasks finds TwinCAT 2 tasks (no task table) on the runtime's port + 1, + 2, ...
 // Cycle times are unknown there; loadSince measures them.
 func twinCAT2Tasks(ctx context.Context, c *Client) []taskStat {
