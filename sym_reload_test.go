@@ -499,10 +499,12 @@ func TestReloadOnDemand_TimeoutIsNotAGoneSymbol(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		silent   bool
+		busy     bool
 		wantGone int
 	}{
 		{name: "PLC does not answer", silent: true, wantGone: 0},
 		{name: "PLC answers not found", silent: false, wantGone: len(names)},
+		{name: "PLC answers busy", silent: false, busy: true, wantGone: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := startScriptableServer(t)
@@ -510,8 +512,12 @@ func TestReloadOnDemand_TimeoutIsNotAGoneSymbol(t *testing.T) {
 			if tc.silent {
 				srv.delayBefore(CommandIDReadWrite, uint32(GroupSymbolInfoByNameEx), time.Hour)
 			} else {
+				rc := ReturnCodeDeviceSymbolNoFound
+				if tc.busy {
+					rc = ReturnCodeDeviceBusy
+				}
 				srv.onWriteReadCode(GroupSymbolInfoByNameEx, func([]byte) (ReturnCode, []byte) {
-					return ReturnCodeDeviceSymbolNoFound, nil
+					return rc, nil
 				})
 			}
 			logs := &testLogHandler{}

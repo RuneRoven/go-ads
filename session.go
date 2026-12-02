@@ -1589,11 +1589,11 @@ func (sess *Session) reloadOnDemand(ctx context.Context) error {
 			continue
 		}
 		var rc ReturnCode
-		if !errors.As(err, &rc) {
-			// No PLC answer proves nothing is gone, and each further lookup would wait out
-			// its own timeout; the rest resolve on demand.
-			sess.logger.Debug("symbol lookup after reconnect unanswered; rest left to on-demand", "symbol", name, "error", err)
-			return nil
+		if !errors.As(err, &rc) || rc != ReturnCodeDeviceSymbolNoFound {
+			// Only "not found" proves a symbol gone; a busy or silent PLC proves nothing,
+			// and each further lookup would wait on it. The rest resolve on demand.
+			sess.logger.Debug("symbol lookup after reconnect inconclusive; rest left to on-demand", "symbol", name, "error", err)
+			return nil //nolint:nilerr // inconclusive, not a failure: the reconnect goes on
 		}
 		if !sess.lifecycle.strictReconnect {
 			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "symbol", name)
