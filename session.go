@@ -1591,6 +1591,13 @@ func (sess *Session) reloadOnDemand(ctx context.Context) error {
 		if err == nil {
 			continue
 		}
+		var rc ReturnCode
+		if !errors.As(err, &rc) {
+			// No PLC answer proves nothing is gone, and each further lookup would wait out
+			// its own timeout; the rest resolve on demand.
+			sess.logger.Debug("symbol lookup after reconnect unanswered; rest left to on-demand", "symbol", name, "error", err)
+			return nil
+		}
 		if !sess.lifecycle.strictReconnect {
 			logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolGoneAfterReconnect, err, "symbol", name)
 			continue

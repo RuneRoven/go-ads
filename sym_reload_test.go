@@ -488,3 +488,50 @@ func TestReload_WhileSubscribeInFlight(t *testing.T) {
 		sess.Close()
 	})
 }
+
+// A lookup the PLC does not answer is no proof a symbol is gone: reloadOnDemand
+// stops there and leaves the rest for on-demand resolution, without a timeout
+// per remaining symbol. A PLC answer of "not found" still counts as gone.
+func TestReloadOnDemand_TimeoutIsNotAGoneSymbol(t *testing.T) {
+	names := []string{"MAIN.a", "MAIN.b", "MAIN.c", "MAIN.d"}
+	for _, tc := range []struct {
+		name     string
+		silent   bool
+		wantGone int
+	}{
+		{name: "PLC does not answer", silent: true, wantGone: 0},
+		{name: "PLC answers not found", silent: false, wantGone: len(names)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			if tc.silent {
+				srv.delayBefore(CommandIDReadWrite, uint32(GroupSymbolInfoByNameEx), time.Hour)
+			} else {
+				srv.onWriteReadCode(GroupSymbolInfoByNameEx, func([]byte) (ReturnCode, []byte) {
+					return ReturnCodeDeviceSymbolNoFound, nil
+				})
+			}
+			logs := &testLogHandler{}
+			sess, _ := newWiredTestSession(t, srv, WithLogger(slog.New(logs)), WithRequestTimeout(100*time.Millisecond))
+			sess.batchHandlesDisabled = true
+			for _, n := range names {
+				sess.cache.onDemandSymbols[symbolKey(n)] = true
+			}
+			start := time.Now()
+			if err := sess.reloadOnDemand(context.Background()); err != nil {
+				t.Fatalf("reloadOnDemand: %v", err)
+			}
+			if got := logs.countByAttr("code", string(CodeSymbolGoneAfterReconnect)); got != tc.wantGone {
+				t.Errorf("%d symbols reported gone, want %d", got, tc.wantGone)
+			}
+			// One unanswered lookup is enough to know; not one timeout per symbol.
+			if took := time.Since(start); took > 250*time.Millisecond {
+				t.Errorf("reload took %v, want one 100ms timeout, not one per symbol", took)
+			}
+			if len(sess.cache.onDemandSymbols) != len(names) {
+				t.Errorf("on-demand names = %d, want all %d kept for a later pass", len(sess.cache.onDemandSymbols), len(names))
+			}
+		})
+	}
+}

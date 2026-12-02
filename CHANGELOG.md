@@ -125,6 +125,11 @@ CX7000) and two TwinCAT 2.
   refusal that stands counts against the symbol like any other: after three attempts the
   subscription goes dormant instead of being retried every minute.
 
+- After a reconnect, a symbol lookup the PLC does not answer no longer reports the symbol as
+  missing (`ads.symbol.gone_after_reconnect`, a config Warn), and no longer waits out a timeout
+  for every remaining symbol: the rest resolve on demand. Only a PLC answer of "not found"
+  counts as gone.
+
 - The runtime-state poll also reads the first task's cycle counter while the PLC is in RUN (one
   small read per poll). A counter that went back means the runtime restarted between two polls;
   the session then resolves every symbol handle again (`ads.runtime.restart_unseen`), since a
