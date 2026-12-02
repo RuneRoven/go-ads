@@ -219,7 +219,6 @@ func routeResponseIsOurs(data []byte, invokeID uint32) bool {
 // buildRoutePacket constructs a UDP route registration packet. invokeID should be
 // random (crypto/rand): the response must echo it.
 func buildRoutePacket(localNetID [6]byte, routeName string, computerName string, username string, password string, invokeID uint32) []byte {
-	// Build tags
 	tags := [][]byte{
 		buildTag(tagNetID, localNetID[:]),
 		buildTag(tagPassword, appendNull([]byte(password))),
@@ -255,7 +254,6 @@ func buildTag(tagID uint16, data []byte) []byte {
 	return tag
 }
 
-// appendNull appends a null terminator to a byte slice.
 func appendNull(data []byte) []byte {
 	return append(data, 0)
 }
@@ -341,7 +339,6 @@ func (r *routeManager) mayRegister() bool {
 	return !r.registered.Load()
 }
 
-// markRegistered records that this session has registered its route.
 func (r *routeManager) markRegistered() {
 	r.registered.Store(true)
 }

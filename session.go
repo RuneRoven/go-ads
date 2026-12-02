@@ -809,7 +809,6 @@ type firstProbe struct {
 	probeErr            error
 }
 
-// firstRouteProbe is the first probe on a connection.
 func (sess *Session) firstRouteProbe(ctx context.Context) (firstProbe, error) {
 	if sess.route.forceRouteRegistration {
 		sess.logger.Debug("registering route (force mode)")
@@ -1538,11 +1537,9 @@ func (sess *Session) reloadSymbols(ctx context.Context) error {
 
 	switch {
 	case fullyLoaded:
-		// Full discovery was done — redo it
 		return sess.loadSymbols(ctx)
 
 	case listLoaded || dtLoaded:
-		// Partial discovery — re-download what was loaded
 		if listLoaded {
 			if err := sess.LoadSymbolList(ctx, SlowDiscoveryConfig{}); err != nil {
 				return coded(CodeSymbolLoadFailed, "reloadSymbols", err)
@@ -1735,7 +1732,6 @@ func (sess *Session) tryPeerFallback(ctx context.Context) (bool, error) {
 	return false, nil
 }
 
-// peerListenPortOrDefault is the port the peer listener uses.
 func (sess *Session) peerListenPortOrDefault() int {
 	if sess.peerListenPort != 0 {
 		return sess.peerListenPort
@@ -1944,7 +1940,6 @@ func (sess *Session) releaseRetiredNow(c *Client, retired []retiredHandle) {
 // loadSymbols loads symbol table and datatypes from the PLC, and saves the symbol version.
 func (sess *Session) loadSymbols(ctx context.Context) error {
 	c := sess.client.Load()
-	// Read and store symbol version
 	version, err := c.GetSymbolVersion(ctx)
 	if err != nil {
 		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err)

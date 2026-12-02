@@ -158,7 +158,7 @@ func (c *Client) sumReadWithFallback(ctx context.Context, requests []SumReadRequ
 		return c.sumReadExec(ctx, Group(cmd), uint32(n), readLen, writeData, requests)
 	}
 
-	// First call: probe starting with Ex2, then Ex
+	// First call: probe 0xF080, then 0xF084, then 0xF083
 	return c.sumReadProbe(ctx, uint32(n), readLen, writeData, requests)
 }
 
@@ -600,7 +600,6 @@ func (c *Client) sumAddNotificationFallback(ctx context.Context, requests []SumN
 	}
 	started := inFlight(len(requests), fallbackWindow, func(i int) bool {
 		req := requests[i]
-		// Downgrade v2 modes for older PLCs that don't support them
 		transMode := downgradeTransMode(req.TransmissionMode)
 		if transMode != req.TransmissionMode {
 			logCode(ctx, c.logger, slog.LevelInfo, CodeCapabilityTransModeDowngraded, nil, "from", req.TransmissionMode.String(),

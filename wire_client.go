@@ -245,7 +245,6 @@ func Dial(
 	return c, nil
 }
 
-// clientConfig is what a new Client is made with.
 type clientConfig struct {
 	ip             string
 	port           int
@@ -600,7 +599,6 @@ func (c *Client) closing() bool {
 	}
 }
 
-// isNotificationFrame reports whether an AMS frame carries a DeviceNotification.
 func isNotificationFrame(data []byte) bool {
 	return len(data) >= 32 && CommandID(binary.LittleEndian.Uint16(data[16:18])) == CommandIDDeviceNotification
 }

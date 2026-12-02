@@ -557,10 +557,9 @@ func (data *SymbolUploadDataType) addOffsetDepth(ctx context.Context, parent *sy
 			// Left at ADSTVoid, a member resolved by guess instead: BOOL became
 			// BYTE on TC3, SINT on TC2. Composites still report ADSTBigType.
 			BaseType: ADSDataType(segment.DatatypeEntry.DataType),
-			// Update with area and offset
-			Group:  group,
-			Offset: segment.DatatypeEntry.Offs,
-			Parent: parent,
+			Group:    group,
+			Offset:   segment.DatatypeEntry.Offs,
+			Parent:   parent,
 		}
 
 		// Skip enum types: their children are constants, and they parse as their base type (e.g. INT).
@@ -662,7 +661,6 @@ func decodeSymbolUploadDataType(ctx context.Context, data *bytes.Buffer, parent 
 		header.Children = map[string]*SymbolUploadDataType{}
 	}
 	if header.DatatypeEntry.ArrayDim > 0 {
-		// Children is an array
 		var arrayInfo datatypeArrayInfo
 		arrayLevels := []datatypeArrayInfo{}
 

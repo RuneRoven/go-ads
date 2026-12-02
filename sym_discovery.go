@@ -119,7 +119,6 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 	}
 	cfg.applyDefaults()
 
-	// Step 1: Read symbol version
 	version, err := sess.client.Load().GetSymbolVersion(ctx)
 	if err != nil {
 		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err)
@@ -129,7 +128,6 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 		sess.cache.lock.Unlock()
 	}
 
-	// Step 2: Get upload info (small request)
 	uploadInfo, err := sess.client.Load().GetSymbolUploadInfo(ctx)
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
@@ -139,7 +137,6 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 		return sleepErr
 	}
 
-	// Step 3: Download datatypes in chunks
 	datatypesData, err := sess.client.Load().downloadInChunksMemo(ctx,
 		uint32(GroupSymbolDataTypeUpload),
 		uploadInfo.DataTypeLength,
@@ -163,7 +160,6 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 		return sleepErr
 	}
 
-	// Step 4: Download symbols in chunks
 	symbolsData, err := sess.client.Load().downloadInChunksMemo(ctx,
 		uint32(GroupSymbolUpload),
 		uploadInfo.SymbolLength,
@@ -183,7 +179,6 @@ func (sess *Session) LoadSymbolsSlow(ctx context.Context, cfg SlowDiscoveryConfi
 		return coded(CodeSymbolLoadFailed, "LoadSymbolsSlow", err)
 	}
 
-	// Step 5: Store results
 	sess.cache.lock.Lock()
 	sess.cache.datatypes = datatypes
 	sess.cache.missingTypes = nil
@@ -593,7 +588,6 @@ func (sess *Session) RefreshSymbols(ctx context.Context) error {
 	sess.cache.lock.Unlock()
 	sess.releaseRetiredHandles(sess.client.Load(), retired) //nolint:contextcheck // retired handles are released after this call returns
 
-	// Reload symbols
 	err = sess.loadSymbols(ctx)
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "RefreshSymbols", err)
@@ -616,7 +610,6 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 	}
 	cfg.applyDefaults()
 
-	// Read symbol version
 	version, err := sess.client.Load().GetSymbolVersion(ctx)
 	if err != nil {
 		logCode(ctx, sess.logger, slog.LevelWarn, CodeSymbolVersionReadFailed, err)
@@ -626,7 +619,6 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 		sess.cache.lock.Unlock()
 	}
 
-	// Get upload info
 	uploadInfo, err := sess.client.Load().GetSymbolUploadInfo(ctx)
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "LoadSymbolList", err)
@@ -634,7 +626,6 @@ func (sess *Session) LoadSymbolList(ctx context.Context, cfg SlowDiscoveryConfig
 
 	time.Sleep(cfg.ChunkDelay)
 
-	// Download symbols in chunks
 	symbolsData, err := sess.client.Load().downloadInChunksMemo(ctx,
 		uint32(GroupSymbolUpload),
 		uploadInfo.SymbolLength,
@@ -689,7 +680,6 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 	}
 	cfg.applyDefaults()
 
-	// Get upload info
 	uploadInfo, err := sess.client.Load().GetSymbolUploadInfo(ctx)
 	if err != nil {
 		return coded(CodeSymbolLoadFailed, "LoadDataTypes", err)
@@ -697,7 +687,6 @@ func (sess *Session) LoadDataTypes(ctx context.Context, cfg SlowDiscoveryConfig)
 
 	time.Sleep(cfg.ChunkDelay)
 
-	// Download datatypes in chunks
 	datatypesData, err := sess.client.Load().downloadInChunksMemo(ctx,
 		uint32(GroupSymbolDataTypeUpload),
 		uploadInfo.DataTypeLength,

@@ -38,14 +38,12 @@ func (c *Client) readOn(ctx context.Context, target AMSAddress, group uint32, of
 		return nil, newError(CodeFrameEncodeFailed, "Read", err)
 	}
 
-	// Try to send the request
 	resp, err := c.sendRequestTo(ctx, target, CommandIDRead, request.Bytes())
 	if err != nil {
 		c.logger.Log(ctx, slog.LevelDebug, "send request failed", "error", err)
 		return data, err
 	}
 
-	// Check the result error code
 	type readResponse struct {
 		Error  ReturnCode
 		Length uint32
@@ -91,7 +89,6 @@ func (c *Client) Write(ctx context.Context, group uint32, offset uint32, data []
 		return newError(CodeFrameEncodeFailed, "Write", err)
 	}
 
-	// Try to send the request
 	resp, err := c.sendRequest(ctx, CommandIDWrite, request.Bytes())
 	if err != nil {
 		c.logger.Log(ctx, slog.LevelDebug, "error during send request for write", "error", err)
@@ -99,7 +96,6 @@ func (c *Client) Write(ctx context.Context, group uint32, offset uint32, data []
 	}
 	respBuffer := bytes.NewBuffer(resp)
 	var respCode ReturnCode
-	// Check the result error code
 	if err = binary.Read(respBuffer, binary.LittleEndian, &respCode); err != nil {
 		return newError(CodeFrameMalformed, "Write", err)
 	}
@@ -143,13 +139,11 @@ func (c *Client) WriteRead(ctx context.Context, group uint32, offset uint32, rea
 		return nil, newError(CodeFrameEncodeFailed, "WriteRead", err)
 	}
 
-	// Try to send the request
 	resp, err := c.sendRequest(ctx, CommandIDReadWrite, request.Bytes())
 	if err != nil {
 		return data, err
 	}
 
-	// Check the result error code
 	respBuff := bytes.NewBuffer(resp)
 	response := &readResponse{}
 	if err = binary.Read(respBuff, binary.LittleEndian, response); err != nil {
@@ -188,7 +182,6 @@ func (c *Client) ReadStateOnPort(ctx context.Context, port Port) (States, error)
 func (c *Client) readStateOn(ctx context.Context, target AMSAddress) (States, error) {
 	var response States
 	var err error
-	// Try to send the request
 	resp, err := c.sendRequestTo(ctx, target, CommandIDReadState, []byte{})
 	if err != nil {
 		c.logger.Log(ctx, slog.LevelDebug, "error during read state", "error", err)
@@ -227,13 +220,11 @@ type DeviceInfo struct {
 func (c *Client) ReadDeviceInfo(ctx context.Context) (DeviceInfo, error) {
 	var response DeviceInfo
 	var err error
-	// Try to send the request
 	resp, err := c.sendRequest(ctx, CommandIDReadDeviceInfo, []byte{})
 	if err != nil {
 		return response, err
 	}
 
-	// Check the response length
 	if len(resp) != 24 {
 		return response, newError(CodeFrameMalformed, "ReadDeviceInfo", fmt.Errorf("response has %d bytes, want 24", len(resp)))
 	}

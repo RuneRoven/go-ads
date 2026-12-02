@@ -239,7 +239,6 @@ func (sess *Session) isDisconnected() bool {
 	return s == SessionStateDisconnected || s == SessionStateReconnecting
 }
 
-// isReconnecting reports whether a reconnect attempt is in flight.
 func (sess *Session) isReconnecting() bool {
 	return sess.lifecycle.state.load() == SessionStateReconnecting
 }

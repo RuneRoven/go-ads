@@ -472,7 +472,6 @@ func (m *subsMachine) handle(now time.Time, ev subsEvent) []action {
 	return m.out
 }
 
-// state is where the table stands.
 func (m *subsMachine) state() subsState { return m.ctl.State }
 
 func (m *subsMachine) unexpected(st subsState, v ctlValue) {

@@ -489,8 +489,6 @@ func (m *subsMachine) passEnded() []action {
 	return out
 }
 
-// --- waiters ---
-
 // --- caller commands ---
 
 func (m *subsMachine) pause(ev subsEvent) []action {

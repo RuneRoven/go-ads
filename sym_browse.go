@@ -78,7 +78,6 @@ func (sess *Session) browseRoot() []SymbolBrowseEntry {
 			origRoot = sym.FullName[:dot]
 		}
 		roots[root] = origRoot
-		// Check if the root itself is a symbol
 		if rootSym, ok := sess.cache.symbols[symbolKey(root)]; ok {
 			entries = append(entries, SymbolBrowseEntry{
 				Name:        rootSym.Name,
@@ -108,7 +107,6 @@ func (sess *Session) browseRoot() []SymbolBrowseEntry {
 // browseChildren returns children of a given path.
 // Must be called with cache.lock held.
 func (sess *Session) browseChildren(path string) []SymbolBrowseEntry {
-	// First: check if the exact symbol exists and has Children
 	if sym, ok := sess.cache.symbols[symbolKey(path)]; ok && len(sym.Children) > 0 {
 		entries := make([]SymbolBrowseEntry, 0, len(sym.Children))
 		for _, child := range sym.Children {
@@ -137,7 +135,6 @@ func (sess *Session) browseChildren(path string) []SymbolBrowseEntry {
 			continue
 		}
 
-		// Get next segment after prefix
 		rest := name[len(prefix):]
 		dot := strings.IndexByte(rest, '.')
 		var segment string
@@ -200,12 +197,10 @@ func (sess *Session) browseChildren(path string) []SymbolBrowseEntry {
 // symbolHasChildren determines if a symbol likely has children.
 // Must be called with cache.lock held.
 func (sess *Session) symbolHasChildren(sym *symbol) bool {
-	// If we already have expanded children, yes
 	if len(sym.Children) > 0 {
 		return true
 	}
 
-	// If datatypes are loaded, check the datatype table
 	if sess.cache.datatypesLoaded && sess.cache.datatypes != nil {
 		if dt, ok := sess.cache.datatypes[sym.DataType]; ok {
 			return len(dt.Children) > 0

@@ -391,7 +391,6 @@ const (
 	ReturnCodeWsaeHostDown    ReturnCode = 0x2751
 )
 
-// returnCodeDescriptions maps return codes to human-readable descriptions.
 var returnCodeDescriptions = map[ReturnCode]string{
 	ReturnCodeNoErrors: "no error",
 

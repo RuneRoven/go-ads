@@ -505,7 +505,7 @@ func (m *subsLedger) closeBeat(ev subsEvent) {
 	m.beatHandle = ev.Handle
 }
 
-// subsRelease starts the delete of everything the session holds, for Close.
+// release starts the delete of everything the session holds, for Close.
 func (m *subsLedger) release() []action {
 	var hs []uint32
 	for h := range m.live {

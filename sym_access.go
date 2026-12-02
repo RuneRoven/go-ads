@@ -363,7 +363,6 @@ func (sess *Session) writeMultipleSymbols(ctx context.Context, values map[string
 		return nil, nil //nolint:nilnil // public contract: an empty request has a nil result
 	}
 
-	// Snapshot datatypes under lock
 	sess.cache.lock.Lock()
 	datatypes := sess.cache.datatypes
 	sess.cache.lock.Unlock()

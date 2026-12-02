@@ -812,7 +812,6 @@ func (sess *Session) heartbeatRecoveryMode() HeartbeatRecovery {
 	return sess.heartbeatRecovery
 }
 
-// heartbeatEnabled reports whether this session keeps a heartbeat.
 func (sess *Session) heartbeatEnabled() bool {
 	return !sess.heartbeatDisabled
 }
