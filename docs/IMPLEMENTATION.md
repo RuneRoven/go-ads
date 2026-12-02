@@ -557,7 +557,7 @@ state drops silently.
 | input | Beat_Done \| Beat_Late | release late beat |
 | input | Cancel | drop waiter |
 | input | Item_Late | delete late handle |
-| input | Released | settle owed, ask for a pass |
+| input | Released | settle owed |
 | input | Ti_Tick | detect, merge loss |
 | input | Ti_Backoff_Over | retry, ask for a pass |
 | next | Suspend | → Suspended |

@@ -301,6 +301,7 @@ func subsIdle(self subsState) ctlState[subsState] {
 		st.Input[4] = inputAction{when(svOrphan), do(soOrphan)}
 		st.Input[6] = subsBeatDone
 		st.Input[8] = inputAction{when(svItemLate), do(soReclaim)} // deleted with the next pass
+		st.Input[9] = inputAction{when(svReleased), do(soReleased)}
 		st.Input = append(st.Input,
 			inputAction{when(svTick), do(soMergeBeat)},
 			inputAction{when(svBackoffOver), do(soRetry, soAskPass)})

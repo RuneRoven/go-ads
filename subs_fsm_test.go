@@ -1474,3 +1474,19 @@ func TestLateItem_HandleWithErrorIsOwed(t *testing.T) {
 		t.Errorf("owed = %+v, want handle 77 owed", r.m.owed)
 	}
 }
+
+// Owed deletes finishing during BackingOff do not cut the backoff short.
+func TestBackingOff_ReleasedWaitsForTheBackoff(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.plc.refuse["MAIN.a"] = errPoolFull
+	r.add("MAIN.a")
+	if r.s != subsBackingOff {
+		t.Fatalf("state = %v, want BackingOff", r.s)
+	}
+	adds := len(r.plc.adds)
+	r.step(subsEvent{Kind: subsKindReleased, Codes: map[uint32]ReturnCode{7: ReturnCodeNoErrors}})
+	if r.s != subsBackingOff || len(r.plc.adds) != adds {
+		t.Errorf("after Released: state %v, %d new adds; want BackingOff and none until the backoff", r.s, len(r.plc.adds)-adds)
+	}
+}
