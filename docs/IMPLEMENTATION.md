@@ -62,9 +62,9 @@ Rules:
 - **Workers carry a generation.** A result whose generation is not current is dropped
   by the table (`Step_Late`, `Drop_Late`).
 - **The conn table is the master.** It sends commands to subs (`Restore`,
-  `Suspend`, `Cmd_Release`, ...) and reads only the subs state.
-- **Requests are not queued across a reconnect.** Outside Ready a request fails with
-  `ErrDisconnected`. Only subscriptions are replayed.
+  `Suspend`, `Cmd_Release`, ...) and hears only the subs reports (`Settled`, `Paused`).
+- **Requests are not queued across a reconnect.** Outside Ready and Checking a request
+  fails with `ErrTransportClosed`. Only subscriptions are replayed.
 
 ### File layout
 
@@ -76,9 +76,11 @@ Files are grouped by prefix.
 | `conn_` | conn and link tables, their shell glue, route registration and redial, identify |
 | `session_` | `Session`, options, shell loop, steps, public state, events, callbacks |
 | `subs_` | subscriptions: API, table, ledger, shell glue |
-| `notif_` | notification dispatch and the notification manager |
+| `notif.go` | notification dispatch, the notification manager and the heartbeat watchdog |
 | `sym_` | symbol cache, discovery, codec, access, browse, online change |
-| `health_` | diagnostics, delivery rate, router memory, runtime state, task table and cycles, watchdog |
+| `health_` | diagnostics, delivery rate, router memory, runtime state, task table and cycles |
+| `defs.go` | ADS constants, return codes, `Reason` values |
+| `doc.go` | the package guide shown on pkg.go.dev |
 | `error.go` | sentinels and the error catalog ([ERRORS.md](../ERRORS.md)) |
 | `limits.go` | tunables: router reserve, delivery check, heartbeat and backoff limits |
 | `log.go` | `logCode`, the default logger and the log gate |
@@ -107,7 +109,7 @@ Most session state has no lock: the shell goroutine owns it (see [Architecture](
 
 - **Only the shell starts session goroutines**, through `sh.spawn`. Each one is counted in `sess.wg` before it starts, and Close waits for `sess.wg` once. Code off the shell uses `sess.goViaShell`, which refuses after Close.
 - **Never `postWait` from the shell goroutine.** It waits for the shell and deadlocks. Shell code calls the shell-side variant (for example `sh.requestedNames`, not `sess.requestedNames`).
-- **Never hold `notifications.lock` and `cache.lock` together.** Take `cache.lock`, release it, then take `notifications.lock`. The dispatch path in `notif.go` shows the pattern.
+- **Never hold `notifications.lock` and `cache.lock` together.** Release one before taking the other; the dispatch path in `notif.go` takes `notifications.lock` for the lookup, releases it, then takes `cache.lock`.
 - **No lock across a network request**, except `plcTasksMu` (see the table).
 
 ### Lock order
@@ -135,14 +137,14 @@ All other locks are leaves: nothing else is taken while one is held. Single valu
 | `plcTasksMu` | the cached task table and the warnings already given per connection | Held across task-table reads on purpose. Never take it while holding `notifications.lock`. |
 | `peerMu` (Session) | the peer listener | Close stops the listener without the shell. |
 | `callbacks.mu` | the user-callback queue | Leaf. |
-| `loggate.mu` | the log gate's state | Leaf. |
+| `gate.mu` (`logGate`) | the log gate's state | Leaf. |
 | `Client.peerMu` | adopted peer sockets | Adds to the Client's WaitGroup happen under it. |
 | `tx.connMu` | the socket and the Client's source address | Leaf. |
 | `tx.activeRequestLock` | `activeRequests`, keyed by invoke ID | Leaf. |
 
 #### Shared maps read after unlocking
 
-`writeToNode`, `writeMultipleSymbolsRetry` and `SymbolView.BaseTypeName` copy `cache.datatypes` under `cache.lock` and read the copy after unlocking. **Therefore `cache.datatypes` is replaced, never edited in place.** `ensureTypes` builds a new map holding the old entries plus the new ones and swaps it in.
+`writeToNode`, `writeMultipleSymbols` and `SymbolView.BaseTypeName` copy `cache.datatypes` under `cache.lock` and read the copy after unlocking. **Therefore `cache.datatypes` is replaced, never edited in place.** `ensureTypes` builds a new map holding the old entries plus the new ones and swaps it in.
 
 A symbol's `Children` is read without a lock. **Therefore a symbol is linked before it enters `cache.symbols`**: `getSymbol` and `prefetchUnknown` call `ensureTypes` before they insert it. If the epoch changed during resolution, the symbol is not inserted.
 
@@ -151,7 +153,7 @@ A symbol's `Children` is read without a lock. **Therefore a symbol is linked bef
 | Goroutine | Started by | Ends when | Waited by |
 |---|---|---|---|
 | shell | first use (`startShell`, under `shellOnce`) | Close | `sess.wg` |
-| workers: dial, route, load, reconcile pass, delete, state poll, stale check, diagnostics | `sh.spawn` | their ctx (set by the shell) ends or the step returns | `sess.wg` |
+| workers: dial, route, load, reconcile pass, delete, state poll, stale check, diagnostics, periodic symbol recheck (`recheckSymbolsPeriodically`, PLCs without an online-change counter) | `sh.spawn` | their ctx (set by the shell) ends or the step returns | `sess.wg` |
 | `listen`, `transmitWorker`, `notifWorker`, `recvWorker` ×N | `Client.startWorkers` | the client's context is cancelled or its socket fails | `Client.waitGroup`, in `closeClient` and in Close |
 | notification shards ×8 | `notifWorker` | `notifWorker` closes their channels when it returns | `notifWorker`'s own WaitGroup, so the client's covers it |
 | peer accept loop | `startPeerListener` | the listener closes | `peerWG` |
@@ -188,7 +190,7 @@ Run them with `-race`.
 4. Wait for the response, the request timeout or the ctx.
 5. Remove the map entry on return.
 
-When `tx.disconnected` is set, `sendRequest` returns `ErrDisconnected` at once without
+When `tx.disconnected` is set, `sendRequest` returns `ErrTransportClosed` at once without
 touching the socket.
 
 ### State tables
@@ -620,7 +622,7 @@ state drops silently.
 
 ## Sum Command Fallback Strategy
 
-Per Beckhoff: try newest commands first, fall back on "not supported" errors. The library probes once per Connect cycle and caches the result in per-command 3-state atomics defined in `capabilities.go`.
+Per Beckhoff: try newest commands first, fall back on "not supported" errors. The library probes once per connection and caches the result in the `capabilities` struct (`wire_client.go`), reset on every dial.
 
 ### Capability state (3-state atomic)
 
@@ -632,28 +634,31 @@ Each sum command category has its own `atomic.Uint32`:
 2 = unsupported (use the fallback path)
 ```
 
-For SumRead, the "supported" state additionally carries which command id won (`0xF084` vs `0xF083`); see code for the encoding. State transitions use CompareAndSwap so concurrent first-callers don't amplify the probe.
+SumRead instead stores the index group that won in `sumReadCmd` (0 = unchecked, 1 = none). The other states move from 0 to 1 or 2 with CompareAndSwap, so concurrent first callers don't repeat the probe.
 
 | Field (in `capabilities`) | Commands gated |
 |---------------------------|----------------|
-| `sumReadState` | 0xF084 (Ex2, TC3) → 0xF083 (Ex, TC2+TC3) → individual Read |
+| `sumReadCmd` | 0xF080 → 0xF084 (Ex2, TC3) → 0xF083 (Ex) → individual Read |
+| `sumReadWriteState` | 0xF082 (batch handle acquire) → one GetHandleByName per name |
 | `sumWriteState` | 0xF081 → individual Write |
 | `sumAddNotifState` | 0xF085 → individual AddDeviceNotification (with mode downgrade) |
 | `sumDeleteNotifState` | 0xF086 → individual DeleteDeviceNotification |
-| `chunkedDownloadState` | offset-based chunked uploads (for `LoadSymbolsSlow` / `LoadSymbolList`) |
+| `chunkedDownloadSupported`, `chunkedDownloadChecked` | offset-based chunked uploads (for `LoadSymbolsSlow` / `LoadSymbolList`) |
 
 Per-command separation is load-bearing: a TC2 PLC supports SumRead via 0xF083 but does NOT support SumAddDeviceNotification (0xF085). A single shared flag would block the fallback for notifications.
 
 Capability state lives on the `Client`, so each new connection starts fresh. On Reload (online-change AutoReload path) the state is preserved — the PLC's command surface did not change, only its symbol table did.
 
-### SumRead — three-tier fallback
+### SumRead — four-tier fallback
 
 ```text
-SumReadEx2 (0xF084)  →  SumReadEx (0xF083)  →  Individual Read
-     TC3 only               TC2 + TC3            Always works
+SumRead (0xF080)  →  SumReadEx2 (0xF084)  →  SumReadEx (0xF083)  →  Individual Read
 ```
 
-Both 0xF084 and 0xF083 return the same response shape: `[N × (error(4), length(4))][data]`. `parseSumReadResponse` handles both.
+0xF080 goes first: it is faster, and the online-change counter carried with every
+`ReadMultipleSymbols` covers what Ex adds. Its reply is `[N × error(4)][data]`, parsed by
+`parseSumReadPlainResponse`; 0xF084 and 0xF083 return `[N × (error(4), length(4))][data]`,
+parsed by `parseSumReadResponse`.
 
 ### SumWrite — single fallback
 
@@ -725,7 +730,7 @@ sess.LoadSymbolsSlow(ads.SlowDiscoveryConfig{
 })
 ```
 
-Falls back to a single-request download if the PLC doesn't support offset-based chunked reads (gated by `chunkedDownloadState` in `capabilities.go`).
+Falls back to a single-request download if the PLC doesn't support offset-based chunked reads (gated by `chunkedDownloadSupported` in the `capabilities` struct).
 
 ### On-demand resolution
 
@@ -733,11 +738,11 @@ When discovery mode is None, `GetSymbol(name)` and the `ReadFromSymbol`/`WriteTo
 
 ### Symbol handles
 
-Handles are acquired lazily via `GroupSymbolHandleByName` (0xF003) and cached on `Symbol.Handle`. Released on `Close()` or on online-change AutoReload.
+Handles are acquired lazily via `GroupSymbolHandleByName` (0xF003), or in batches of up to 256 with 0xF082 (`prefetchHandles`), and cached on `Symbol.Handle`. Released on `Close()` or on online-change AutoReload.
 
 ### Symbol version
 
-Read via `GroupSymbolVersion` (0xF008). Returns a `uint8` that changes on every PLC program download. Used both for explicit version polling (`CheckSymbolVersion`, `RefreshSymbols`) and as one of several signals for online-change detection (see next section).
+Read via `GroupSymbolVersion` (0xF008). Returns a `uint8` that changes on a full download (and on a TwinCAT 2 runtime restart), not on an online change; see [Online changes](#online-changes). Used for explicit version polling (`CheckSymbolVersion`, `RefreshSymbols`).
 
 ### Internal symbol-name normalisation
 
@@ -747,7 +752,7 @@ All internal cache keys are lowercased. PLC-supplied capitalisation is preserved
 
 ## Online-Change Handling
 
-Added in v2.1.0 (DP-1). Detects when the PLC's symbol table has changed underneath an established Session (e.g., after a TwinCAT online change) and applies a user-configurable strategy.
+The internals behind [Online changes](#online-changes): what happens when a request or sample shows that the symbol table changed underneath the session.
 
 ### Strategies
 
@@ -755,11 +760,11 @@ Configured via `WithSymbolVersionStrategy(s)`:
 
 | Strategy | Constant | Behaviour |
 |----------|----------|-----------|
-| AutoReload (default) | `SymbolVersionAutoReload` | bump epoch → zero old symbol handles → `LoadSymbols` → `resubscribeNotifications` → fire `onReconnect`; rate-limited by reload window (R-CACHE-013) |
+| AutoReload (default) | `SymbolVersionAutoReload` | flag samples stale, bump the epoch, drop every handle, compare the symbols in use and re-subscribe only those that changed; after three failed checks (1, 2, 4 s) reload everything; then `OnReconnect`. Capped by the reload window |
 | Close | `SymbolVersionClose` | Fire `onDisconnect` then `Session.Close()`; Session enters terminal Closed state and cannot be reused |
 | Ignore | `SymbolVersionIgnore` | Surface the PLC error verbatim; `markAllHandlesStale` flags affected handles so the next notification sample carries `Stale=&StaleInfo{Reason: ...}` (one-shot) |
 
-### Detection set (R-CACHE-009)
+### Detection set
 
 Six return codes trigger the dispatcher:
 
@@ -774,13 +779,15 @@ Six return codes trigger the dispatcher:
 
 ### Dispatch points
 
-`Session.handleStaleDetection(rc)` fires from:
+`Session.handleStaleDetection(ctx, rc)` fires from:
 - `ReadFromSymbol` / `WriteToSymbol` (and the `ReadMultipleSymbols` / `WriteMultipleSymbols` Sum paths)
 - `AddSymbolNotifications`
 - The notification listener, on receipt of a 0-byte terminal sample (PLC sends this when a subscribed handle is invalidated)
-- `Symbol.parse`, on Length-vs-payload mismatch
+- `readFromSymbolRetry`, when the payload length differs from the cached `Symbol.Length`
+- the heartbeat sample, when its symbol-version byte changes
+- the version item every `ReadMultipleSymbols` carries
 
-### Rate limit (R-CACHE-013)
+### Rate limit
 
 The shell keeps a sliding window of reloads (`reloadCap`). Configured via `WithMaxSymbolVersionReloadAttempts(n)` (default 3) and `WithSymbolVersionReloadWindow(d)` (default 60s). When the cap is exceeded, AutoReload degrades to Ignore: handles are marked stale, the version callback gets `ReasonReloadCapExhausted`, and the session stays up.
 
@@ -790,7 +797,7 @@ On detection, `Update.Stale` is set to a non-nil `*StaleInfo{Reason: ...}` carry
 
 ### Callback hook
 
-`WithOnSymbolVersionChanged(fn func(reason string))` registers a callback fired on every detection, regardless of strategy. Runs in a goroutine; must not block.
+`WithOnSymbolVersionChanged(fn func(Reason))` registers a callback, queued on the session's callbacks goroutine in order. Under AutoReload it fires once per reload, and with `ReasonReloadCapExhausted` when the cap is hit.
 
 ---
 
@@ -812,19 +819,23 @@ The conn table publishes a `SessionState` (an atomic, read without the shell):
 
 | conn state | `SessionState` |
 |---|---|
+| (before the first Connect) | Constructed |
 | Disconnected | Disconnected |
 | Connecting, Restoring (first connect) | Connecting |
 | Backoff, Cooldown, Connecting, Restoring (after a drop) | Reconnecting |
 | Ready, Checking | Connected (Checking runs a stale-symbol check or AutoReload) |
 | Closed | Closed |
 
+`SessionStateReloading` is kept for compatibility and never reported.
+
 The epoch counter goes up on each entry to Connected and on each symbol cache swap
 (`bumpEpoch`).
 
 ### Two "down" signals (intentional)
 
-- **`tx.disconnected`** (atomic.Bool, per Client): set by `closeClient` and by the listen
-  worker on a socket error. `sendRequest` checks it on every send to fail fast.
+- **`tx.disconnected`** (atomic.Bool, per Client): set by `closeClient` and `Client.Close`; a
+  socket error releases pending requests through `markDropped`. `sendRequest` checks it on
+  every send to fail fast.
 - **`SessionState`**: the lifecycle as the conn table publishes it.
 
 They differ on purpose: while Reconnecting, the new Client's transport is up so the
@@ -832,7 +843,7 @@ link can route and load symbols, but the session is not Connected yet.
 
 ### Backoff strategy
 
-Stepped backoff with configurable tiers (`WithBackoff`). Resets to initial interval on each successful reconnect.
+Stepped backoff with configurable tiers (`WithBackoff`). The attempt count resets on each successful reconnect; a connection that lasted under 60 s counts as a flap, and the flap count carries across cycles and picks the first wait (see [Diagnosing a dropped connection](#diagnosing-a-dropped-connection)).
 
 **Default tiers (used when `WithBackoff` not provided):**
 
@@ -856,7 +867,7 @@ ads.WithBackoff(ads.BackoffConfig{
 })
 ```
 
-Total attempts bounded by `WithMaxReconnectAttempts(n)` (R-RECON-005). Reaching the cap escalates to `Close()` and fires `OnDisconnect` one final time.
+Total attempts bounded by `WithMaxReconnectAttempts(n)`. Reaching the cap closes the session and emits `EventReconnectGaveUp` (`CodeSessionReconnectExhausted`); `OnDisconnect` is not fired again.
 
 ### Reconnect sequence
 
@@ -867,7 +878,8 @@ Total attempts bounded by `WithMaxReconnectAttempts(n)` (R-RECON-005). Reaching 
 2. **Backoff** waits the stepped delay, then → Connecting. When the attempts are spent it
    gives up → Closing.
 3. **Connecting** runs the link table: Dialing → Routing (probe first, register if
-   needed) → Loading (reload symbols by the prior discovery mode) → WaitingRun → Up.
+   needed, ⇄ Redialing) → Loading (reload symbols by the prior discovery mode; → WaitingRun →
+   Loading while the runtime is out of RUN) → Up.
    Loading asks subs to `Cmd_Release`: owed handles from the old connection are deleted
    on the new one, each once.
 4. **Restoring.** Subs re-adds every wanted subscription on the new Client and reports
@@ -880,12 +892,16 @@ Symbols missing after the reload are skipped with a warning unless
 ### Event callbacks
 
 ```go
-ads.WithOnDisconnect(func() { /* runs in goroutine, must not block */ })
-ads.WithOnReconnect(func() { /* runs in goroutine, must not block */ })
+ads.WithOnDisconnect(func() { /* must not block */ })
+ads.WithOnReconnect(func() { /* must not block */ })
 ```
 
-- `OnDisconnect` fires once per disconnect event, gated by `CompareAndSwap` (R-RECON-002). Not fired after `Close()`.
-- `OnReconnect` fires at the end of a successful Reconnect after the epoch bump. Not fired if `Close()` happened during reconnect.
+Both predate `WithOnEvent`, which carries the same moments and more. They run in order on the
+session's one callbacks goroutine; a full queue keeps only the latest connection state.
+
+- `OnDisconnect` fires once per drop (`EventReconnecting`). Not fired after `Close()`.
+- `OnReconnect` fires at the end of a successful reconnect after the epoch bump, and after an
+  automatic symbol reload. Not fired if `Close()` happened during the reconnect.
 
 ### Smart route registration
 
@@ -895,11 +911,11 @@ Both `Connect()` and `Reconnect()` use a probe-first approach for route registra
 2. **Probe:** send `GetSymbolVersion()` — a cheap ADS command.
 3. Probe OK → route exists, skip credential registration.
 4. Probe fails with a transport-level error (`ErrTransportClosed`, `io.EOF`,
-   `syscall.ECONNRESET`) → **redial + retry probe once** before registering.
-   This catches the case where the PLC RST'd due to a transient slot
-   conflict (previous TCP from same source IP not yet released) rather
-   than a missing route. Retry-success → skip AddRoute entirely. Retry-fail
-   → register via UDP, TCP-reconnect, continue. (v2.2.0.)
+   `syscall.ECONNRESET`) → the route step first waits until the router answers identify
+   (`awaitRouterAwake`, up to 20 s), then redials and re-probes every 0.5 s for up to 30 s
+   (link Routing ⇄ Redialing) before registering. This catches a PLC that reset the
+   connection over a transient slot conflict (the previous TCP from the same source IP not
+   yet released) rather than a missing route.
 5. Probe fails with a non-transport error → register immediately
    (re-dial wouldn't help an ADS-level rejection).
 6. After repeated probe failures (`probeFailures >= 3`), the library skips
@@ -907,7 +923,7 @@ Both `Connect()` and `Reconnect()` use a probe-first approach for route registra
 
 `WithSkipRouteRegistration()` bypasses BOTH probe and AddRoute entirely
 when callers manage the route lifecycle externally (pre-registered via
-TC3 UI, or fronted by a local AMS router daemon). (v2.2.0.)
+TC3 UI, or fronted by a local AMS router daemon).
 
 `WithForceRouteRegistration()` bypasses probing — always registers with
 credentials. Requires `WithRoute(...)`.
@@ -933,18 +949,18 @@ automatically when `ADS_HOST_IP` is set.
 
 ### Stale-handle retry (epoch-based)
 
-`Session.lifecycle.epoch` (atomic.Uint64) increments on each successful reconnect AND on each AutoReload. Symbol handles acquired before an epoch bump may be invalid (PLC reassigns handles after program reload).
+`lifecycle.state.epoch` increments on each entry to Connected and in `bumpEpoch` (LoadSymbols, LoadSymbolList, RefreshSymbols, AutoReload, on-demand reload). Symbol handles acquired before an epoch bump may be invalid (PLC reassigns handles after program reload).
 
-`ReadFromSymbol`, `ReadMultipleSymbols`, `WriteToSymbol`, and `WriteMultipleSymbols` capture the epoch before performing I/O. If the op fails and the epoch has changed, they retry once with fresh handles. Bounded recursion: each retry captures a new epoch and only retries again if *another* bump happened during the retry.
+`ReadFromSymbol` and `ReadMultipleSymbols` capture the epoch before performing I/O. If the read fails and the epoch has changed, they retry once with fresh handles. Writes are never retried: a failed write may already be applied. Bounded recursion: each retry captures a new epoch and only retries again if *another* bump happened during the retry.
 
 ### Strict reconnect mode
 
 By default, missing on-demand symbols after reconnect are skipped with a warning (e.g., after online change removed a variable). `WithStrictReconnect(maxAttempts)` changes this:
 
-- Missing symbol → reconnect considered failed.
-- `maxAttempts = 0` → fail immediately on first missing symbol.
-- `maxAttempts = N` → retry up to N times, then close the connection.
-- Failure counter resets on a fully-successful reconnect (all symbols resolved).
+- A missing symbol fails the Loading step with `CodeSymbolGoneAfterReconnect`, and the conn
+  table backs off and tries again; `WithMaxReconnectAttempts` bounds it.
+- `maxAttempts` changes only the error text today; it does not close the session.
+- The failure counter resets on Connected.
 
 ## Notification handle hygiene
 
@@ -1032,21 +1048,13 @@ What you get, logged at Info so an operator learns the device's identity from on
 line even when they supplied nothing:
 
 ```
-INFO discovered target AMS address host=192.168.3.118 netID=5.66.133.203.1.1
-     port=851 hostName=CX-4285CB twinCAT=3.1.4024
+INFO discovered the target's AMS address code=ams.target.discovered host=192.168.1.100
+     netID=5.1.2.3.1.1 hostName=CX-123456 twinCAT=3.1.4024
 ```
 
-Cold bootstrap, measured end to end against a PLC with an empty route table and a
-fresh boot (~1s):
-
-```
-discovered target AMS address netID=5.66.133.203.1.1 port=851 twinCAT=3.1.4024
-route probe failed, registering route      <- no route yet, detected by trying
-registering route localNetID=192.168.3.52.1.1 routeName=my-route
-route registration successful
-TCP reconnected after route registration
-connected: symbol version 1
-```
+A cold bootstrap against a PLC with an empty route table and a fresh boot took about
+1 s end to end, and logs these codes in order: `ams.target.discovered`, then the failed
+route probe, `ams.route.registering`, `ams.route.registered`, and the connection.
 
 Two deliberate refusals:
 
@@ -1062,16 +1070,13 @@ Two deliberate refusals:
   in its route table. Nothing in the response distinguishes the two, so nothing
   here pretends to.
 
-Without credentials and without a route, `Connect` fails — and says why, in the
-error itself rather than only in a log line:
+Without credentials and without a route, `Connect` fails and says why in the error
+itself:
 
-```
-transport dropped during connect to 192.168.3.118: ads: client transport closed
-(a reset right after TCP connect means one of: no route is registered on the PLC
-for our NetID (192.168.3.52.1.1), the target NetID (5.66.133.203.1.1) does not
-exist on this PLC, the route credentials were rejected, or AMS port 851 addresses
-no running runtime)
-```
+the error matches `ErrRouteNotServed` (`ams.route.not_served`), and its hint lists the
+causes: no route on the PLC for the source NetID, a target NetID that does not exist on
+this PLC, rejected route credentials, an AMS port with no running runtime, or another
+client on this host IP holding the router's single per-host TCP slot.
 
 Use `WithTargetCheck` to verify a NetID you *did* supply against the device — see
 the `WithTargetCheck` doc.
@@ -1091,14 +1096,14 @@ Consequences worth knowing, all measured on TwinCAT 2.10 and TwinCAT 3.1.4024:
 
 - **Passing a different route name does not create a second entry.** With a route
   already present for your NetID the probe succeeds and registration is skipped —
-  logged as `route already exists on PLC, skipping registration`. Duplicate entries
+  logged with `ams.route.exists`. Duplicate entries
   are one of the ways these devices go mute, so this matters more than it looks.
 - **What must line up is your source NetID.** Without `WithLocalAMS` the library
   derives it from the host IP, so a pre-registered route has to have been created
   for *that* NetID. If it was not, the PLC resets the connection and the error names
   it: `no route is registered on the PLC for our NetID (…)`.
-- **A single failed probe is not taken as proof a route is missing** — it is retried
-  once before falling back to registration, because the first transport attempt
+- **A single failed probe is not taken as proof a route is missing**: it is re-probed on
+  fresh connections for up to 30 s before falling back to registration, because the first transport attempt
   after a PLC boot is unreliable (observed on TC2).
 
 Cold bootstrap timings against an empty route table, for reference: ~1.0s on
@@ -1120,11 +1125,8 @@ working. Measured behaviour:
 Discovery fails fast rather than handing back a session that would silently drop
 every request — three attempts inside a 3s budget, then `NewSession` returns:
 
-```
-ads: NewSession: target AMS address incomplete and discovery failed (set remote.AMS
-explicitly if the device does not answer the identify service): identify 192.0.2.1:
-no answer after 3 attempts: ... i/o timeout
-```
+an error with `CodeTargetDiscoveryFailed` that wraps "set remote.AMS if the device does
+not answer the identify service: identify …: no answer after 3 attempts".
 
 Verification is different on purpose: **an unanswered probe is never a failure, in
 any `TargetCheck` mode.** A Windows TwinCAT host was observed serving ADS on TCP
@@ -1139,8 +1141,8 @@ comes back with AMS error `0x06` (target port not found) — measured on TC3.1.4
 while the **system service** on port 10000 stays up and answers `ADSState=15`
 (CONFIG). So the state can be asked for, just not of the runtime.
 
-The session polls it (at the heartbeat interval, one small request over the
-connection it already has) and behaves accordingly:
+The session polls it (every 5 s by default, `WithRuntimeStateWatch`; one small request
+over the connection it already has) and behaves accordingly:
 
 | | Behaviour |
 |---|---|
@@ -1164,7 +1166,7 @@ not executing.
 
 The gate only ever fires on a positive reading. A device that does not serve the
 system service port behaves exactly as before, and the poll gives up after five
-consecutive failures.
+refused reads in a row; a timeout does not count.
 
 ### Online changes
 
@@ -1288,7 +1290,7 @@ second. A TwinCAT 2.11 PLC and TwinCAT 3 PLCs held a 10 s stall and sent the
 backlog afterwards. Use a wired link to such a PLC, or poll, if the gap matters.
 See [PROTOCOL.md](PROTOCOL.md#send-stall-on-twincat-ce-210).
 
-Notification delivery is **non-blocking**: if the receiver's channel is full, the notification is dropped and a warning is logged. This prevents goroutine accumulation and ensures the receive pipeline is never stalled by a slow consumer.
+Delivery to the caller's channel never blocks (see [Goroutines](#goroutines)); size the buffer for the sample rate.
 
 **Sizing your channel buffer:**
 
@@ -1301,7 +1303,7 @@ ch := make(chan *ads.Update, 64)
 ch := make(chan *ads.Update, 4096)
 ```
 
-If you see `"notification dropped (channel full)"` warnings, either:
+If the log shows `CodeNotifConsumerSlow` ("the caller's update channel is full; samples dropped"), either:
 1. Increase the channel buffer size
 2. Consume notifications faster (dedicated drain goroutine)
 3. Reduce the notification cycle time on the PLC side
@@ -1347,7 +1349,7 @@ All options compose; none excludes another. Each option's godoc is the user refe
   (firewalled environments with port allow-lists, PLC-side route
   table pinning by exact port).
 - `WithLocalBindIP(ip)` is parsed and validated at option time; invalid
-  IPs log a Warn and leave the field nil (OS-default routing). The
+  IPs log a Warn and keep the previous setting (OS default if none). The
   parsed `net.IP` is reused for every dial — no per-dial parse cost.
 - `WithSkipRouteRegistration()` is an explicit alternative to omitting
   `WithRoute(...)`. Useful when an options chain is built uniformly
@@ -1402,13 +1404,13 @@ Some rules are tests, so `make test` fails when code breaks them:
 | `TestCommentBlocksAtMostTwoLines` | Comments are at most 2 lines; doc comments on exported API at most 4. Older files keep a per-file count in `testdata/comment_blocks.txt` that may only go down. Make the code say it before writing a longer comment. |
 | `TestNoWallClockArithmetic` | Durations use the monotonic clock. |
 | `TestRequirementsTrace` | Every requirement names tests that exist (skipped where the requirements list is not checked out). |
-| `Test*GridMatchesTable` | The state-table grids in the doc comments match the tables. |
+| `TestFSMTablesMatchDoc` | The state tables in this file match `connTable`, `linkTable` and `subsTable`. |
 | `TestErrorCatalogueMatchesDoc` | `ERRORS.md` matches the error-code catalog. |
 
 Generated files are rewritten with a flag, and the diff shows what changed:
 
 ```bash
-go test -run Grid -update-grids .                                       # state-table grids
+go test -run TestFSMTablesMatchDoc -update-fsm .                        # state tables in this file
 go test -run ErrorCatalogue -update-errors .                            # ERRORS.md
 go test -run TestCommentBlocks -update-comment-baseline .               # lower the comment baseline
 ```
@@ -1438,8 +1440,8 @@ once per worker. Results go to `mutation-<commit>.json`.
 
 | Port | Protocol | Direction | Purpose | Configurable |
 |------|----------|-----------|---------|--------------|
-| 48898 | TCP | Client → PLC | ADS data (commands, responses, notifications) | Yes (`NewSession` port param) |
-| 48899 | UDP | Client → PLC | AMS route registration (`WithRoute`) | No (Beckhoff fixed) |
+| 48898 | TCP | Client → PLC | ADS data (commands, responses, notifications) | Yes (`AMSEndpoint.Port`) |
+| 48899 | UDP | Client → PLC | AMS route registration (`WithRoute`) and identify | Yes (`AMSEndpoint.RouterPort`, for NAT) |
 
 Both ports must be open in firewalls between the client and PLC. If only TCP 48898 is open,
 ADS works with pre-existing routes but `WithRoute` cannot register new ones.

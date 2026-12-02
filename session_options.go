@@ -191,9 +191,8 @@ func WithBackoff(cfg BackoffConfig) SessionOption {
 	}
 }
 
-// WithMaxReconnectAttempts limits total TCP reconnection attempts before giving up.
-// Default is 0 (infinite retries). When the limit is reached, the reconnect
-// goroutine returns an error and the connection stays in disconnected state.
+// WithMaxReconnectAttempts limits reconnection attempts; 0 (default) retries forever. At the
+// limit the session closes and emits EventReconnectGaveUp.
 func WithMaxReconnectAttempts(n int) SessionOption {
 	return func(s *Session) {
 		s.lifecycle.maxReconnectAttempts = n
