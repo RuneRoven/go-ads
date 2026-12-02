@@ -1,8 +1,10 @@
 # go-ads Implementation Details
 
-Library-specific implementation details, fallback strategies, and API reference for the go-ads library. For protocol-level documentation, see [PROTOCOL.md](PROTOCOL.md).
-
-This document is the source-of-truth for architectural detail. godoc comments stay short and point here; this file holds the longer explanation. Historical behavioral specs for the v2.0 → v2.2 redesign live in [`docs/archive/specs/`](archive/specs/) — kept for design-rationale reference, not maintained for v2.2.1+.
+How go-ads is built, how the session behaves on real PLCs and why, and how to develop
+and test it. For using the library, see the package documentation on pkg.go.dev; for the
+wire protocol, [PROTOCOL.md](PROTOCOL.md); for polling and notification load,
+[PERFORMANCE.md](PERFORMANCE.md). Specs of the v2.0 to v2.2 redesign are in
+[`docs/archive/specs/`](archive/specs/) and are not kept current.
 
 ## Table of Contents
 
@@ -15,10 +17,9 @@ This document is the source-of-truth for architectural detail. godoc comments st
 - [Online-Change Handling](#online-change-handling)
 - [Reconnection](#reconnection)
 - [Notification handle hygiene](#notification-handle-hygiene)
-- [Multi-Session on the same host (limitation)](#multi-session-on-the-same-host-limitation)
-- [API Reference](#api-reference)
-- [Connection Lifecycle](#connection-lifecycle)
-- [Data Types](#data-types)
+- [Session behaviour](#session-behaviour)
+- [Option notes](#option-notes)
+- [Development](#development)
 
 ---
 
@@ -986,88 +987,349 @@ endpoint; treating it as failure produces misleading WARN spam during
 normal recovery with no functional benefit (the handle is gone either
 way).
 
-## Multi-Session on the same host (limitation)
+Symbol handles, which reads, writes and subscriptions use, go back to the PLC in sum writes of
+up to 256 when a session closes or the symbol table is replaced. A TwinCAT 2.10 system refuses
+handle releases inside a sum command, so there they go one by one. Beckhoff requires TwinCAT 2.11
+build 1550 for releasing handles in a sum command.
 
-TwinCAT PLCs enforce one active TCP slot per source IP, regardless of
-source AMS NetID, AMS port, or route name (see [README §Limitations](README.md#limitations)
-and Beckhoff/ADS #49, #72, jisotalo/ads-client #47). Two `Session`s
-opened from the same source IP to the same PLC will evict each other.
+A PLC hands out handles from a pool that grows on demand. After a restart, the pool holds about
+2000 handles on TwinCAT 3 and 8343 on TwinCAT 2. A batch that runs past it is partly refused while
+the pool grows: 0x716, or 0x710 "symbol not found" on a CX7000. The library asks for the refused
+names again in one batch. The PLC logs each refusal in its event log ("AdsParseSymbol no more
+handles!"), once per growth step until the next restart. Beckhoff recommends at most 550
+notifications per device, far below the pool.
 
-The library provides three escape hatches:
-
-- `WithLocalBindIP(ip)` — pin Session's outbound TCP source IP. Each
-  Session pins to a distinct local IP via IP aliases on the host; PLC
-  sees them as separate hosts. Validated at option time; invalid IPs
-  log a Warn and fall through to OS-default routing.
-- `WithSkipRouteRegistration()` — explicit opt-out from AddRoute/probe.
-  Required when callers manage routes externally (TC3 UI pre-registered
-  routes, or a local AMS router daemon front-ends the connection).
-- `WithLocalAMS(AMSAddress{NetID, Port})` — override the source AMS
-  identity in outgoing ADS headers. NetID defaults to auto-derivation
-  from local TCP source IP; Port defaults to a random value in IANA
-  dynamic range 32768-49151 (each Session = distinct AMS source
-  identity, no manual coordination required).
-
-For multi-process scenarios on a single host needing the same target
-PLC, deploy a local AMS router daemon (Beckhoff's
-`Beckhoff.TwinCAT.Ads.TcpRouter` or open-source `AmsRouterDaemon`) and
-point all Sessions at `127.0.0.1:48898`. The library connects to any
-TCP endpoint; the router multiplexes a single PLC connection.
 
 ---
 
-## API Reference
+## Session behaviour
 
-### Session lifecycle (7)
+What the session does in the situations below, and what was measured on PLCs to decide it.
 
-| Method | Description |
-|--------|-------------|
-| `NewSession(ctx, AMSEndpoint{IP, Port, AMS}, opts...)` | Construct Session with options (no I/O) |
-| `Connect(ctx)` | TCP dial + start goroutines + probe/register route. Local-mode via `WithLocalMode()` option |
-| `Close() error` | Delete notifications, release handles, close TCP, terminal Closed. Implements `io.Closer` |
-| `Reconnect(ctx)` | Re-establish after failure (auto or manual) |
-| `AddRoute(ctx, routeName, username, password)` | Register an AMS route over UDP after construction |
-| `IsDisconnected()` | True while transport is down (auto-reconnect may resolve) |
-| `IsClosed()` | True after `Close()` or a terminal FSM transition (e.g. `SymbolVersionClose`) — Session cannot be reused |
+### Target discovery — connecting without an AmsNetId
 
-### Reading and writing (4)
+A wrong or absent NetID is the most common ADS misconfiguration, and the hardest
+to recognise: the router accepts the TCP socket and then silently drops every
+request, which looks nothing like an addressing mistake. So the address is
+optional — omit `AMS` and the device is asked for it.
 
-| Method | Description |
-|--------|-------------|
-| `ReadFromSymbol(ctx, name)` | Resolve symbol + read + parse to string |
-| `WriteToSymbol(ctx, name, value)` | Resolve + parse string + write |
-| `ReadMultipleSymbols(ctx, names)` | Batch read via SumRead with fallback |
-| `WriteMultipleSymbols(ctx, values)` | Batch write via SumWrite with fallback |
+```go
+// No AMS field at all: NetID and AMS port both come from the device.
+sess, err := ads.NewSession(ctx, ads.AMSEndpoint{IP: "192.168.1.100"},
+    ads.WithRoute("my-route", "Administrator", "1"),
+)
+```
 
-### Notifications (4)
+The probe is the AMS router's identify service — UDP on the route-registration
+port (48899), service id 1. It **registers nothing, needs no route and no
+credentials**, and it answers before any route exists, which is what makes it
+usable to bootstrap a connection rather than only to inspect one. Verified
+against TwinCAT 2.10 (CX), TwinCAT 3.1.4024 (CX) and TwinCAT 3.1.4026 on TC/RTOS,
+all three answering a request that carries a zero source NetID — so discovery
+needs no local configuration either.
 
-| Method | Description |
-|--------|-------------|
-| `AddSymbolNotification(ctx, name, maxDelay, cycleTime, mode, ch)` | Subscribe single symbol |
-| `AddSymbolNotifications(ctx, configs, ch)` | Subscribe many (uses SumAdd internally) |
-| `DeleteDeviceNotification(ctx, handle)` | Unsubscribe one |
-| `SumDeleteDeviceNotification(ctx, handles)` | Unsubscribe many |
+What you get, logged at Info so an operator learns the device's identity from one
+line even when they supplied nothing:
 
-### Symbol discovery (8)
+```
+INFO discovered target AMS address host=192.168.3.118 netID=5.66.133.203.1.1
+     port=851 hostName=CX-4285CB twinCAT=3.1.4024
+```
 
-| Method | Description |
-|--------|-------------|
-| `LoadSymbols(ctx)` | Full discovery — single request (locks PLC task) |
-| `LoadSymbolsSlow(ctx, cfg)` | Full discovery in chunks (PLC-friendly) |
-| `LoadSymbolList(ctx, cfg)` | Symbol names only |
-| `LoadDataTypes(ctx, cfg)` | Datatype definitions only |
-| `BrowseSymbols(path)` | Navigate symbol hierarchy |
-| `ListSymbols()` | Get full symbol map (requires LoadSymbols) |
-| `GetSymbol(ctx, name)` | Get symbol; resolve on-demand if needed |
-| `RefreshSymbols(ctx)` | Reload if version changed |
-| `CheckSymbolVersion(ctx)` | Check version without reload |
+Cold bootstrap, measured end to end against a PLC with an empty route table and a
+fresh boot (~1s):
 
-### SessionOption
+```
+discovered target AMS address netID=5.66.133.203.1.1 port=851 twinCAT=3.1.4024
+route probe failed, registering route      <- no route yet, detected by trying
+registering route localNetID=192.168.3.52.1.1 routeName=my-route
+route registration successful
+TCP reconnected after route registration
+connected: symbol version 1
+```
 
-All options compose — no mutual exclusions. See [README.md → Connection
-options](README.md#connection-options) for the user-facing reference;
-this section covers internal behavior that does not belong in the user
-quick-start.
+Two deliberate refusals:
+
+- **The AMS port is inferred from the reported TwinCAT version, never guessed.**
+  If a device reports no version, `NewSession` fails and tells you to set
+  `AMS.Port` explicitly rather than planting 851 and addressing a runtime that may
+  not exist. Multi-runtime projects (811, 852, …) must set it anyway — the
+  inferred port is logged so that is visible.
+- **The response is the identity of the router answering at that IP**, not "the
+  NetID of the PLC behind it". On an embedded target (a CX, where router and
+  runtime are the same device) those coincide. On an engineering PC or a gateway
+  fronting other PLCs it is that machine's NetID and the PLC you want is an entry
+  in its route table. Nothing in the response distinguishes the two, so nothing
+  here pretends to.
+
+Without credentials and without a route, `Connect` fails — and says why, in the
+error itself rather than only in a log line:
+
+```
+transport dropped during connect to 192.168.3.118: ads: client transport closed
+(a reset right after TCP connect means one of: no route is registered on the PLC
+for our NetID (192.168.3.52.1.1), the target NetID (5.66.133.203.1.1) does not
+exist on this PLC, the route credentials were rejected, or AMS port 851 addresses
+no running runtime)
+```
+
+Use `WithTargetCheck` to verify a NetID you *did* supply against the device — see
+the `WithTargetCheck` doc.
+
+#### Routes are matched by NetID, not by name
+
+A route entry on the PLC authorises a **source AmsNetId** (and the IP it comes
+from). The name is a PLC-side label, so it is needed only to *create* a route —
+never to use one that already exists:
+
+```go
+// Already-provisioned device: no NetID, no route name, no credentials.
+sess, err := ads.NewSession(ctx, ads.AMSEndpoint{IP: "192.168.1.100"})
+```
+
+Consequences worth knowing, all measured on TwinCAT 2.10 and TwinCAT 3.1.4024:
+
+- **Passing a different route name does not create a second entry.** With a route
+  already present for your NetID the probe succeeds and registration is skipped —
+  logged as `route already exists on PLC, skipping registration`. Duplicate entries
+  are one of the ways these devices go mute, so this matters more than it looks.
+- **What must line up is your source NetID.** Without `WithLocalAMS` the library
+  derives it from the host IP, so a pre-registered route has to have been created
+  for *that* NetID. If it was not, the PLC resets the connection and the error names
+  it: `no route is registered on the PLC for our NetID (…)`.
+- **A single failed probe is not taken as proof a route is missing** — it is retried
+  once before falling back to registration, because the first transport attempt
+  after a PLC boot is unreliable (observed on TC2).
+
+Cold bootstrap timings against an empty route table, for reference: ~1.0s on
+TwinCAT 3.1.4024, ~1.2s on TwinCAT 2.10 (including the retry above).
+
+#### If UDP 48899 is blocked
+
+The identify service and route registration share that port, so a firewall in front
+of it removes both — while ordinary ADS traffic, which is TCP 48898 only, keeps
+working. Measured behaviour:
+
+| capability | UDP 48899 blocked |
+|---|---|
+| NetID / port discovery | unavailable — pass `AMS` explicitly |
+| route registration | unavailable — pre-register the route on the PLC, or pass `WithSkipRouteRegistration()` |
+| `WithTargetCheck` verification | skipped, never fatal (see below) |
+| reads, writes, notifications | unaffected |
+
+Discovery fails fast rather than handing back a session that would silently drop
+every request — three attempts inside a 3s budget, then `NewSession` returns:
+
+```
+ads: NewSession: target AMS address incomplete and discovery failed (set remote.AMS
+explicitly if the device does not answer the identify service): identify 192.0.2.1:
+no answer after 3 attempts: ... i/o timeout
+```
+
+Verification is different on purpose: **an unanswered probe is never a failure, in
+any `TargetCheck` mode.** A Windows TwinCAT host was observed serving ADS on TCP
+with UDP 48899 firewalled off, and refusing those sessions over a check that could
+not run would trade a real capability for a diagnostic. Only a definite mismatch is
+reported. The skip is logged at Info, so silence never reads as "verified".
+
+### Runtime state: CONFIG vs RUN
+
+A TwinCAT system in configuration mode has no runtime port. Every request to it
+comes back with AMS error `0x06` (target port not found) — measured on TC3.1.4024 —
+while the **system service** on port 10000 stays up and answers `ADSState=15`
+(CONFIG). So the state can be asked for, just not of the runtime.
+
+The session polls it (at the heartbeat interval, one small request over the
+connection it already has) and behaves accordingly:
+
+| | Behaviour |
+|---|---|
+| `Connect` | **Succeeds.** The session is usable and waits; there is simply no runtime to talk to yet |
+| `LoadSymbols` | **Refuses**, with an error wrapping `ErrRuntimeNotRunning` that names the ADS state |
+| `AddSymbolNotification(s)` | **Accepts and waits**: each item reports `ErrRuntimeNotRunning` with the ADS state, stays requested, and is added when RUN returns |
+| `IsClosed()` | Stays `false` — nothing is wrong |
+| Back in RUN | The poll notices and the same calls start working, with no reconnect and no rebuild |
+
+```go
+if _, err := sess.AddSymbolNotification(ctx, "MAIN.x", 0, 0, ads.TransModeServerOnChange, ch); errors.Is(err, ads.ErrRuntimeNotRunning) {
+    // Not a failure: the PLC is in CONFIG. The subscription stays requested
+    // and starts delivering when the runtime returns to RUN.
+    log.Printf("PLC not running: %v", err)
+}
+```
+
+Note the transition is usually CONFIG → STOP → RUN with a few seconds between, so
+gate on "is it RUN", not "is it CONFIG": the runtime port exists during STOP but is
+not executing.
+
+The gate only ever fires on a positive reading. A device that does not serve the
+system service port behaves exactly as before, and the poll gives up after five
+consecutive failures.
+
+### Online changes
+
+An online change keeps the connection up and, measured on TwinCAT 2 and 3, never moves the symbol version. A variable can change type or move in memory; its handle follows it, but a value decoded with the old type is wrong without any error. For example, a DINT that became an INT still answers with four bytes, two of them left over.
+
+The session watches the PLC's online-change counter from the moment it connects, also when it only polls:
+
+| PLC | Counter |
+|---|---|
+| TwinCAT 3 | `TwinCAT_SystemInfoVarList._AppInfo.OnlineChangeCnt` |
+| TwinCAT 2 | `.SYSTEMINFO.ONLINECHANGECOUNT`, present when the project uses TcSystem.lib |
+
+When the counter moves:
+
+1. `WithOnSymbolVersionChanged` fires with `ReasonOnlineChange`.
+2. Until the check below is done, every notification sample carries `Update.Stale` with `ReasonOnlineChange`, and `ReadFromSymbol`, `ReadMultipleSymbols`, `WriteToSymbol` and `WriteMultipleSymbols` wait.
+3. The symbols in use (subscribed, or read before) are compared with what the PLC has now: type, size, address and the type definitions. Only the ones that differ are dropped from the cache and re-subscribed; the others keep running.
+4. The check runs a second time one second later, because TwinCAT 2 moves the counter before it rewrites its symbol table.
+
+The wait lasts about one second on each online change. Every `ReadMultipleSymbols` also carries the counter and the symbol version as two extra items, so a poll never returns values read before an online change was noticed, nor, under the default `SymbolVersionAutoReload`, before a full download was. On the lab PLCs this costs under half a millisecond per poll.
+
+A symbol version change (a full download, and on TwinCAT 2 a runtime restart) runs the same comparison under the default `SymbolVersionAutoReload`. Every symbol handle is dropped at once and taken again on next use. Only subscriptions whose symbol changed are re-subscribed; the others keep delivering. A session that resolves symbols on demand uploads no symbol table for this. If the PLC is not in RUN, the check waits for RUN. A check the PLC does not answer is tried again after 1, 2 and 4 seconds. After that, all symbols are reloaded the way the session first loaded them, and everything is re-subscribed.
+
+A PLC without either counter (TwinCAT 2 without TcSystem.lib) gets one Warn per session, and the symbols in use are checked every minute instead. Between two checks, a type change can deliver wrong values. Load such changes with a full download, or add TcSystem.lib to the project.
+
+### Diagnosing a dropped connection
+
+A TCP drop has two very different meanings, and they used to look identical — both surfaced as
+`ErrTransportClosed` with a hint naming the route. The session now classifies them by whether the
+connection ever carried an AMS frame, and reports the verdict in the log for every drop, and as a
+sentinel on the error `Connect` returns:
+
+| Verdict | Sentinel | What it means | Where to look |
+|---|---|---|---|
+| Never served | `ErrRouteNotServed` | The connection was dropped without carrying a single frame | Route for our NetID, target NetID, credentials, AMS port, or another client on this host IP holding the router's single per-host TCP slot |
+| Established drop | `ErrEstablishedDropped` | The connection had been delivering frames and was then dropped | Not the route — it was demonstrably being served. Eviction by another client on this IP, a runtime restart, or the network path |
+
+```go
+if err := sess.Connect(ctx); err != nil {
+    switch {
+    case errors.Is(err, ads.ErrEstablishedDropped):
+        // the route worked a frame ago; do not go hunting route tables
+    case errors.Is(err, ads.ErrRouteNotServed):
+        // addressing or route problem
+    }
+}
+```
+
+**Scope of the sentinels:** they are attached to the error `Connect` returns when the transport
+drops during a connect. A drop on an already-running session is handled by the reconnect
+machinery and does not surface an error to the caller — RPCs issued in that window still fail
+with `ErrTransportClosed`, and the verdict for that drop is in the log line below.
+
+Both log lines carry `localPort`, `framesPrimary`, `framesPeer` and `uptime` at INFO, so a drop
+can be correlated against a packet capture after the fact. Note `framesPeer`: on a device that
+answers only on the connection it opens to us (see [Peer-route devices](#peer-route-devices)), the primary socket
+carries no frames at all, so the verdict counts frames on either socket.
+
+A connection that keeps dropping is throttled across reconnect cycles, not just within one:
+anything that fails to stay up for 60s counts as a flap and escalates through the
+`WithBackoff` tiers, up to `MaxInterval` (30s by default). Lower `MaxInterval` if stream
+continuity during a flapping episode matters more than sparing the PLC's socket table.
+
+### Peer-route devices
+
+Some devices treat their route to this host as a *peer* route: they accept our TCP
+connection, process our requests, and then send every response over a connection
+**they** open to us on 48898. Measured on TC3.1.4026 (TC/RTOS); TC2 2.10 and
+TC3.1.4024 answer on our connection instead. A client that cannot accept the
+inbound connection sees every request time out, and Beckhoff's own Linux AdsLib
+never listens, so it cannot talk to such a device at all.
+
+Nothing needs configuring: when a Connect proves the device is otherwise silent,
+the session binds the AMS port, discovers the device is answering there, and
+carries on — announced at `WARN`, because a device in this state is worth an
+operator's attention. `WithAmsPeerListen(port)` picks a different port;
+`WithoutAmsPeerFallback()` refuses to bind at all, for hosts where a local TwinCAT
+router owns 48898.
+
+The fact is remembered per process, keyed by host and port: learning it costs a
+probe timeout plus the route-activation budget (~18s), and every later session to
+the same device skips straight to listening (~1s) and registers no route it does
+not need.
+
+### Subscriptions that stop silently
+
+Restarting a TwinCAT runtime, or toggling CONFIG and back, kills every notification
+a client holds **without anything observable happening**: measured on TC3.1.4024
+across CONFIG → RUN with no program change, three runs including a fully passive
+listener, the TCP connection survives, the symbol version is unchanged, ADS state
+reads back identical, no error and no terminal sample arrives — and the
+subscriptions never deliver again. 210 samples, then silence.
+
+Silence alone proves nothing either, because an on-change subscription on a
+constant symbol is legitimately silent forever. So the session keeps one internal
+CYCLIC subscription on the symbol-version group: TwinCAT pushes those on a timer
+regardless of change, which makes *its* silence conclusive. On that same transition
+the beat and the caller's samples stop in the same second.
+
+Missing five intervals (default 2s each) means the subscriptions are treated as
+dead and re-established from the stored configs — no polling, no caller
+involvement, and the PLC does the sending. Cost: one notification handle and one
+byte per interval. Silence is counted in ticks of a monotonic ticker, so a
+wall-clock step (an RTC-less box syncing NTP, a resumed VM) cannot fake it.
+
+Recovery backs off as it fails, and while the runtime is known to be out of RUN
+it waits without attempting anything; the subscriptions stay requested
+throughout. A re-subscribe the PLC accepts but drops again within two
+windows counts as failed too. See
+[PERFORMANCE.md](PERFORMANCE.md#what-the-session-detects)
+for what else is detected and what is not.
+
+A TwinCAT CE 2.10 PLC drops every subscription of a client when it cannot send to
+it for a moment, for example during a short Wi-Fi drop: with 200 subscriptions at
+100 ms a 2 s stall is enough. The connection stays up and reads keep working, but
+no notification arrives again until the subscriptions are added anew. The PLC
+answers the deletes of the old handles with `0x715` (client not registered), and
+the session then re-adds every subscription, and logs that the PLC dropped the
+client. The gap is the heartbeat's detection time plus about a
+second. A TwinCAT 2.11 PLC and TwinCAT 3 PLCs held a 10 s stall and sent the
+backlog afterwards. Use a wired link to such a PLC, or poll, if the gap matters.
+See [PROTOCOL.md](PROTOCOL.md#send-stall-on-twincat-ce-210).
+
+Notification delivery is **non-blocking**: if the receiver's channel is full, the notification is dropped and a warning is logged. This prevents goroutine accumulation and ensures the receive pipeline is never stalled by a slow consumer.
+
+**Sizing your channel buffer:**
+
+```go
+// Small buffer — fine for low-frequency or on-change notifications
+ch := make(chan *ads.Update, 64)
+
+// Large buffer — recommended for high-frequency cyclic notifications
+// (e.g. 100 symbols × 10ms cycle = 10,000 notifications/sec)
+ch := make(chan *ads.Update, 4096)
+```
+
+If you see `"notification dropped (channel full)"` warnings, either:
+1. Increase the channel buffer size
+2. Consume notifications faster (dedicated drain goroutine)
+3. Reduce the notification cycle time on the PLC side
+
+### One Session per source IP per PLC
+
+TwinCAT PLCs enforce a **single active TCP connection per source IP** on their ADS server (TCP/48898). This is a server-side constraint outside the library's control. Documented in [Beckhoff/ADS#49](https://github.com/Beckhoff/ADS/issues/49), [Beckhoff/ADS#72](https://github.com/Beckhoff/ADS/issues/72), [jisotalo/ads-client#47](https://github.com/jisotalo/ads-client/issues/47).
+
+What this means concretely:
+
+- ✅ **One process, one Session to one PLC** — supported, the normal case.
+- ✅ **One process, multiple Sessions to *different* PLCs** — supported (each PLC sees one client).
+- ❌ **Multiple Sessions to the *same* PLC from the same host IP** — second Session's TCP gets reset; if it sends `AddRoute` UDP, the first Session's existing TCP also gets closed by the PLC. This holds regardless of distinct AMS NetIDs, distinct AMS ports, distinct route names, or whether routes are pre-registered.
+- ❌ **Multiple processes on the same host, each opening a Session to the same PLC** — same constraint; whichever process connects last wins.
+
+Workarounds for multi-process / multi-Session-same-PLC:
+
+1. **Distinct source IPs.** Deploy each process behind its own network namespace / container with bridge networking, so each has a unique IP from the PLC's perspective.
+2. **`WithLocalBindIP(ip)`** if the host has multiple NICs or IP aliases — pin each Session to a distinct local IP. Requires admin-configured network setup.
+3. **Local AMS router daemon** (Beckhoff's recommended pattern) — run [`Beckhoff.TwinCAT.Ads.TcpRouter`](https://www.nuget.org/packages/Beckhoff.TwinCAT.Ads.TcpRouter) or the open-source [AmsRouterDaemon](https://github.com/Beckhoff/ADS) on the host; client processes connect to `127.0.0.1:48898` and the daemon multiplexes a single connection to the PLC. The library does not bundle a router — it is a separate sidecar.
+
+
+---
+
+## Option notes
+
+
+All options compose; none excludes another. Each option's godoc is the user reference.
 
 - `WithBackoff(cfg)` shares its `BackoffConfig` validator with the
   caller-side `Validate()` method — invalid configs are rejected at
@@ -1091,132 +1353,162 @@ quick-start.
   `WithRoute(...)`. Useful when an options chain is built uniformly
   for many Sessions and only one needs to opt out.
 
-### Client (raw RPC, escape hatch)
-
-`Client` is exposed for power users who need direct protocol access. Typical apps use `Session` only.
-
-Lifecycle:
-
-| Method | Description |
-|--------|-------------|
-| `Dial(...)` | Connect a raw Client |
-| `Close() error` | Tear down sockets + goroutines |
-| `SetOnDrop(fn)` | Register unexpected-drop callback |
-| `SetNotificationHandler(fn)` | Register notification dispatcher |
-| `ReleaseHandle(ctx, handle)` | Release a symbol handle |
-
-Raw RPC (every method takes `ctx context.Context` as first arg):
-
-| Method | Description |
-|--------|-------------|
-| `Read(ctx, group, offset, length)` | ADS Read |
-| `Write(ctx, group, offset, data)` | ADS Write |
-| `WriteRead(ctx, group, offset, readLen, data)` | ADS ReadWrite |
-| `ReadState(ctx)` | ADS / device state |
-| `ReadDeviceInfo(ctx)` | Device name + version |
-
-Sum-batch (with fallback):
-
-| Method | Description |
-|--------|-------------|
-| `SumRead(ctx, requests)` | 0xF084 → 0xF083 → individual |
-| `SumWrite(ctx, requests)` | 0xF081 → individual |
-| `SumAddDeviceNotification(ctx, requests)` | 0xF085 → individual + mode downgrade |
-| `SumDeleteDeviceNotification(ctx, handles)` | 0xF086 → individual |
-
-Process I/O / discovery: `ReadProcessInput`, `ReadProcessOutput`, `WriteProcessOutput`, `DownloadInChunks`, `GetSymbolInfoByName`, `GetHandleByName`, `GetSymbolUploadInfo`, `GetSymbolVersion`.
-
-### ClientOption (4)
-
-| Option | Description |
-|--------|-------------|
-| `WithClientLogger(logger)` | Custom logger |
-| `WithClientRequestTimeout(d)` | Per-request timeout |
-| `WithNotificationHandler(fn)` | Construction-time notification dispatcher |
-| `WithOnDrop(fn)` | Construction-time form of `Client.SetOnDrop()` |
-
 ---
 
-## Connection Lifecycle
+## Development
 
-```text
-1. NewSession(ctx, AMSEndpoint{...}, opts...)   configure target, source, timeouts, options
-       │
-       ▼
-2. Connect(ctx)                     TCP dial → probe route → register if needed
-       │                            → start listen + transmitWorker
-       │                            FSM: Constructed → Connecting → Connected
-       │
-3. [optional] LoadSymbols(ctx) /    full discovery
-   LoadSymbolsSlow(ctx, cfg) /      chunked discovery (PLC-friendly)
-   LoadSymbolList(ctx, cfg) /       names only
-   LoadDataTypes(ctx, cfg)          datatypes only
-       │
-       ▼
-4. Use the Session:
-   ReadFromSymbol / WriteToSymbol   on-demand resolution + epoch retry
-   AddSymbolNotifications           batched subscribe via 0xF085 (or fallback)
-   BrowseSymbols(path)              requires step 3
-       │
-   ┌───┴── (online change) ──────────────────────┐
-   │  detection set hit (R-CACHE-009)            │
-   │  strategy AutoReload:                       │
-   │    FSM: Connected → Reloading → Connected   │
-   │    bump epoch + LoadSymbols + resubscribe   │
-   │  strategy Close:                            │
-   │    fire OnDisconnect + Close()              │
-   │  strategy Ignore:                           │
-   │    mark stale; surface error to caller      │
-   └─────────────────────────────────────────────┘
-       │
-   ┌───┴── (TCP drop) ───────────────────────────┐
-   │  OnDisconnect fires (CAS-gated)             │
-   │  FSM: Connected → Disconnected →            │
-   │       Reconnecting → Connected              │
-   │  if autoReconnect=true:                     │
-   │    reconnect manager loops with backoff     │
-   │    reset capability flags                   │
-   │    re-probe / register route                │
-   │    reload symbols (graceful skip)           │
-   │    filter + resubscribe notifications       │
-   │    bump epoch                               │
-   │    OnReconnect fires                        │
-   │  if autoReconnect=false:                    │
-   │    caller must call Reconnect() manually    │
-   └─────────────────────────────────────────────┘
-       │
-       ▼
-5. Close()                          terminal: FSM → Closed; Session not reusable
+### Prerequisites
+
+- Go 1.26+
+- [golangci-lint](https://golangci-lint.run/docs/welcome/install/) v2.15.0, the version CI pins
+- [gremlins](https://github.com/go-gremlins/gremlins), for `make mutation` only
+
+### Before pushing
+
+Run all checks locally — this mirrors what CI does on every PR:
+
+```bash
+make all        # format, lint, vet, test
 ```
 
----
+Or run individual targets:
 
-## Data Types
+```bash
+make fmt        # format code (gofumpt + gci, from .golangci.yml)
+make lint       # run golangci-lint, including the integration-tagged files
+make vet        # run go vet with no tags, integration and symbol_version_hardware
+make test       # run tests
+make test-race  # run tests with race detector
+make test-cover # run tests with coverage report
+make build      # build all packages
+make mutation   # mutation-test the lines changed since main (BASE=<commit> to change)
+```
 
-Parsed PLC types serialized via `symbol_codec.go`:
+### Lint policy
 
-| PLC Type       | Size    | Go representation          |
-|----------------|---------|----------------------------|
-| BOOL           | 1 byte  | `"true"` / `"false"`       |
-| BYTE, USINT    | 1 byte  | Unsigned 0–255             |
-| SINT           | 1 byte  | Signed −128 to 127         |
-| UINT, WORD     | 2 bytes | Unsigned 0–65535           |
-| INT            | 2 bytes | Signed −32768 to 32767     |
-| UDINT, DWORD   | 4 bytes | Unsigned 32-bit            |
-| DINT           | 4 bytes | Signed 32-bit              |
-| ULINT, LWORD   | 8 bytes | Unsigned 64-bit            |
-| LINT           | 8 bytes | Signed 64-bit              |
-| REAL           | 4 bytes | 32-bit float               |
-| LREAL          | 8 bytes | 64-bit float               |
-| STRING         | varies  | Null-terminated string (write clamps to Length−1 for terminator) |
-| WSTRING        | varies  | UTF-16 null-terminated     |
-| TIME           | 4 bytes | `HH:MM:SS.sss`             |
-| TOD            | 4 bytes | `HH:MM`                    |
-| DATE           | 4 bytes | `YYYY-MM-DD`               |
-| DT             | 4 bytes | `YYYY-MM-DD HH:MM:SS`      |
+`.golangci.yml` is strict: govet with all analyzers, all staticcheck checks, gosec,
+noctx, nilerr, revive rules and more. A pull request needs `0 issues`. A `//nolint`
+must name the linter and say why (nolintlint checks this).
 
-Structs, function blocks, and arrays are recursively expanded and serialized as JSON.
+One linter is switched off, with the reason in the config: errname, which would rename
+the exported `ReturnCode*` values and break every caller that names one.
 
-Enum types use their underlying base type. TC2 flattens enums to INT/DINT in the symbol table; TC3 preserves full enum metadata.
+### Rules the tests check
 
-The codec accepts `ADST_` symbol prefixes returned by some PLC builds (e.g. `ADST_INT16`) as aliases for the canonical type names.
+Some rules are tests, so `make test` fails when code breaks them:
+
+| Test | Rule |
+|------|------|
+| `TestCommentBlocksAtMostTwoLines` | Comments are at most 2 lines; doc comments on exported API at most 4. Older files keep a per-file count in `testdata/comment_blocks.txt` that may only go down. Make the code say it before writing a longer comment. |
+| `TestNoWallClockArithmetic` | Durations use the monotonic clock. |
+| `TestRequirementsTrace` | Every requirement names tests that exist (skipped where the requirements list is not checked out). |
+| `Test*GridMatchesTable` | The state-table grids in the doc comments match the tables. |
+| `TestErrorCatalogueMatchesDoc` | `ERRORS.md` matches the error-code catalog. |
+
+Generated files are rewritten with a flag, and the diff shows what changed:
+
+```bash
+go test -run Grid -update-grids .                                       # state-table grids
+go test -run ErrorCatalogue -update-errors .                            # ERRORS.md
+go test -run TestCommentBlocks -update-comment-baseline .               # lower the comment baseline
+```
+
+### Fuzz tests
+
+`FuzzSubsMachine` and `FuzzConnMachine` drive the subs and conn tables with random legal
+event sequences, then let a healthy PLC answer; the table must answer every caller and end
+converged or ready. The seed corpus runs with `make test`; to search further:
+
+```bash
+go test -run '^$' -fuzz '^FuzzSubsMachine$' -fuzztime 5m .
+go test -run '^$' -fuzz '^FuzzConnMachine$' -fuzztime 5m .
+```
+
+A failing input lands in `testdata/fuzz/<name>/` and runs with every `go test` after.
+
+### Mutation tests
+
+`make mutation` runs [gremlins](https://github.com/go-gremlins/gremlins) on the lines
+changed since a base commit. Each mutant runs the whole test suite (about 100 s), so
+a run over the whole package takes hours; the changed lines of a pull request take
+minutes. The script works in a fresh clone, because gremlins copies the directory
+once per worker. Results go to `mutation-<commit>.json`.
+
+### Network requirements
+
+| Port | Protocol | Direction | Purpose | Configurable |
+|------|----------|-----------|---------|--------------|
+| 48898 | TCP | Client → PLC | ADS data (commands, responses, notifications) | Yes (`NewSession` port param) |
+| 48899 | UDP | Client → PLC | AMS route registration (`WithRoute`) | No (Beckhoff fixed) |
+
+Both ports must be open in firewalls between the client and PLC. If only TCP 48898 is open,
+ADS works with pre-existing routes but `WithRoute` cannot register new ones.
+
+### Docker / Container deployment
+
+Only route credentials are needed — `WithHostIP` and `ADS_LOCAL_AMS` are optional:
+
+```go
+target, _ := ads.NewAMSAddress(targetAMS, 851)
+sess, _ := ads.NewSession(ctx, ads.AMSEndpoint{IP: plcIP, Port: 48898, AMS: target},
+    ads.WithRoute("my-route", "Administrator", "password"),
+)
+sess.Connect(ctx)
+```
+
+The PLC stores the UDP source IP (post-NAT) for the route, not the `computerName` from the
+packet. Auto-derived NetID from the container IP works because ADS uses the existing TCP
+connection for all communication including notifications.
+
+> **Note:** Tested with TwinCAT 3 via Colima on macOS. More extensive testing across
+> TwinCAT versions and container runtimes is ongoing. See [PROTOCOL.md](PROTOCOL.md#routes-and-reply-delivery).
+
+### Integration tests
+
+Integration tests require a real Beckhoff PLC on the network. They are gated behind a build tag and skipped by default.
+
+**Environment file format** (`.env.integration.XXX`):
+
+```bash
+## Required
+ADS_PLC_IP=192.168.0.1          # PLC IP address
+ADS_TARGET_AMS=5.0.0.1.1.1      # PLC AMS NetID
+ADS_TARGET_PORT=851              # AMS port (851 for TC3, 801 for TC2)
+
+## Optional — auto-derived if omitted
+ADS_LOCAL_AMS=192.168.0.100.1.1 # Local AMS NetID (default: auto from local IP)
+ADS_HOST_IP=192.168.0.100       # IP the PLC uses to reach us
+
+## Optional — for auto-creating AMS route
+ADS_ROUTE_USER=Administrator     # PLC admin username
+ADS_ROUTE_PASS=1                 # PLC admin password
+
+## Optional — test-specific symbol names
+ADS_WRITE_BOOL=GVL_WriteTest.bWriteBool
+ADS_READ_COUNTER=GVL_ProcessData.nMasterCycleCounter
+```
+
+**Running integration tests:**
+
+```bash
+# Source env and run all integration tests against a PLC
+set -a && source .env.integration && set +a
+go test -tags integration -v -timeout 60s
+
+# Run a specific test
+go test -tags integration -run TestIntegrationConnect -v -timeout 30s
+```
+
+**Symbol browse test** (`TestBrowseAllSymbols` in `sym_integration_test.go`) — connects to a PLC, loads all symbols slowly (chunked reads with delays to avoid disrupting real-time tasks), and writes a `.var` file documenting every symbol:
+
+```bash
+set -a && source .env.integration && set +a
+go test -tags integration -run TestBrowseAllSymbols -v -timeout 60s
+# → writes plc_192_168_0_1.var (filename derived from ADS_PLC_IP)
+```
+
+The `.var` files list all symbols with name, datatype, size, index group, offset, and comment.
+
+### CI
+
+CI runs on pull requests to `main` with 4 parallel jobs: lint, test (with coverage), test-race, and build (which also runs `go vet` with every build tag). All must pass before merging. Mutation tests and hardware tests do not run in CI.

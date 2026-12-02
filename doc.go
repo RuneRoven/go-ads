@@ -48,8 +48,12 @@
 // # Reading and writing
 //
 // Symbols are resolved by name on first use, together with their datatypes; [Session.LoadSymbols]
-// is only needed to list symbols. Values are strings: numbers as decimal, structs and arrays
-// as JSON.
+// is only needed to list symbols. Values are strings:
+//
+//   - BOOL: "true" or "false"; integers and REAL/LREAL as decimal.
+//   - STRING and WSTRING: the text up to the terminator; a write is cut to the declared length.
+//   - TIME "HH:MM:SS[.fff]", TOD "HH:MM", DATE "YYYY-MM-DD", DT "YYYY-MM-DD HH:MM:SS".
+//   - Enums: their number. Structs, function blocks and arrays: JSON, recursively.
 //
 //	v, err := sess.ReadFromSymbol(ctx, "MAIN.nCounter")
 //	err = sess.WriteToSymbol(ctx, "MAIN.stSetpoint", `{"rSpeed": 1.5, "bEnable": true}`)

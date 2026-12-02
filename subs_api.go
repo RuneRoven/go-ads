@@ -35,7 +35,7 @@ func (sess *Session) AddSymbolNotification(ctx context.Context, symbolName strin
 }
 
 // AddSymbolNotifications subscribes several symbols, results parallel to configs
-// (Skipped: not bound; else Error is the PLC's verdict). See README for retries.
+// (Skipped: not bound; else Error is the PLC's verdict).
 func (sess *Session) AddSymbolNotifications(ctx context.Context, configs []NotificationConfig, ch chan *Update) ([]SumNotificationResult, error) {
 	if len(configs) == 0 {
 		return nil, nil

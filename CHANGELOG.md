@@ -8,8 +8,9 @@ automated versioning and changelog generation.
 
 ## v2.4.0 (unreleased): on-demand datatypes, batched access, and notifications that survive overload
 
-A **minor** release. New API: `WithTaskMonitor`, `ReasonOnlineChange`, `Session.Health`,
-`Session.RouterStatus`, and the error codes (`Code*`, `ERRORS.md`).
+A **minor** release. New API: `WithTaskMonitor`, `WithOnEvent` with its `EventKind` values,
+`ReasonOnlineChange`, `StaleInfo.Code`, `Session.Health`, `Session.RouterStatus`, and the
+error codes (`Code*`, `ERRORS.md`).
 Everything else is behaviour. Each item was tested on four lab PLCs: two TwinCAT 3 (CX8190,
 CX7000) and two TwinCAT 2.
 
@@ -236,6 +237,9 @@ CX7000) and two TwinCAT 2.
   its `Reason`.
 - `WithTaskMonitor` reads the PLC's real-time CPU load, task load and overruns, and warns
   near the limits. It works on TwinCAT 2 and 3.
+- Documentation: the README is an overview; the usage guide is the package documentation
+  on pkg.go.dev; `docs/PERFORMANCE.md` compares polling with notifications on four PLCs;
+  session behaviour and development moved to `docs/IMPLEMENTATION.md`.
 - The library no longer leaves errors in the PLC's event log on every connection. It used to
   look up a task-table entry past the end, and on TwinCAT 2 the TwinCAT 3 name of the
   online-change counter.
