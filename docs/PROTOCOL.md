@@ -1,12 +1,3 @@
-| Mode             | TC2                         | TC3 (ContextMask=0)        | TC3 (ContextMask>0)          |
-|------------------|-----------------------------|----------------------------|------------------------------|
-| ServerCycle (3)  | Works                       | Works, floor = first task  | Works, floor = first task    |
-| ServerOnChange (4)| Works                      | Works, floor = first task  | Works, floor = first task    |
-| ServerCycle2 (5) | ContextMask always 0: fall back to 3 | Fall back to 3     | Works at the owning task's cycle |
-| ServerOnChange2 (6)| ContextMask always 0: fall back to 4 | Fall back to 4   | Works at the owning task's cycle |
-
-go-ads falls back from 5/6 to 3/4 whenever the symbol's ContextMask is 0 (downgrade table 5→3, 6→4).
-
 # ADS/AMS Protocol Specification
 
 Reference documentation for the Beckhoff ADS (Automation Device Specification) protocol, based on the official Beckhoff TwinCAT 3 documentation and empirical testing against TwinCAT 2 and TwinCAT 3 PLCs.
@@ -23,12 +14,14 @@ Reference documentation for the Beckhoff ADS (Automation Device Specification) p
 - [Symbol Flags](#symbol-flags)
 - [Sum Commands (Batch Operations)](#sum-commands-batch-operations)
 - [Transmission Modes](#transmission-modes)
+- [Task Diagnostics](#task-diagnostics)
 - [ADS States](#ads-states)
 - [AMS Ports](#ams-ports)
 - [Return Codes](#return-codes)
 - [TwinCAT 2 vs TwinCAT 3 Differences](#twincat-2-vs-twincat-3-differences)
 - [Packet Walkthrough](#packet-walkthrough)
 - [Secure ADS (ADS over TLS)](#secure-ads-ads-over-tls)
+- [Routes and Reply Delivery](#routes-and-reply-delivery)
 - [Limits and Recommendations](#limits-and-recommendations)
 - [References](#references)
 
@@ -355,11 +348,13 @@ TwinCAT 2 does not include extended data after the strings.
 
 ### ADST_ Data Type IDs
 
-The `DataType` field (offset 16) in the symbol entry header contains a numeric type code from the ADSDATATYPEID enum. This identifies the base type of the variable and is authoritative — even for type aliases (e.g., a `MyFloat` alias of `REAL` will have DataType=4). These codes are defined in TC2_Utilities and work on both TwinCAT 2 and TwinCAT 3.
+The `DataType` field (offset 16) in the symbol entry header contains a numeric type code from
+Beckhoff's `ADSDATATYPEID` enum (PLC library Tc2_Utilities). Names and values below are
+Beckhoff's; the IEC 61131-3 column maps each code to the PLC types that carry it.
 
 | Code | Constant    | IEC 61131-3 Type    |
 |------|-------------|---------------------|
-| 0    | ADST_VOID   | (composite/struct)  |
+| 0    | ADST_VOID   | (reserved)          |
 | 2    | ADST_INT16  | INT                 |
 | 3    | ADST_INT32  | DINT                |
 | 4    | ADST_REAL32 | REAL                |
@@ -372,9 +367,14 @@ The `DataType` field (offset 16) in the symbol entry header contains a numeric t
 | 21   | ADST_UINT64 | ULINT / LWORD       |
 | 30   | ADST_STRING | STRING              |
 | 31   | ADST_WSTRING| WSTRING             |
-| 33   | ADST_BOOL   | BOOL                |
+| 32   | ADST_REAL80 | (reserved)          |
+| 33   | ADST_BIT    | BOOL, BIT           |
+| 65   | ADST_BIGTYPE| structured type     |
 
-Code 0 (ADST_VOID) indicates a composite type (struct, function block, array) — the variable has children and should not be parsed as a scalar. For type aliases and enums, the PLC sends the underlying base type code, not 0.
+Beckhoff documents code 65 (ADST_BIGTYPE) as "structured type"; per Beckhoff, PLC structures and
+arrays (user-defined types) report it and cannot be identified further by this code. That type aliases and enums carry
+their base type's code (a `REAL` alias reporting 4) is not stated by Beckhoff and is unverified
+here.
 
 ### Symbol Flags
 
@@ -388,7 +388,7 @@ The Flags field (offset 20) in the symbol entry is a bitfield:
 | 3      | 0x0008 | TypeGuid      | 16-byte type GUID follows after strings      |
 | 4      | 0x0010 | TComObj       | Symbol is a TcCOM object                     |
 | 5      | 0x0020 | ReadOnly      | Symbol is read-only                          |
-| 8-11   | 0x0F00 | ContextMask   | PLC task context index (0 = no task binding) |
+| 8-11   | 0x0F00 | ContextMask   | PLC task context (0 = default, first task) |
 | 12     | 0x1000 | Attributes    | Attribute pairs follow after type GUID       |
 | 15     | 0x8000 | ExtendedFlags | Additional extended flags present            |
 
@@ -492,8 +492,10 @@ single 0xF003 past the pool grows it and succeeds. Items of one 0xF082 that run 
 `0x716` on most PLCs and `0x710` "symbol not found" on a CX7000, for every name from that point on.
 The next request succeeds. Each refusal is logged in the PLC's event log as
 `CAdsWatchServerR0::AdsParseSymbol no more handles!` / `no more unused handles!`, followed by
-`AdsIncreaseDynSymPool`. The pool keeps its size until the next restart; 20000-27000 handles were
-served after it had grown.
+`AdsIncreaseDynSymPool`. The pool keeps its size until the next restart. No upper limit was
+reached once it had grown: four PLCs (two TwinCAT 2, two TwinCAT 3) served 20,000-27,000 handles
+in the pool test and 24,000-33,000 distinct handles in one session in a separate run (see
+[Symbol handles](#symbol-handles)), without a refusal.
 
 Every failed name lookup is logged there too (`AdsParseSymbol('<name>') symbol not found` /
 `invalid array index`), so a client that probes names that may not exist fills the PLC's log.
@@ -601,26 +603,37 @@ ServerCycle and ServerOnChange are supported on TwinCAT 2 and 3. Beckhoff (AdsTr
 
 Consequences, all measured on TwinCAT 3:
 - **The first task's cycle is the floor.** With a 10 ms first task, a 1 ms CycleTime delivers every 10 ms, even when the variable is written by a 1 ms task. To get 1 ms, the 1 ms task has to be the first task, i.e. `TwinCAT_SystemInfoVarList._TaskInfo[1]` (read `_TaskInfo[1].TaskName` to check). Measured: once the 1 ms task was `_TaskInfo[1]`, ServerCycle at 1 ms delivered every 1.00 ms for 100 tags. The order is fixed when the PLC project is built, sorted by task priority at that time (priority 1 first); the task's ADS port does not matter. Changing a priority and activating the configuration is not enough: the PLC project has to be rebuilt and downloaded before `_TaskInfo[1]`, and with it the notification task, changes.
-- **A disabled first task stops every mode 3/4 notification.** Subscribing still succeeds and returns handles, but no sample arrives, the library heartbeat included. Re-enabling the task, even with no program in it, restores delivery.
+- **A disabled first task stops every mode 3/4 notification.** Subscribing still succeeds and returns handles, but no sample of any mode 3/4 subscription arrives; in-context subscriptions (modes 5/6) on other tasks keep delivering. Re-enabling the task, even with no program in it, restores delivery.
 - CycleTime and MaxDelay apply as documented above the floor (100 ms in, 100 ms out).
 
-TwinCAT 2 delivered 1 ms in modes 3/4 (up to about 100 tags in the lab).
+TwinCAT 2 delivered 1 ms in modes 3/4 (measured up to about 100 tags).
 
 ### InContext Modes (5, 6)
 
 ServerCycle2 (CyclicInContext) and ServerOnChange2 (OnChangeInContext) bind the check to a chosen task instead of the default one. Beckhoff: the cycle-time parameter "is interpreted as task context number ContextMask. This can be important, if the notifications have to be synchron with specific tasks, but should not be used in the default case."
 
-- **The cycle-time field carries the ContextMask, not a time.** Sending a time there (for example 10 ms = 100000 ticks) names a context that does not exist, and TwinCAT 3 refuses the request with `0x070B`. go-ads sends the symbol's ContextMask; earlier versions sent the cycle time, so these modes never worked on TwinCAT 3.
-- **The caller's CycleTime is ignored.** The check runs every cycle of the owning task: with a 1 ms task, ServerCycle2 delivers every 1 ms even when 100 ms was requested.
+- **The cycle-time field carries the ContextMask, not a time.** Sending a time there (for example 10 ms = 100000 ticks) names a context that does not exist, and TwinCAT 3 refuses the request with `0x070B`. Contexts that exist deliver, context 0 (the first task) included; on PLCs with three tasks, contexts 0-2 delivered and 3 and above were refused at subscribe.
+- **No time is requested.** The check runs every cycle of the owning task: with a 1 ms task, ServerCycle2 delivers every 1 ms.
 - **Load is per notification and per task cycle.** On a 1 ms task every registration is checked a thousand times a second, inside that task's real-time budget.
-- **ContextMask 0** (TwinCAT 2, or a symbol bound to the default task): go-ads falls back to mode 3/4 with the caller's CycleTime and logs a Warn.
+- **TwinCAT 2 accepts modes 5/6 and never sends a sample.** Measured on two TwinCAT 2 PLCs with four tasks each: cycle field 0-5 and 100000, on variables of three different tasks, all accepted, no sample ever delivered.
+
+Measured behaviour per mode (TwinCAT 3 on a CX8190 with 3.1.4024 and a CX7000 with 3.1.4026):
+
+| Mode                | TwinCAT 2                       | TwinCAT 3                                          |
+|---------------------|---------------------------------|----------------------------------------------------|
+| ServerCycle (3)     | Works                           | Works; first task's cycle is the floor             |
+| ServerOnChange (4)  | Works                           | Works; first task's cycle is the floor             |
+| ServerCycle2 (5)    | Accepted, never sends a sample  | Cycle field = ContextMask; runs at the owning task's cycle; unknown context refused with `0x070B` |
+| ServerOnChange2 (6) | Accepted, never sends a sample  | Cycle field = ContextMask; runs at the owning task's cycle; unknown context refused with `0x070B` |
 
 ### Notification limits
 
 Beckhoff gives three figures:
 - "We recommend to announce not more than 550 notifications per device. Otherwise increase the payload by working with structures or use sum commands." (ADS protocol)
-- "Per ADS-Port a limited number of 550 notifications are available." 
+- "Per ADS-Port a limited number of 550 notifications are available."
 - "A system limit for server side notification registrations is 1024." (AdsTransMode)
+
+Beckhoff states the 550 figure once per device and once per ADS port.
 
 ### Send stall on TwinCAT CE 2.10
 
@@ -635,7 +648,7 @@ The tolerated stall shrinks with the data rate: 100 notifications at 100 ms surv
 
 ### Registrations per client
 
-The library heartbeat uses one registration of its own. In the lab, 1000 registrations per client worked on all four PLCs at 100 ms; past roughly 1600-1800 a TwinCAT 2 runtime stopped with a page fault instead of returning an error. The PLC cost is per notification rather than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550 separate struct notifications carrying the same 22 KB did not.
+Measured: 1000 registrations per client worked at 100 ms on four PLCs (two TwinCAT 2, two TwinCAT 3); past roughly 1600-1800 a TwinCAT 2 runtime stopped with a page fault instead of returning an error. The PLC cost is per notification rather than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550 separate struct notifications carrying the same 22 KB did not.
 
 ---
 
@@ -645,10 +658,10 @@ Every real-time task has its own ADS port on the target, separate from the PLC r
 
 ### Task ports
 
-| Platform | Where the port comes from | Seen in the lab |
+| Platform | Where the port comes from | Observed |
 |---|---|---|
 | TwinCAT 3 | `TwinCAT_SystemInfoVarList._TaskInfo[n].AdsPort` | 350, 351, 352 (one per task) |
-| TwinCAT 2 | no task table over ADS; the PLC runtime's tasks, listed as Task 0-3 under the run-time in the System Manager's Priorities tab, answer on the runtime port + 1 ... + 4 (Task 0 on 802 for Run-Time 1 on 801; Run-Time 2 has its communication port on 811), in the order of the PLC's `SystemTaskInfoArr`. "Additional Tasks" start at port 301 ([System Manager](https://infosys.beckhoff.com/content/1033/tcsystemmanager/1086539147.html)); on the lab PLCs those slots answered as `NO_NAME_DEVICE` with all counters 0 | 802-805 (four PLC tasks), 301-305 and 340 empty |
+| TwinCAT 2 | no task table over ADS; the PLC runtime's tasks, listed as Task 0-3 under the run-time in the System Manager's Priorities tab, answer on the runtime port + 1 ... + 4 (Task 0 on 802 for Run-Time 1 on 801; Run-Time 2 has its communication port on 811), in the order of the PLC's `SystemTaskInfoArr`. "Additional Tasks" start at port 301 ([System Manager](https://infosys.beckhoff.com/content/1033/tcsystemmanager/1086539147.html)); on the TwinCAT 2 PLCs measured those slots answered as `NO_NAME_DEVICE` with all counters 0 | 802-805 (four PLC tasks), 301-305 and 340 empty |
 
 The order of `_TaskInfo[]` is the task priority as of the last PLC build (see [Transmission Modes](#transmission-modes)); `_TaskInfo[1]` is the task that services ServerCycle/ServerOnChange notifications.
 
@@ -665,8 +678,6 @@ The order of `_TaskInfo[]` is the task priority as of the last PLC build (see [T
 - On TwinCAT 2 the same layout holds for the first three words (cycles, CPU, total), matched against the PLC program's own `SystemTaskInfoArr` exec times; TwinCAT 2.10 leaves the CPU word at 0, and the fourth word is an unrelated large value. Task ports carry no name (`ReadDeviceInfo` answers `NO_NAME_DEVICE`) and there is no cycle time over ADS, so load is computed with the cycle time measured between two reads, and with the total time where CPU time is 0. Checked against a known load on TwinCAT 2.10: with a PLC program burning 70% of a 10 ms task (7.0 ms by its own `SystemTaskInfoArr` reading), the total-time load read 70.2% and the real-time CPU load 78%, as `TC_CpuUsage` reported. Overruns on TwinCAT 2.10 were forced by raising that load to 120% (12.1 ms in the 10 ms cycle): the exceed counter at `0xF200/0x100` on the task's port went from 1 to 536 in step with the PLC program's own count of `cycleTimeExceeded` cycles (also 536), and with the System Manager's exceed counter. The tasks that did not overrun stayed at 0.
 - Other groups answering on task ports, contents unknown: `0xF013`, `0xF015`, `0xF078`, `0xF088`, `0xF091` (TwinCAT 3), `0xF064` (TwinCAT 2).
 
-The library reads these with `Session.TaskStats` (TwinCAT 2 and 3) and, opt-in, `WithTaskMonitor`.
-
 ### Real-time CPU load (port 200)
 
 The real-time system answers on AMS port 200 with the CPU load that the `TC_CpuUsage` function block and XAE's real-time Online tab show:
@@ -675,15 +686,15 @@ The real-time system answers on AMS port 200 with the CPU load that the `TC_CpuU
 |---|---|---|---|---|---|
 | `1` | `6` | 4 | CPU load of the real-time system, % | yes | yes |
 | `1` | `7` | 4 | configured CPU limit for the real-time system, % | yes | yes |
-| `1` | `0xF` | 24 | six words, the block XAE reads: 0, two small values that fluctuate (likely current and peak latency in µs), 0, CPU load %, CPU limit % | refused (`0x0703`) | yes |
+| `1` | `0xF` | 24 | six words, the block XAE reads: 0, two small values that fluctuate (meaning unknown), 0, CPU load %, CPU limit % | refused (`0x0703`) | yes |
 
-Measured: the load at offset 6 equalled the PLC's own `TC_CpuUsage` within 2 percentage points on all four lab PLCs, and the "Real Time Usage" of the TwinCAT 2 System Manager; the limit read 90 and 80 on two TwinCAT 2 PLCs and 100 on two TwinCAT 3 PLCs. The library reads it with `Session.CPUUsage`, and `WithTaskMonitor` warns at 90% of the limit.
+Measured: the load at offset 6 equalled the PLC's own `TC_CpuUsage` within 2 percentage points on four PLCs (two TwinCAT 2, two TwinCAT 3), and the "Real Time Usage" of the TwinCAT 2 System Manager; the limit read 90 and 80 on the two TwinCAT 2 PLCs and 100 on the two TwinCAT 3 PLCs.
 
 ### Symbol handles
 
-A symbol handle belongs to the symbol name, not to the connection. On all four lab PLCs, 300 connections from 300 different AMS source ports that each requested the same 550 names, and closed without releasing them, received the same 550 handle numbers every time; the runtime only counts references, which an earlier probe pushed to 2 million without harm. Reconnects, process restarts and crashed clients therefore do not fill the handle table as long as they ask for the same variables. The table grows with distinct names: each lab PLC handed out 24,000-33,000 distinct handles in one session without refusing.
+A symbol handle belongs to the symbol name, not to the connection. On four PLCs (two TwinCAT 2, two TwinCAT 3), 300 connections from 300 different AMS source ports that each requested the same 550 names, and closed without releasing them, received the same 550 handle numbers every time; the runtime only counts references, which an earlier probe pushed to 2 million without harm. Reconnects, process restarts and crashed clients therefore do not fill the handle table as long as they ask for the same variables. The table grows with distinct names: each of these PLCs handed out 24,000-33,000 distinct handles in one session without refusing.
 
-Handles outlive the TCP connection: a handle taken on a connection that dropped still reads its variable from a new connection, also after 16-20 hours with no contact. Nothing releases it until the runtime restarts or the device is power-cycled, which clear every handle. A client that looks its names up again after a reconnect therefore leaves one reference per name behind on each reconnect. go-ads does that and does not release the old numbers, for two reasons:
+Handles outlive the TCP connection: a handle taken on a connection that dropped still reads its variable from a new connection, also after 16-20 hours with no contact. Nothing releases it until the runtime restarts or the device is power-cycled, which clear every handle. A client that looks its names up again after a reconnect therefore leaves one reference per name behind on each reconnect.
 
 - After a runtime restart that the client did not notice, TwinCAT 3 and TwinCAT 2.11 hand out the same numbers again, to other variables. On two TwinCAT 3 PLCs, 50 of 50 old numbers that overlapped read another variable's value with no error. TwinCAT 3 keeps its symbol version across such a restart, so the version cannot tell.
 - Handles are global, not per client: a second client with another NetID could read and release the first client's handle, after which it was gone for both.
@@ -699,7 +710,7 @@ after a restart, not leaked handles.
 Read `IndexGroup 1, IndexOffset 1`, 32 bytes on AMS port 1:
 `maxMem, maxMemAvail, regPorts, regDrivers, regTransports, debugWindow, mailboxSize, mailboxUsedEntries`
 (u32 each). Beckhoff's `ST_TcRouterStatusInfo` documents only the first four plus a debug flag. On
-the four lab PLCs the mailbox fields read 0, idle and during overloads that dropped every
+four PLCs (two TwinCAT 2, two TwinCAT 3) the mailbox fields read 0, idle and during overloads that dropped every
 notification. `maxMemAvail` returns to its idle value about 2 s after a subscribe, while the PLC
 still has the notifications registered. Router memory therefore reflects messages in flight, not
 registered notifications. `IndexGroup 2, IndexOffset 1` lists the registered AMS ports, 48 bytes
@@ -964,14 +975,9 @@ Unsupported commands return `0x0701` (service not supported).
 
 ### Transmission Modes
 
-| Mode             | TC2                | TC3 (ContextMask=0) | TC3 (ContextMask>0) |
-|------------------|--------------------|----------------------|---------------------|
-| ServerCycle (3)  | Works              | Works                | Works               |
-| ServerOnChange (4)| Works             | Works                | Works               |
-| ServerCycle2 (5) | Silently ignored   | Rejected (0x070B)    | Works               |
-| ServerOnChange2 (6)| Silently ignored | Rejected (0x070B)    | Works               |
-
-TC2 does not return an error for v2 modes — notifications silently never fire. TC3 rejects v2 modes with `0x070B` (InvalidParam) when the symbol's ContextMask is 0. Implementations should auto-fall back to modes 3/4 in both cases (downgrade table 5→3, 6→4).
+See the per-mode table in [InContext Modes (5, 6)](#incontext-modes-5-6). In short: TwinCAT 2
+accepts modes 5/6 and never sends a sample; TwinCAT 3 runs them in the task named by the
+ContextMask.
 
 ### Symbol System
 
@@ -980,7 +986,7 @@ TC2 does not return an error for v2 modes — notifications silently never fire.
 | SymbolUploadInfo2 (0xF00F) | Not available     | Available            |
 | SymbolUploadInfo (0xF00C)  | Available         | Available            |
 | Enum types                 | Flattened to base INT/DINT | Full enum metadata |
-| Chunked symbol download    | May not support   | Supported            |
+| Chunked symbol download    | Unverified        | Supported            |
 | Extended symbol data       | Not present       | TypeGuid, Attributes, ExtendedFlags |
 | ContextMask in flags       | Always 0          | Task index - 1 (0 = first task) |
 
@@ -1119,7 +1125,7 @@ Introduced in TwinCAT 3.1 Build 4024.0. Uses **TLS 1.2 with mutual authenticatio
 
 1. **Self-Signed Certificates (SSC)** — auto-generated, TOFU with SHA-256 fingerprint pinning
 2. **Pre-Shared Keys (PSK)** — TLS-PSK, no certificates needed, no expiration
-3. **Customer CA Certificates** — shared CA trust, most flexible for large deployments
+3. **Customer CA Certificates** — shared CA trust
 
 ### TLS Error Codes
 
@@ -1128,16 +1134,7 @@ Introduced in TwinCAT 3.1 Build 4024.0. Uses **TLS 1.2 with mutual authenticatio
 
 ---
 
-## Limits and Recommendations
-
-| Limit | Value | Source |
-|-------|-------|--------|
-| Max sub-commands per sum request | 500 | Beckhoff documentation |
-| Max notifications per device | 550 | Beckhoff recommendation |
-| AMS router response buffer | 2 MB (default) | Configurable via `ADS.Config::RESPONSE_SIZE_LIMIT` |
-| AddDeviceNotification request size | 40 bytes | Fixed by protocol |
-| AMS/TCP header | 6 bytes | Fixed |
-| AMS header | 32 bytes | Fixed |
+## Routes and Reply Delivery
 
 ### Network Ports
 
@@ -1155,67 +1152,85 @@ UDP port 48899 is used for route management. Packet format:
 - Header: cookie `0x71146603` + invoke ID + service ID + AMS address + tag count
 - Tags: NetID, password, computer name, route name, username
 
-#### Route Registration Behavior (Observed)
+#### What a route stores (observed)
 
-**PLC stores the UDP source IP, not the `computerName` tag.** When a route is registered
-from inside a Docker container (bridge mode), the PLC records:
-- **AMS NetID**: from the packet's NetID tag (e.g., `172.17.0.2.1.1` — the container IP)
-- **IP address**: from the UDP packet's source IP after NAT (e.g., `192.168.3.52` — the host IP)
+Measured on TwinCAT 3.1 build 4026 with the client in a container behind NAT (bridge network):
 
-The `computerName` tag in the packet appears to be ignored for IP resolution. This has
-important implications for containerized deployments.
+- The route stores the NetID from the packet's NetID tag and, as its address, the source IP of
+  the UDP packet after NAT. A NetID built from the container's own, unreachable IP worked.
+- A host IP or `computerName` tag in the packet did not change the stored address.
+- With no route for the source NetID, the PLC closes the TCP connection on the first ADS
+  command; the client sees `EOF` or `connection reset by peer`.
+- TCP connections opened before the route existed may be reset by the PLC after registration.
+- Credentials (user name, password) are needed only to create a route. With the route present,
+  a client using that route's NetID connected on the first attempt without credentials and
+  without registering again.
 
-#### Docker / Container Deployment
+On TwinCAT 2 (one PLC, same NAT setup) replies arrived only when the advertised host IP was
+reachable from the PLC; with an unreachable or fictional one, registration reported success and
+every request then timed out (see [Reply delivery](#reply-delivery)). Unresolved: whether
+TwinCAT 2 stores the advertised IP as the route address or the UDP source IP as TwinCAT 3 does.
+Both TwinCAT 2 runs with a reachable IP reused a route that already existed, so creating a fresh
+route with a reachable IP was not observed directly.
 
-**Minimum configuration**: only route credentials are needed; an explicit
-local AMS NetID is optional because clients can derive one from the local
-TCP socket IP at runtime.
+#### Route table
 
-**Wire-level sequence:**
-1. TCP connects to PLC; client derives a local NetID from the container IP (e.g., `172.17.0.2.1.1`)
-2. UDP route registration → PLC stores `NetID + UDP source IP` (post-NAT = host IP)
-3. TCP reconnects after route registration (PLC may reset pre-route connections)
-4. ADS commands carry the derived NetID → PLC matches route → accepts
-5. Notifications delivered over the existing TCP connection → no reverse connection needed
+- `ListRoutes` on AMS port 10000 reads the runtime route table.
+- Restarting TwinCAT clears runtime-only route entries and reloads `StaticRoutes.xml`.
+- `DeleteRoute` (0x322) reports success without deleting on some firmware (firmware versions not
+  recorded).
+- The route dialog's `Unidirectional` checkbox controls whether the runtime accepts ADS calls
+  from the peer ("TwinCAT will not accept any ADS command calls from the opposite target system
+  via the associated route"), not which socket it answers on.
 
-| Scenario | NetID | Route IP | Works? |
-|----------|-------|----------|--------|
-| Bare metal | Host IP-based (e.g., `192.168.3.52.1.1`) | Host IP | Yes |
-| Docker (auto-derived) | Container IP-based (e.g., `172.17.0.2.1.1`) | Host IP (via NAT) | Yes |
-| Docker (explicit AMS) | Any chosen NetID | Host IP (via NAT) | Yes |
-| Docker, no credentials | Any | No route created | **No** |
-| Docker, UDP port 48899 blocked | Any | Can't register | **No** |
+### Route resolution
 
-**Key findings from Docker bridge testing (Colima/macOS, April 2025):**
-1. Derived NetID from container IP works — PLC accepts ADS commands and
-   sends notifications over the existing TCP connection
-2. Caller-supplied "host IP" tags do not affect route IP — PLC uses the UDP source IP regardless
-3. Route credentials are **required** — without them, no route is created and the PLC
-   closes the TCP connection (EOF / connection reset) on the first ADS command
-4. An explicit local AMS NetID is **optional** — a derived NetID from the container works
-5. UDP port 48899 must be open — route registration is UDP-based and cannot fall back to TCP
-6. TCP port 48898 is used for ADS data — must be open
-7. When the PLC has no route for a source NetID, it closes the TCP connection immediately.
-   The error appears as `EOF` or `connection reset by peer` — this typically means a
-   missing or expired AMS route, not a network issue
+- **Inbound connections are accepted by source IP.** A connection is accepted when its source
+  IP is the address of a route. One IP may be the address of several routes, so it may allow
+  several NetIDs.
+- **The last two NetID octets are a sub-address.** `x.x.x.x.1.1` and `x.x.x.x.9.9` are the same
+  target and share one route. Measured on TwinCAT 2: a never-registered NetID ending in `.9.9`
+  was served through the existing route of the same host's `.1.1` NetID.
 
-**Note:** These observations are based on testing with TwinCAT 3 (TC3.1 build 4026) via
-Colima on macOS. More extensive testing across TwinCAT versions, native Linux Docker, and
-Kubernetes is needed to fully validate these findings. The `computerName` field may still
-be relevant for other route management scenarios (e.g., TwinCAT route manager UI display).
+### Reply delivery
 
-#### Connect/Route Ordering
+The router sends a reply over a live connection it holds for the target NetID. When it holds
+none, it dials the address stored in the route on TCP 48898. Both branches were seen on the same
+TwinCAT 3 device; which one is taken depends on the router's state, not on the TwinCAT version.
 
-Route registration must happen **before** any ADS commands. If no route exists when the
-first ADS command is sent, the PLC closes the TCP connection immediately (EOF or
-connection reset). A lightweight ADS command like `GetSymbolVersion` (index group 0xF008)
-can be used to probe whether a route already exists before attempting registration.
+- **TwinCAT 2** (one PLC, client behind NAT): replies were delivered by dialing the address
+  stored in the route. Behind NAT with an unreachable address, route registration reported
+  success, the TCP connection was re-established, and every request timed out with no
+  connection error.
+- **TwinCAT 3** (CX7000, 3.1.4026): for weeks the device answered only on connections it opened
+  to the client on 48898. Requests were accepted on the client's connection; the responses
+  arrived on the device's own. A client that only dials out lost every reply and saw timeouts on
+  a healthy TCP connection.
+- **It stopped.** A retest of the same device, firmware unchanged and with a listener on the
+  client to count dial-backs, saw 0 inbound connections: `ListRoutes` and a connect on port 851
+  were answered on the client's connection. A CX8190 with 3.1.4024 behaved the same. Between
+  the two runs, extra routes (several of them covering the same source IP as the real client)
+  had been removed, leaving four. Suspected cause, unconfirmed: several routes for one source IP
+  make it ambiguous which NetID an inbound connection registers under, so the router finds no
+  live connection for the NetID it replies to. Not separated from a plainer cause: a restart
+  alone clears runtime-only entries, and whether the device was restarted between the runs is
+  unknown.
 
-Routes persist across PLC reboots in most configurations but may be lost in some environments
-(e.g., TwinCAT CE devices, certain VM configurations).
+While replies came over the client's connection (TwinCAT 3.1.4026), notifications did too.
+Whether notifications also follow the dial branch was not measured separately.
 
-For an implementation that handles route registration and reconnection
-end-to-end, see this repository's [IMPLEMENTATION.md](IMPLEMENTATION.md).
+---
+
+## Limits and Recommendations
+
+| Limit | Value | Source |
+|-------|-------|--------|
+| Max sub-commands per sum request | 500 | Beckhoff documentation |
+| Notifications | 550 recommended (per device, or per ADS port; Beckhoff states both) | Beckhoff, see [Notification limits](#notification-limits) |
+| Server-side notification registrations | 1024 (system limit) | Beckhoff (AdsTransMode) |
+| AddDeviceNotification request size | 40 bytes | Fixed by protocol |
+| AMS/TCP header | 6 bytes | Fixed |
+| AMS header | 32 bytes | Fixed |
 
 ---
 
@@ -1227,3 +1242,5 @@ end-to-end, see this repository's [IMPLEMENTATION.md](IMPLEMENTATION.md).
 - [Beckhoff InfoSys: ADS Return Codes](https://infosys.beckhoff.com/content/1033/tc3_ads_intro/374277003.html)
 - [Beckhoff InfoSys: Secure ADS](https://infosys.beckhoff.com/content/1033/tc3_grundlagen/6798095243.html)
 - [Beckhoff Secure ADS Manual (PDF)](https://download.beckhoff.com/download/document/automation/twincat3/Secure_ADS_EN.pdf)
+- [Beckhoff InfoSys: ADSDATATYPEID (Tc2_Utilities)](https://infosys.beckhoff.com/content/1033/tcplclib_tc2_utilities/35330059.html) — ADST_ data type codes
+- [Beckhoff InfoSys: SYMINFOSTRUCT (Tc2_Utilities)](https://infosys.beckhoff.com/content/1033/tcplclib_tc2_utilities/35374603.html) — structures and arrays report ADST_BIGTYPE
