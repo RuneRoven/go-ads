@@ -156,7 +156,7 @@ func (m *subsLedger) item(it subsItem) []action {
 		return m.bind(it.Key, r, it.Handle)
 	}
 	if it.Handle != 0 {
-		m.reclaim(subsItem{Handle: it.Handle}, false) // the PLC holds it despite the error
+		m.reclaim(it, false)
 	}
 	if r == nil {
 		return nil
@@ -298,7 +298,7 @@ func (m *subsLedger) oweUnreached(hs []uint32) []action {
 	dropped := 0
 	for _, h := range hs {
 		for _, w := range m.waiters {
-			if w.codes != nil && slices.Contains(w.handles, h) {
+			if w.codes != nil && slices.Contains(w.handles, w.name(h)) {
 				w.err = notReached
 			}
 		}
@@ -352,16 +352,22 @@ func (m *subsLedger) fill(key subKey, res SumNotificationResult) {
 	}
 }
 
+// name is the number the caller used for live handle h: its alias, or h.
+func (w *subsWaiter) name(h uint32) uint32 {
+	if named, ok := w.via[h]; ok {
+		return named
+	}
+	return h
+}
+
 func (m *subsLedger) fillDelete(h uint32, code ReturnCode) {
 	for _, w := range m.waiters {
-		if named, ok := w.via[h]; ok {
-			h = named
-		}
-		if w.codes == nil || !slices.Contains(w.handles, h) {
+		name := w.name(h)
+		if w.codes == nil || !slices.Contains(w.handles, name) {
 			continue
 		}
-		if _, done := w.codes[h]; !done {
-			w.codes[h] = code
+		if _, done := w.codes[name]; !done {
+			w.codes[name] = code
 		}
 	}
 }
@@ -580,7 +586,7 @@ func (m *subsLedger) released(ev subsEvent) []action {
 // reclaim takes the handle of an add answered too late to be used: the PLC
 // holds it, so it is owed to the next connection, or deleted on this one.
 func (m *subsLedger) reclaim(it subsItem, offline bool) {
-	if it.Err != nil || it.Handle == 0 {
+	if it.Handle == 0 { // a handle with an error is still held by the PLC
 		return
 	}
 	if _, ours := m.live[it.Handle]; ours {

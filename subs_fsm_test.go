@@ -22,6 +22,7 @@ type subsFakePLC struct {
 	adds      []string
 	deletes   []uint32
 	deleteC   ReturnCode
+	unreached bool     // deletes reach no PLC
 	beats     []uint32 // heartbeat handles handed out, in order
 	beatErr   error    // the next heartbeat registrations fail with this
 }
@@ -101,7 +102,12 @@ func (r *subsRig) run(acts []action) {
 			r.queue = append(r.queue, out...)
 		case actDeleteHandles:
 			codes := map[uint32]ReturnCode{}
+			var unreached []uint32
 			for _, h := range a.Handles {
+				if r.plc.unreached {
+					unreached = append(unreached, h)
+					continue
+				}
 				r.plc.deletes = append(r.plc.deletes, h)
 				codes[h] = r.plc.deleteC
 			}
@@ -109,7 +115,7 @@ func (r *subsRig) run(acts []action) {
 			if a.Release {
 				kind = subsKindReleased
 			}
-			r.queue = append(r.queue, subsEvent{Kind: kind, Gen: a.Gen, Codes: codes})
+			r.queue = append(r.queue, subsEvent{Kind: kind, Gen: a.Gen, Codes: codes, Unreached: unreached})
 		case actAddBeat:
 			done := subsEvent{Kind: subsKindBeatDone, Gen: a.Gen, Err: r.plc.beatErr, First: a.First}
 			if done.Err == nil {
@@ -1405,5 +1411,66 @@ func TestRecovery_FlappingKeepsRetryingAtTheCeiling(t *testing.T) {
 			t.Fatalf("no re-add for %d ticks after %d re-adds (ceiling %v): recovery stopped",
 				ticks, gaps, r.m.opts.ceiling)
 		}
+	}
+}
+
+// rebound subscribes MAIN.a, reconnects so it re-binds under a new number, and
+// returns the caller's alias and the live number.
+func rebound(t *testing.T) (*subsRig, uint32, uint32) {
+	t.Helper()
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	a := r.add("MAIN.a").Results[0].Handle
+	r.step(subsEvent{Kind: subsKindSuspend})
+	r.restore(2)
+	live := r.m.requested["main.a"].handle
+	if live == a || live == 0 {
+		t.Fatalf("MAIN.a live %d, alias %d: want a re-bind under a new number", live, a)
+	}
+	return r, a, live
+}
+
+// Two deletes in one batch, one by alias and one by the live number it maps to,
+// are both answered, whichever waiter is checked first.
+func TestDelete_AliasAndLiveNumberInOneBatchBothAnswered(t *testing.T) {
+	for range 20 { // waiters live in a map: try both orders
+		r, a, live := rebound(t)
+		r.plc.hold = true
+		r.add("MAIN.b") // keeps the pass busy, so both deletes share a batch
+		r.del(a)
+		byAlias := r.req
+		r.del(live)
+		byLive := r.req
+		r.release()
+		for _, id := range []uint64{byAlias, byLive} {
+			if _, ok := r.replies[id]; !ok {
+				t.Fatalf("delete request %d never answered", id)
+			}
+		}
+	}
+}
+
+// A delete by alias whose live registration no request reached reports that,
+// not success.
+func TestDelete_ByAliasUnreachedReportsIt(t *testing.T) {
+	r, a, _ := rebound(t)
+	r.plc.unreached = true
+	rep := r.del(a)
+	if !errors.Is(rep.Err, CodeNotifReleaseFailed) {
+		t.Errorf("delete of alias %d no request reached: err = %v, want CodeNotifReleaseFailed", a, rep.Err)
+	}
+}
+
+// A late add result that carries a handle and an error still holds a PLC
+// registration: it is owed to the next connection, not dropped.
+func TestLateItem_HandleWithErrorIsOwed(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.plc.hold = true
+	r.add("MAIN.a")
+	r.step(subsEvent{Kind: subsKindSuspend})
+	r.step(subsEvent{Kind: subsKindItem, Gen: 1, Chunk: 1, Item: subsItem{Key: "main.a", Handle: 77, Err: ReturnCodeDeviceInvalidSize}})
+	if !slices.ContainsFunc(r.m.owed, func(o owedHandle) bool { return o.handle == 77 }) {
+		t.Errorf("owed = %+v, want handle 77 owed", r.m.owed)
 	}
 }
