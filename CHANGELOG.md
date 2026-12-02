@@ -14,13 +14,6 @@ error codes (`Code*`, `ERRORS.md`).
 Everything else is behaviour. Each item was tested on four lab PLCs: two TwinCAT 3 (CX8190,
 CX7000) and two TwinCAT 2.
 
-### Deprecated
-
-- `WithStrictReconnect` is deprecated and goes in the next major version. Its `maxAttempts`
-  never closed the session as documented: since v2.1.0 each reconnect with a missing symbol
-  fails and is retried with backoff, and `maxAttempts` only changes the error text. The
-  behaviour is unchanged; the doc now says so. Bound retries with `WithMaxReconnectAttempts`.
-
 ### Behaviour that changes for existing callers
 
 - **Breaking for raw `Client` callers:** `SumRead`, `SumWrite`, `SumAddDeviceNotification`,
@@ -151,6 +144,10 @@ CX7000) and two TwinCAT 2.
   its address no longer compiles; `errors.Is` and `==` are unaffected.
 - `Client.AcceptPeerConn`, `NotificationStream`, `StampHeader` and `NotificationSample`. A
   Session adopts peer connections and decodes notifications itself. They go unexported in v3.
+- `WithStrictReconnect` is deprecated and goes in the next major version. Its `maxAttempts`
+  never closed the session as documented: since v2.1.0 each reconnect with a missing symbol
+  fails and is retried with backoff, and `maxAttempts` only changes the error text. The
+  behaviour is unchanged; the doc now says so. Bound retries with `WithMaxReconnectAttempts`.
 
 ### Symbols and datatypes
 
@@ -202,6 +199,12 @@ CX7000) and two TwinCAT 2.
 - Restores, recoveries and online changes run as one pass on one goroutine, so they no longer
   race each other or a caller's add. A pass that ends with subscriptions missing logs Error
   once. Callbacks get `EventSubscriptionsLost` and `EventSubscriptionsRestored`.
+- A delete by the handle a caller got, while the subscription runs under a newer one after a
+  re-subscribe, reports a failure when the delete reached no PLC; it used to report success.
+  Two such deletes in one batch, one by each number, are both answered. A late add answer
+  that carries a handle and an error no longer leaves that registration on the PLC.
+- Owed deletes from a reconnect that finish during a retry backoff no longer start the
+  retry at once.
 
 ### Online changes
 
