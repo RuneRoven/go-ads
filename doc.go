@@ -55,6 +55,8 @@
 //   - TIME "HH:MM:SS[.fff]", TOD "HH:MM", DATE "YYYY-MM-DD", DT "YYYY-MM-DD HH:MM:SS".
 //   - Enums: their number. Structs, function blocks and arrays: JSON, recursively.
 //
+// A write takes the same forms:
+//
 //	v, err := sess.ReadFromSymbol(ctx, "MAIN.nCounter")
 //	err = sess.WriteToSymbol(ctx, "MAIN.stSetpoint", `{"rSpeed": 1.5, "bEnable": true}`)
 //	vals, err := sess.ReadMultipleSymbols(ctx, []string{"MAIN.a", "MAIN.b", "GVL.c"})
