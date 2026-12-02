@@ -1,5 +1,3 @@
-// Package ads is a pure-Go Beckhoff ADS client. Client is a thin one-connection RPC layer;
-// Session adds symbol cache, notifications, auto-reconnect and an FSM; it does not embed *Client.
 package ads
 
 import (

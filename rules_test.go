@@ -123,6 +123,9 @@ func longCommentBlocks(t *testing.T, name string, src []byte) int {
 	}
 	n := 0
 	for _, g := range f.Comments {
+		if name == "doc.go" && g == f.Doc {
+			continue // the package guide pkg.go.dev shows
+		}
 		limit := commentLimit
 		if api[g] {
 			limit = apiCommentLimit
