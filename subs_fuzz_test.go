@@ -78,7 +78,7 @@ func (e *subsFuzzEnv) op(op byte, arg byte) {
 		r.del(h)
 		e.asked[r.req] = true
 	case 4, 5: // a detector tick: beats arrive, or not
-		if _, ok := r.m.timers[subsTimerBeat]; !ok {
+		if !e.due(subsTimerBeat) {
 			return
 		}
 		if op%18 == 4 || arg%2 == 0 {
@@ -93,7 +93,7 @@ func (e *subsFuzzEnv) op(op byte, arg byte) {
 		}
 		r.tick(snap)
 	case 6:
-		if _, ok := r.m.timers[subsTimerBackoff]; ok {
+		if e.due(subsTimerBackoff) {
 			r.backoff()
 		}
 	case 7: // an online change
@@ -157,6 +157,20 @@ func (e *subsFuzzEnv) op(op byte, arg byte) {
 			r.step(subsEvent{Kind: subsKindClose, ReqID: e.closeID})
 		}
 	}
+}
+
+// due reports whether timer k is armed and fires first, so the clock never runs back.
+func (e *subsFuzzEnv) due(k timerKind) bool {
+	at, ok := e.r.m.timers[k]
+	if !ok {
+		return false
+	}
+	for _, o := range e.r.m.timers {
+		if o.Before(at) {
+			return false
+		}
+	}
+	return true
 }
 
 // checkBooks: every live handle names a requested subscription whose handle it is,

@@ -98,12 +98,20 @@ func (e *connFuzzEnv) takeStep(late bool) (uint64, bool) {
 	return g, true
 }
 
+// fire fires timer kind only when it is armed and due first, so the clock never runs back.
 func (e *connFuzzEnv) fire(kind timerKind, ev int) {
 	at, ok := e.r.m.timers[kind]
 	if !ok {
 		return
 	}
-	e.r.now = at
+	for _, o := range e.r.m.timers {
+		if o.Before(at) {
+			return
+		}
+	}
+	if at.After(e.r.now) { // op 13 may have moved the clock past it: it fires late
+		e.r.now = at
+	}
 	e.apply(connEvent{Kind: ev})
 }
 
