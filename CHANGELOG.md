@@ -14,6 +14,13 @@ error codes (`Code*`, `ERRORS.md`).
 Everything else is behaviour. Each item was tested on four lab PLCs: two TwinCAT 3 (CX8190,
 CX7000) and two TwinCAT 2.
 
+### Deprecated
+
+- `WithStrictReconnect` is deprecated and goes in the next major version. Its `maxAttempts`
+  never closed the session as documented: since v2.1.0 each reconnect with a missing symbol
+  fails and is retried with backoff, and `maxAttempts` only changes the error text. The
+  behaviour is unchanged; the doc now says so. Bound retries with `WithMaxReconnectAttempts`.
+
 ### Behaviour that changes for existing callers
 
 - **Breaking for raw `Client` callers:** `SumRead`, `SumWrite`, `SumAddDeviceNotification`,

@@ -955,6 +955,8 @@ automatically when `ADS_HOST_IP` is set.
 
 ### Strict reconnect mode
 
+Deprecated; see the CHANGELOG for v2.4.
+
 By default, missing on-demand symbols after reconnect are skipped with a warning (e.g., after online change removed a variable). `WithStrictReconnect(maxAttempts)` changes this:
 
 - A missing symbol fails the Loading step with `CodeSymbolGoneAfterReconnect`, and the conn

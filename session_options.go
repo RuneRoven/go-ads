@@ -279,9 +279,10 @@ func WithForceRouteRegistration() SessionOption {
 	}
 }
 
-// WithStrictReconnect makes reconnection fail if a previously resolved on-demand symbol is gone
-// (e.g. after an online change); by default it is skipped. maxAttempts: 0 fails on the first
-// missing symbol, N > 0 retries up to N times, then errors and the connection closes.
+// WithStrictReconnect fails a reconnect when an on-demand symbol is gone; it is retried with
+// backoff, bounded by WithMaxReconnectAttempts. maxAttempts only labels the error.
+//
+// Deprecated: use WithMaxReconnectAttempts; removed in the next major version.
 func WithStrictReconnect(maxAttempts int) SessionOption {
 	return func(s *Session) {
 		s.lifecycle.strictReconnect = true

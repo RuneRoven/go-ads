@@ -3,6 +3,8 @@ package ads
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"testing"
@@ -531,6 +533,32 @@ func TestReloadOnDemand_TimeoutIsNotAGoneSymbol(t *testing.T) {
 			}
 			if len(sess.cache.onDemandSymbols) != len(names) {
 				t.Errorf("on-demand names = %d, want all %d kept for a later pass", len(sess.cache.onDemandSymbols), len(names))
+			}
+		})
+	}
+}
+
+// WithStrictReconnect fails each reconnect on a missing symbol; N only labels the
+// error, so retrying is left to the reconnect backoff and its attempt limit.
+func TestReloadOnDemand_StrictFailsEveryAttemptWithoutClosing(t *testing.T) {
+	for _, n := range []int{0, 2} {
+		t.Run(fmt.Sprintf("maxAttempts=%d", n), func(t *testing.T) {
+			srv := startScriptableServer(t)
+			defer srv.stop()
+			srv.onWriteReadCode(GroupSymbolInfoByNameEx, func([]byte) (ReturnCode, []byte) {
+				return ReturnCodeDeviceSymbolNoFound, nil
+			})
+			sess, _ := newWiredTestSession(t, srv, WithStrictReconnect(n), WithRequestTimeout(100*time.Millisecond))
+			sess.batchHandlesDisabled = true
+			for attempt := 1; attempt <= n+2; attempt++ {
+				sess.cache.onDemandSymbols[symbolKey("MAIN.gone")] = true
+				err := sess.reloadOnDemand(context.Background())
+				if !errors.Is(err, CodeSymbolGoneAfterReconnect) {
+					t.Fatalf("attempt %d: err = %v, want CodeSymbolGoneAfterReconnect", attempt, err)
+				}
+			}
+			if sess.IsClosed() {
+				t.Error("session closed; strict mode only fails the attempt")
 			}
 		})
 	}
