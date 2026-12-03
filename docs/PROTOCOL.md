@@ -754,6 +754,14 @@ another way.
 | 14    | Resume      | Resuming                  |
 | 15    | Config      | Config mode               |
 | 16    | Reconfig    | Restart in config mode    |
+| 17    | Stopping    | Stopping                  |
+| 18    | Incompatible| Incompatible              |
+| 19    | Exception   | Exception                 |
+
+Values 17 to 19 are defined by Beckhoff (`ADSSTATE_STOPPING`, `ADSSTATE_INCOMPATIBLE`,
+`ADSSTATE_EXCEPTION`); Beckhoff documents no cause for them. Observed (2026-12-02): a CX7000
+(TwinCAT 3.1.4026, TC/RTOS) reported 19 on the system service port (10000) a few minutes after
+its AMS router ran nearly full under 550 cyclic notifications; it sent no notifications after.
 
 ---
 
@@ -1244,3 +1252,5 @@ Whether notifications also follow the dial branch was not measured separately.
 - [Beckhoff Secure ADS Manual (PDF)](https://download.beckhoff.com/download/document/automation/twincat3/Secure_ADS_EN.pdf)
 - [Beckhoff InfoSys: ADSDATATYPEID (Tc2_Utilities)](https://infosys.beckhoff.com/content/1033/tcplclib_tc2_utilities/35330059.html) — ADST_ data type codes
 - [Beckhoff InfoSys: SYMINFOSTRUCT (Tc2_Utilities)](https://infosys.beckhoff.com/content/1033/tcplclib_tc2_utilities/35374603.html) — structures and arrays report ADST_BIGTYPE
+- [Beckhoff InfoSys: AdsState Enumeration](https://infosys.beckhoff.com/content/1033/tc3_ads.net/9408236299.html) — ADS state values 0 to 19
+- [Beckhoff InfoSys: ADSRDSTATE (Tc2_System)](https://infosys.beckhoff.com/content/1033/tcplclib_tc2_system/30935179.html) — the ADSSTATE_ constants
