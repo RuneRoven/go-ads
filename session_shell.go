@@ -352,7 +352,7 @@ func (sh *shell) pollState(gen uint64) {
 
 // runtimeChanged reports a change the PLC answered, and acts on a return to RUN.
 func (sess *Session) runtimeChanged(from ADSState, to ADSState) {
-	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeRuntimeStateChanged, nil, "from", from, "to", to)
+	logCode(context.Background(), sess.logger, slog.LevelInfo, CodeRuntimeStateChanged, nil, "from", from, "to", to, "toCode", uint16(to))
 	switch {
 	case from == ADSStateRun:
 		sess.emit(Event{Kind: EventRuntimeLeftRun, State: to, Err: newError(CodeRuntimeNotRunning, "", nil)})

@@ -9,6 +9,7 @@ automated versioning and changelog generation.
 ## v2.4.0 (unreleased): on-demand datatypes, batched access, and notifications that survive overload
 
 A **minor** release. New API: `WithTaskMonitor`, `WithOnEvent` with its `EventKind` values,
+`ADSState.String` and the states `ADSStateStopping`, `ADSStateIncompatible`, `ADSStateException`,
 `ReasonOnlineChange`, `StaleInfo.Code`, `Session.Health`, `Session.RouterStatus`, and the
 error codes (`Code*`, `ERRORS.md`).
 Everything else is behaviour. Each item was tested on four lab PLCs: two TwinCAT 3 (CX8190,
@@ -245,6 +246,9 @@ CX7000) and two TwinCAT 2.
   (trace IDs) sees the call that caused them.
 - A rejected or clamped session option logs once `NewSession` has applied them all, so the
   Warn reaches the `WithLogger` logger whatever the option order, with `NewSession`'s context.
+- `ADSState` prints Beckhoff's name (`Run`, `Config`, `Exception`) wherever it is formatted,
+  so the `ads.runtime.state_changed` record reads `from=Run to=Exception`; its new attribute
+  `toCode` keeps the number for log parsers.
 - `Health()` reports the link, the runtime state, whether subscriptions deliver, and the router's
   last memory reading (Ok, Low below a quarter free, Critical below the subscribe reserve). It never
   blocks on the PLC. `RouterStatus(ctx)` reads the router's size and free memory on demand.

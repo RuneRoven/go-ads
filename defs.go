@@ -127,8 +127,25 @@ const (
 	ADSStateResume       ADSState = 14
 	ADSStateConfig       ADSState = 15 // System Is In Config Mode
 	ADSStateReconfig     ADSState = 16 // System Should Restart In Config Mode
+	ADSStateStopping     ADSState = 17
+	ADSStateIncompatible ADSState = 18
+	ADSStateException    ADSState = 19 // Beckhoff documents no cause; see PROTOCOL.md
 	ADSStateMaxStates    ADSState = 255
 )
+
+var adsStateNames = [...]string{
+	"Invalid", "Idle", "Reset", "Init", "Start", "Run", "Stop", "SaveCfg", "LoadCfg",
+	"PowerFailure", "PowerGood", "Error", "Shutdown", "Suspend", "Resume", "Config", "Reconfig",
+	"Stopping", "Incompatible", "Exception",
+}
+
+// String returns Beckhoff's name for the state, or Unknown(n).
+func (s ADSState) String() string {
+	if int(s) < len(adsStateNames) {
+		return adsStateNames[s]
+	}
+	return fmt.Sprintf("Unknown(%d)", uint16(s))
+}
 
 // Port is a well-known AMS port number for a TwinCAT service. PortR0PlcTc3
 // (851) is the typical PLC runtime port for TwinCAT 3.
