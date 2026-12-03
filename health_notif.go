@@ -101,8 +101,8 @@ func (c *notifCheck) look(snap beatSnapshot, in notifLook) notifVerdict {
 	return v
 }
 
-// watchFirst runs while the last beat flows: a first beat quiet for a window
-// means every registration older than the last beat is gone.
+// watchFirst: a first beat quiet while the last flows means the PLC dropped its oldest
+// registrations; those the stall check watches are judged by their own samples.
 func (c *notifCheck) watchFirst(snap beatSnapshot, in notifLook, v *notifVerdict) {
 	if !in.canary || snap.FirstBeats != c.lastFirst {
 		c.lastFirst, c.firstQuiet = snap.FirstBeats, 0
@@ -114,11 +114,16 @@ func (c *notifCheck) watchFirst(snap beatSnapshot, in notifLook, v *notifVerdict
 	}
 	c.firstQuiet = 0
 	v.lost = v.lost[:0]
-	for _, k := range in.live {
-		v.lost = append(v.lost, k)
+	for h, k := range in.live {
+		if !slices.Contains(snap.Watched, h) {
+			v.lost = append(v.lost, k)
+		}
 	}
 	slices.Sort(v.lost)
-	v.lost, v.oldDropped, v.health = slices.Compact(v.lost), true, notifUnhealthy
+	v.lost, v.oldDropped = slices.Compact(v.lost), true
+	if len(v.lost) > 0 {
+		v.health = notifUnhealthy
+	}
 }
 
 // value is what the check sees now. A loss holds until the beat flows with
@@ -134,7 +139,7 @@ func (c *notifCheck) value() string {
 // handle added again can only be judged stalled after a window.
 func (c *notifCheck) judge(v notifVerdict, allowed int) {
 	switch {
-	case v.oldDropped:
+	case v.oldDropped && len(v.lost) > 0:
 		c.state, c.healthy = "OldDropped", 0
 	case len(v.lost) > 0:
 		c.state, c.healthy = "Stale", 0

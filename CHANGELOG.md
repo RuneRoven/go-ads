@@ -205,6 +205,12 @@ CX7000) and two TwinCAT 2.
   that carries a handle and an error no longer leaves that registration on the PLC.
 - Owed deletes from a reconnect that finish during a retry backoff no longer start the
   retry at once.
+- When the PLC drops only its oldest registrations, the session re-adds only the
+  subscriptions that stopped. It used to re-add every subscription once the first heartbeat
+  went quiet; the ones still delivering then streamed under handles it had let go, were
+  deleted as orphans, and each round added load to a PLC that was already overloaded
+  (seen on a CX7000 after a link cut). A cyclic subscription is judged by its own samples;
+  an on-change one, which can be silent, is still re-added.
 
 ### Online changes
 

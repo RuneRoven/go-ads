@@ -62,8 +62,12 @@ func TestStalledHandles(t *testing.T) {
 	add(3, "MAIN.slowCycleShortSilence", time.Second, 5*time.Second) // under 10 cycles
 	add(4, "MAIN.onChange", 0, time.Hour)
 
-	if got := sess.stalledHandles(10 * time.Second); !slices.Equal(got, []uint32{1}) {
-		t.Errorf("stalled handles %v, want only MAIN.dead's [1]", got)
+	watched, stalled := sess.cyclicHandles(10 * time.Second)
+	if !slices.Equal(stalled, []uint32{1}) {
+		t.Errorf("stalled handles %v, want only MAIN.dead's [1]", stalled)
+	}
+	if !slices.Equal(watched, []uint32{1, 2, 3}) {
+		t.Errorf("watched handles %v, want the cyclic [1 2 3], not MAIN.onChange", watched)
 	}
 }
 
@@ -82,7 +86,7 @@ func TestStalledHandles_AllowsMaxDelay(t *testing.T) {
 	add(1, "MAIN.batched", 5*time.Second, 4*time.Second)
 	add(2, "MAIN.batchedDead", 5*time.Second, 20*time.Second)
 
-	if got := sess.stalledHandles(time.Second); !slices.Equal(got, []uint32{2}) {
+	if _, got := sess.cyclicHandles(time.Second); !slices.Equal(got, []uint32{2}) {
 		t.Errorf("stalled handles %v, want only MAIN.batchedDead's [2]", got)
 	}
 }

@@ -222,3 +222,19 @@ func TestDispatch_CountsSamplesPerSubscription(t *testing.T) {
 		t.Errorf("counted %d samples, want 5", got)
 	}
 }
+
+// The PLC drops only its oldest registrations: a cyclic subscription the stall
+// check watches and finds delivering is not lost with the first beat.
+func TestNotif_OldDroppedSparesWatchedSubscriptions(t *testing.T) {
+	var c notifCheck
+	in := notifLive()
+	in.canary = true
+	c.look(beatSnapshot{Beats: 1, FirstBeats: 1, Watched: []uint32{1}}, in)
+	var v notifVerdict
+	for i := range in.allowed {
+		v = c.look(beatSnapshot{Beats: uint64(i + 2), FirstBeats: 1, Watched: []uint32{1}}, in)
+	}
+	if !v.oldDropped || !slices.Equal(v.lost, []subKey{"main.b"}) {
+		t.Errorf("first beat quiet, main.a watched and delivering: %+v; want old dropped, only main.b lost", v)
+	}
+}

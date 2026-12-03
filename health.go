@@ -1,6 +1,7 @@
 package ads
 
 import (
+	"slices"
 	"strings"
 	"time"
 )
@@ -55,11 +56,11 @@ var monoBase = time.Now()
 // monoNow is a monotonic clock reading, immune to wall-clock steps.
 func monoNow() time.Duration { return time.Since(monoBase) }
 
-// stalledHandles returns the live cyclic subscriptions silent beyond
-// stalledCycles of their interval and floor, plus their MaxDelay.
-func (sess *Session) stalledHandles(floor time.Duration) []uint32 {
+// cyclicHandles returns the live cyclic subscriptions the stall check watches,
+// and those silent beyond stalledCycles of their interval and floor, plus MaxDelay.
+func (sess *Session) cyclicHandles(floor time.Duration) ([]uint32, []uint32) {
 	now := monoNow()
-	var stalled []uint32
+	var watched, stalled []uint32
 	sess.notifications.lock.Lock()
 	defer sess.notifications.lock.Unlock()
 	for h, e := range sess.notifications.activeNotifications {
@@ -70,12 +71,15 @@ func (sess *Session) stalledHandles(floor time.Duration) []uint32 {
 		if expect <= 0 {
 			continue
 		}
+		watched = append(watched, h)
 		limit := max(stalledCycles*expect, floor) + time.Duration(e.rate.maxDelay.Load())
 		if now-time.Duration(e.rate.lastArrival.Load()) > limit {
 			stalled = append(stalled, h)
 		}
 	}
-	return stalled
+	slices.Sort(watched)
+	slices.Sort(stalled)
+	return watched, stalled
 }
 
 // diagnostics runs the checks that only log: delivery rate, router memory and

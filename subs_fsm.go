@@ -159,6 +159,7 @@ type beatSnapshot struct {
 	Beats      uint64   // heartbeat samples seen so far
 	FirstBeats uint64   // samples of the first beat, registered before the subscriptions
 	Stalled    []uint32 // live handles of cyclic subscriptions that stopped
+	Watched    []uint32 // live handles whose delivery the stall check judges
 	Blind      bool     // the transport is gone, so silence says nothing
 }
 
@@ -587,6 +588,9 @@ func (m *subsMachine) mergeBeat(now time.Time, ev subsEvent) []action {
 	m.oldDropped = old
 	out := []action{m.armBeat(now)}
 	if len(lost) == 0 {
+		if old {
+			out = append(out, m.dropCanary()...)
+		}
 		return out
 	}
 	out = append(out, m.lossReport(lost, silence)...)

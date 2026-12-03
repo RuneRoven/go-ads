@@ -1490,3 +1490,52 @@ func TestBackingOff_ReleasedWaitsForTheBackoff(t *testing.T) {
 		t.Errorf("after Released: state %v, %d new adds; want BackingOff and none until the backoff", r.s, len(r.plc.adds)-adds)
 	}
 }
+
+// The first beat stops, but every subscription is cyclic and still delivering:
+// none is re-added, the first beat is let go, and no loss is reported.
+func TestRecovery_OldDroppedKeepsDeliveringCyclic(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	h := r.add("MAIN.a").Results[0].Handle
+	live := r.m.requested["main.a"].handle
+	before, canary := r.addsOf("MAIN.a"), r.m.canary
+	if canary == 0 {
+		t.Fatal("no first beat registered")
+	}
+	for i := range 4 {
+		r.tick(beatSnapshot{Beats: uint64(i + 1), FirstBeats: 0, Watched: []uint32{live}})
+	}
+	if r.addsOf("MAIN.a") != before || len(r.logsOf(CodeNotifOldDropped)) != 0 {
+		t.Errorf("handle %d delivering: %d re-adds, %d old-dropped logs; want 0, 0", h, r.addsOf("MAIN.a")-before, len(r.logsOf(CodeNotifOldDropped)))
+	}
+	if r.m.canary == canary {
+		t.Errorf("first beat %d still held after it went quiet", canary)
+	}
+	if r.m.requested["main.a"].handle != live {
+		t.Errorf("MAIN.a re-bound %d -> %d; want it kept", live, r.m.requested["main.a"].handle)
+	}
+}
+
+// In BackingOff the first beat going quiet with every subscription delivering
+// lets the first beat go there too, without a pass of its own.
+func TestBackingOff_OldDroppedKeepsDeliveringCyclic(t *testing.T) {
+	r := newSubsRig(t, HeartbeatRecoveryImmediate)
+	r.restore(1)
+	r.add("MAIN.a")
+	live, canary := r.m.requested["main.a"].handle, r.m.canary
+	r.plc.refuse["MAIN.b"] = errPoolFull
+	r.add("MAIN.b")
+	if r.s != subsBackingOff {
+		t.Fatalf("state = %v, want BackingOff", r.s)
+	}
+	before := r.addsOf("MAIN.a")
+	for i := 0; r.m.canary == canary && i < 100; i++ { // a failure widens the window
+		r.tick(beatSnapshot{Beats: uint64(i + 1), FirstBeats: 0, Watched: []uint32{live}})
+	}
+	if r.addsOf("MAIN.a") != before || r.m.canary == canary || r.s != subsBackingOff {
+		t.Errorf("re-adds %d, first beat %d -> %d, state %v; want 0, let go, BackingOff", r.addsOf("MAIN.a")-before, canary, r.m.canary, r.s)
+	}
+	if r.m.requested["main.a"].handle != live || r.status("MAIN.a") != subLive {
+		t.Errorf("MAIN.a handle %d, status %v; want %d kept live", r.m.requested["main.a"].handle, r.status("MAIN.a"), live)
+	}
+}

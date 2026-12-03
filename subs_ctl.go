@@ -537,6 +537,9 @@ func (m *subsMachine) detect() []action {
 		out = append(out, actPollRuntime{})
 	default:
 	}
+	if m.oldDropped && len(m.lost) == 0 {
+		out = append(out, m.dropCanary()...) // the data flows; only the first beat is gone
+	}
 	if len(m.lost) == 0 {
 		m.emit(svPassCheck)
 	} else {

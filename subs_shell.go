@@ -258,9 +258,10 @@ func (sh *shell) beatSnapshot() beatSnapshot {
 	if c := sess.client.Load(); c == nil || (c.ctx != nil && c.ctx.Err() != nil) {
 		return beatSnapshot{Blind: true}
 	}
+	watched, stalled := sess.cyclicHandles(floor)
 	return beatSnapshot{
 		Beats: sess.notifications.heartbeatBeats.Load(), FirstBeats: sess.notifications.firstBeatBeats.Load(),
-		Stalled: sess.stalledHandles(floor),
+		Stalled: stalled, Watched: watched,
 	}
 }
 
