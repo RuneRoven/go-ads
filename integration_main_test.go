@@ -222,7 +222,7 @@ func (p *tcpProxy) blackhole() {
 }
 
 // stall stops reading live sockets; new connections are held as in a blackhole.
-func (p *tcpProxy) stall() {
+func (p *tcpProxy) stall() { //nolint:unused // called by the stall probes under .lab
 	p.state.Store(int32(linkStall))
 	p.t.Logf("[proxy] link stalled (sockets held, nothing read)")
 }
