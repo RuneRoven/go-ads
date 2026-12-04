@@ -6,7 +6,7 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/) a
 [go-semantic-release](https://github.com/go-semantic-release/semantic-release) for
 automated versioning and changelog generation.
 
-## v2.4.0 (unreleased): on-demand datatypes, batched access, and notifications that survive overload
+## v2.4.0: on-demand datatypes, batched access, and notifications that survive overload
 
 A **minor** release. New API: `WithTaskMonitor`, `WithOnEvent` with its `EventKind` values,
 `ADSState.String` and the states `ADSStateStopping`, `ADSStateIncompatible`, `ADSStateException`,
@@ -263,6 +263,47 @@ CX7000) and two TwinCAT 2.
 - The library no longer leaves errors in the PLC's event log on every connection. It used to
   look up a task-table entry past the end, and on TwinCAT 2 the TwinCAT 3 name of the
   online-change counter.
+
+## v2.3.6: no panic before Connect, and gentler recovery
+
+A **patch** release. No API changes.
+
+- A call before `Connect` returns `ErrDisconnected` instead of panicking.
+- Writing JSON accepts the array keys the reader emits.
+- A slow subscribe is judged by its progress, not by its age.
+- Recovery backs off on a PLC that keeps dropping its notifications.
+- Symbol handles are no longer released once the PLC stops answering.
+
+## v2.3.5: notification order, in-context modes and multi-dimensional arrays
+
+A **patch** release. No API changes.
+
+- Samples are delivered in order per handle; a replayed first sample no longer overtakes a
+  newer live one, and a re-subscribe's first samples are kept instead of dropped as stale.
+- The in-context notification modes send the task context.
+- Multi-dimensional arrays decode, named the way the PLC names them; arrays are capped by
+  their total element count, with a warning on an uneven element size; an array's lower bound
+  is read as signed.
+- Every decoded value is stored, not only those outside `MinUpdateInterval`.
+- A caller-supplied target NetID is kept in local mode.
+
+## v2.3.4: symbol names cut at the first NUL
+
+A **patch** release. Symbol names are cut at the first NUL byte, which TwinCAT 2.11 leaves in
+some struct-member names.
+
+## v2.3.3: subscriptions that die while the heartbeat keeps beating
+
+A **patch** release. No API changes.
+
+- Subscriptions that die or vanish while the heartbeat keeps beating are recovered.
+- A transport that stops answering is treated as dead instead of re-subscribed into; the
+  session escalates only when the PLC stops answering.
+- A route probe is retried instead of registering a route the PLC already holds.
+- A dead subscription set and every failed reconnect attempt are logged at Error.
+- Orphan-handle logs are rate-limited; the subscribe and re-subscribe messages match and keep
+  the symbol counts.
+- An aggregate without a datatype table is named by itself, not by its element type.
 
 ## v2.3.2: correct base types for struct members, and an outage that logs as one
 
