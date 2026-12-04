@@ -117,6 +117,13 @@ AdsLib and PLC4X showed the same silent stops on the CX7000. The PLC pays per re
 more than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550
 struct notifications carrying the same 22 KB did not.
 
+After a link stall of 20 s that closed the PLC's TCP send window, all four PLCs dropped the
+client's notification registrations: data from the stall is lost, and the session adds them
+again. When the PLC's data was discarded while its TCP stayed healthy (a test proxy), the
+registrations kept sending on the next connection until deleted; in that case a CX7000 with
+550 cyclic subscriptions went to EXCEPTION (ADS state 19) in two of seven runs. Cause not
+established.
+
 ## Polling cost
 
 One `ReadMultipleSymbols` of 550 counters, back to back for 30 minutes, cable:

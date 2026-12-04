@@ -648,6 +648,15 @@ The tolerated stall shrinks with the data rate: 100 notifications at 100 ms surv
 
 ### Registrations per client
 
+A registration belongs to the client's AMS address, not to its TCP connection. Measured with 550 cyclic registrations at 100 ms on four PLCs, the client reconnecting from the same AMS address:
+
+| After | TwinCAT 3 (CX8190, CX7000), TwinCAT 2.11 | TwinCAT 2.10 CE |
+|---|---|---|
+| a connection closed while the PLC could still send | registrations keep sending on the new connection until deleted; nothing sent before arrives again | client dropped; deletes answer `0x0715` |
+| a 20 s stall with the PLC's TCP send window closed | registrations gone: deletes answer `0x0714` (TwinCAT 3) or `0x0715` (TwinCAT 2.11) | client dropped; deletes answer `0x0715` |
+
+Data the PLC produced while it could not send is not delivered later. Stalls shorter than 20 s were not measured.
+
 Measured: 1000 registrations per client worked at 100 ms on four PLCs (two TwinCAT 2, two TwinCAT 3); past roughly 1600-1800 a TwinCAT 2 runtime stopped with a page fault instead of returning an error. The PLC cost is per notification rather than per byte: one 22 KB struct array as a single notification ran at 10 ms where 550 separate struct notifications carrying the same 22 KB did not.
 
 ---
