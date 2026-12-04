@@ -6,6 +6,264 @@ This project uses [Conventional Commits](https://www.conventionalcommits.org/) a
 [go-semantic-release](https://github.com/go-semantic-release/semantic-release) for
 automated versioning and changelog generation.
 
+## v2.4.0 (unreleased): on-demand datatypes, batched access, and notifications that survive overload
+
+A **minor** release. New API: `WithTaskMonitor`, `WithOnEvent` with its `EventKind` values,
+`ADSState.String` and the states `ADSStateStopping`, `ADSStateIncompatible`, `ADSStateException`,
+`ReasonOnlineChange`, `StaleInfo.Code`, `Session.Health`, `Session.RouterStatus`, and the
+error codes (`Code*`, `ERRORS.md`).
+Everything else is behaviour. Each item was tested on four lab PLCs: two TwinCAT 3 (CX8190,
+CX7000) and two TwinCAT 2.
+
+### Behaviour that changes for existing callers
+
+- **Breaking for raw `Client` callers:** `SumRead`, `SumWrite`, `SumAddDeviceNotification`,
+  `SumDeleteDeviceNotification` and `DownloadInChunks` send the one request they name and return
+  the PLC's answer or refusal as it is. They used to fall back to single requests, try other
+  SumRead commands, remember refusals per connection, and turn in-context notification modes into
+  standard ones. A PLC without sum commands now returns `0x701` (service not supported) from them;
+  a caller that wants the fallback uses a `Session`, which keeps all of it. `SumAddDeviceNotification`
+  sends in-context modes as given: TwinCAT 2 accepts them and never delivers a sample.
+  The raw `AddDeviceNotification` and `DeleteDeviceNotification` no longer log a refusal at Warn,
+  since they return it; Session paths log their own.
+- The library logs nothing unless given a logger. A `Session` without `WithLogger`, a `Client`
+  without `WithClientLogger`, and the standalone functions used to write to `slog.Default()`.
+  For the old output, pass `WithLogger(slog.Default())`, or call
+  `SetDefaultLogger(slog.Default())` once; `SetDefaultLogger` now also applies to sessions
+  and clients created without a logger.
+- `WriteToSymbol` and `WriteMultipleSymbols` send a write once. They used to repeat it once
+  after a reconnect, and a write whose answer was lost on the dropped connection could then
+  reach the PLC twice. A failed write now returns its error; repeating it is the caller's
+  decision. Reads still retry once across a reconnect.
+- The check after an online change no longer reloads on a dropped connection. A drop during
+  the check used to start a full reload on the dead link, report `EventSymbolsReloaded` with
+  no error and `EventOnlineChangeApplied` although nothing was checked; now the check ends
+  and the reconnect reloads. A check that fails on a live connection is retried after 1, 2
+  and 4 s before everything is reloaded; it used to reload at once. Reads and writes wait
+  for the check meanwhile, bounded by their context. An auto-reload (`SymbolVersionAutoReload`)
+  interrupted by a drop also ends there: it used to retry on the new connection next to the
+  reconnect's own reload and fire `onReconnect` a second time. A reload whose PLC leaves RUN
+  while it retries now waits for RUN instead of holding reads through its retries.
+- `ReadFromSymbol` always reads from the PLC. It used to return the value decoded in the
+  last 50 ms from cache, so a caller polling faster got the old value again with nothing to
+  say it was old. `ReadMultipleSymbols` never cached.
+- `ServerCycle2` and `ServerOnChange2` on a global variable now run in the task whose cycle
+  equals the CycleTime. Before, they fell back to the standard modes, which run in the first
+  task. With no task at that cycle, or a CycleTime of 0, they still fall back, with a warning
+  that lists the task cycles that would work. On a CX8190 with a 1 ms first task, 1000
+  on-change subscriptions in its 10 ms task delivered 100,000 samples/s, where the standard
+  mode dropped them all within seconds.
+- A subscribe stops before it would leave the PLC router below its reserve (subscriptions
+  skipped with `CodeRouterMemoryLow`). It also stops when the PLC answers neither of two
+  router reads (`ErrRouterUnresponsive`). On TwinCAT 2 a full router stopped the whole
+  runtime, and only a power cycle recovered it.
+- Large subscribes go out in chunks of up to 100, largest symbols first, each chunk committed
+  before the next. A chunk the PLC stops answering partway is sent again at half size in the
+  same call, so a slow TwinCAT 2 does not leave the caller with skipped entries.
+- Calls after `Close` fail with an error that matches both `ErrDisconnected` and
+  `ErrTransportClosed`.
+- Cancelling the context passed to `Reconnect` ends that call only. It used to close the
+  session. Without auto-reconnect the session now stops retrying and stays Disconnected,
+  so `Reconnect` can be called again; with auto-reconnect it keeps trying. `Close` ends a
+  session, and running out of `WithMaxReconnectAttempts` still closes it.
+- `WithOnDisconnect`, `WithOnReconnect` and the symbol-version callback run one at a time on
+  the session's callbacks goroutine, in the order things happened, together with
+  `WithOnEvent`. Each used to run on its own goroutine, so a reconnect callback could run
+  before the disconnect callback of the same drop. A callback that blocks now delays the
+  later ones, never the connection; one running over 5 s logs a Warn. While one blocks,
+  queued calls keep the latest connection state and one version call per reason.
+- A dropped connection, a failed socket write and a request timeout log at Warn, not Error:
+  the reconnect handles them. During a route handshake they stay at Debug. A full inbound
+  queue warns once a minute instead of once per dropped frame.
+- Errors from the AMS layer (dial, closed transport, timeout, cancel, router rejection,
+  route registration, identify) are `*ads.Error` values with a code. Their text changes;
+  `errors.Is` against the context errors, `ErrTransportClosed` and the `ReturnCode`
+  constants still matches, and `errors.As` still reaches `AMSError`.
+- Session errors carry codes too: a closed session (`ads.session.closed`), a call before
+  `Connect` (`ads.session.not_connected`), a reconnect that gave up
+  (`ads.session.reconnect_exhausted`), an unknown symbol (`ads.symbol.not_found`), a value
+  that cannot be encoded or decoded, an invalid argument, and a PLC that refused a read or
+  write. `AddSymbolNotification` now returns errors that match
+  `ErrNotificationDuplicate`, `ErrNotificationChannelMismatch` and
+  `ErrNotificationSymbolVanished`, as the batch call did; before, only their text said so.
+- Every Info, Warn and Error log record carries `code` and `category` (see `ERRORS.md`), and
+  `ads_code` when the PLC or router answered with a return code. The message is the code's
+  catalog text, so most log and error texts changed: match the `code` attribute, or
+  `errors.Is` with a `Code`, never the text. Debug messages are fixed strings; wire-level
+  trace lines are gone. Some levels change:
+  - A failed reconnect attempt logs Warn, then Error once a minute while the outage lasts,
+    and Error when the session gives up. It used to log Error on every attempt. A log-based
+    health check that treated any Error as down now sees a short outage as Warn only.
+  - "session disconnected" and the flapping cooldown log Warn instead of Error.
+  - Released handles after a cleanup and sum-command fallbacks log Info instead of Warn.
+  - A datatype cycle and a broken array size log Error instead of Warn.
+  - Dropped samples for a full update channel or early buffer, and stale-cache detections,
+    warn at most once per 30 s with a count, instead of once per sample.
+  - Messages no longer carry counts; "restored only N/M" became `restored` and `wanted`
+    attributes.
+- Log records that carried the PLC's return code under the attribute `code` now carry it
+  under `ads_code`. The attribute `code` holds the library's own error code (see
+  `ERRORS.md`).
+- A subscription stays requested until `DeleteDeviceNotification` or `Close`, also when the
+  first add fails. The library retries it; before, a subscription the PLC refused at the first
+  add was forgotten. `AddSymbolNotifications` returns an error only when it accepted nothing
+  (closed, disconnected, other channel); a refusal or a transport failure shows per item, and
+  the item stays requested.
+- The update channel is bound by the first accepted add, also when the PLC refuses it, and is
+  freed when no subscription is left.
+- The handle `AddSymbolNotification` returned deletes its subscription after any number of
+  recoveries; the PLC's current number for it changes, the caller's does not.
+- A caller whose context ends while its add is in flight gets `ctx.Err()`; the subscription
+  stays requested.
+- `AddSymbolNotification` takes the batch path. On a PLC without sum commands, `ServerCycle2`
+  and `ServerOnChange2` fall back to the standard modes, as batches always did.
+- With the runtime out of RUN, an add is accepted and returns `ErrRuntimeNotRunning` (naming
+  the ADS state) for the item; it is added when RUN returns. `DeleteDeviceNotification` of a
+  number that is not one of the session's while disconnected returns `ErrDisconnected`.
+
+- An item of a batched notification add that the PLC refuses with 0x704 is asked once more as a
+  single add in the standard mode, and one Warn (`ads.notif.add_single_retry`) says how many the
+  PLC took that way. Seen in the field: a PLC answered 0x704 per item to every batched add. A
+  refusal that stands counts against the symbol like any other: after three attempts the
+  subscription goes dormant instead of being retried every minute.
+
+- After a reconnect, a symbol lookup the PLC does not answer no longer reports the symbol as
+  missing (`ads.symbol.gone_after_reconnect`, a config Warn), and no longer waits out a timeout
+  for every remaining symbol: the rest resolve on demand. Only a PLC answer of "not found"
+  counts as gone.
+
+- The runtime-state poll also reads the first task's cycle counter while the PLC is in RUN (one
+  small read per poll). A counter that went back means the runtime restarted between two polls;
+  the session then resolves every symbol handle again (`ads.runtime.restart_unseen`), since a
+  restart hands out the old handle numbers to other variables.
+
+### Deprecated
+
+- The v2.3 `Err*` error values (`ErrDisconnected`, `ErrRuntimeNotRunning`,
+  `ErrTransportClosed` and the rest): each names the codes that replace it. `errors.Is` with
+  them keeps working until v3. They are now constants, so code that assigns to one or takes
+  its address no longer compiles; `errors.Is` and `==` are unaffected.
+- `Client.AcceptPeerConn`, `NotificationStream`, `StampHeader` and `NotificationSample`. A
+  Session adopts peer connections and decodes notifications itself. They go unexported in v3.
+- `WithStrictReconnect` is deprecated and goes in the next major version. Its `maxAttempts`
+  never closed the session as documented: since v2.1.0 each reconnect with a missing symbol
+  fails and is retried with backoff, and `maxAttempts` only changes the error text. The
+  behaviour is unchanged; the doc now says so. Bound retries with `WithMaxReconnectAttempts`.
+
+### Symbols and datatypes
+
+- Datatypes are fetched on demand, so whole structs decode without `LoadSymbols`.
+- Symbols and handles resolve in batches (SumReadWrite 0xF082), 100-140x faster on large lists.
+  A refusal falls back for that request only.
+- Multi-dimensional arrays decode, named the way the PLC names them.
+- Struct and array writes are refused when they leave members out or name a member that
+  does not exist. Writes use the base type the PLC reported.
+
+### Notifications
+
+- A heartbeat subscription detects subscriptions that die silently. Recovery always restores
+  every wanted subscription, in the chunks of a first subscribe; it never holds part of the
+  set back. If the PLC drops the set again, each collapse is logged at Error and the retries
+  back off.
+- Cyclic subscriptions that stop while the heartbeat continues are restored individually.
+  When the heartbeat stops as well, the whole client is gone and the loss is handled as a
+  silence: the heartbeat is registered again too. Before, it could be left dead and then
+  tear down subscriptions that were delivering.
+- The heartbeat is registered once per pass, after the caller's adds and before their
+  callers get an answer, and is released with
+  the subscriptions on a silence or when the runtime leaves RUN. A PLC that drops the
+  client now raises one `EventClientDropped` whose `Count` includes the heartbeat, instead
+  of a second event for it. No link verdict is made while a subscribe request is in
+  flight; that request's own timeout covers a dead link.
+- At subscribe, the library warns about settings that overloaded PLCs in tests: a cycle faster
+  than the first task, MaxDelay 0 at fast cycles, a long MaxDelay with fast sampling, and many
+  on-change subscriptions on a fast first task. While subscriptions run, it warns when the
+  router fills or delivery falls far behind.
+- Samples are delivered in order per handle. A re-subscribe keeps its first samples.
+- `Close` releases a subscribe that was still waiting for the PLC's answer. Before, its
+  registration could stay on the PLC and stream to the next session from the same NetID.
+- A subscribe chunk the PLC refuses item by item logs one line for the chunk, with the
+  count, the count per code (`by_code`) and the first symbol and its code; each symbol is
+  logged at Debug. Before, every refused symbol logged its own Error.
+- A re-subscribe that fails because the link is down, the connection drops, or the router
+  does not answer no longer counts toward the three attempts per subscription. Before, a
+  60 s outage followed by a flapping reconnect dropped all 550 subscriptions for good.
+- When the PLC answers the delete of a dead subscription with `0x715` (client not
+  registered), recovery logs that the PLC dropped this client. A TwinCAT CE 2.10 PLC does that
+  after a short link stall. The release log counts deleted, already gone (`0x714`) and client
+  unknown (`0x715`) separately.
+- While the runtime is out of RUN, recovery waits and logs one Info; nothing is attempted and
+  nothing counts as a failure. Once the runtime is in RUN again (not in the STOP it passes on
+  the way) every subscription is added again. Before, each
+  deferral counted, the session backed off, and after RUN the subscriptions took up to
+  2 minutes to come back.
+- Restores, recoveries and online changes run as one pass on one goroutine, so they no longer
+  race each other or a caller's add. A pass that ends with subscriptions missing logs Error
+  once. Callbacks get `EventSubscriptionsLost` and `EventSubscriptionsRestored`.
+- A delete by the handle a caller got, while the subscription runs under a newer one after a
+  re-subscribe, reports a failure when the delete reached no PLC; it used to report success.
+  Two such deletes in one batch, one by each number, are both answered. A late add answer
+  that carries a handle and an error no longer leaves that registration on the PLC.
+- Owed deletes from a reconnect that finish during a retry backoff no longer start the
+  retry at once.
+- When the PLC drops only its oldest registrations, the session re-adds only the
+  subscriptions that stopped. It used to re-add every subscription once the first heartbeat
+  went quiet; the ones still delivering then streamed under handles it had let go, were
+  deleted as orphans, and each round added load to a PLC that was already overloaded
+  (seen on a CX7000 after a link cut). A cyclic subscription is judged by its own samples;
+  an on-change one, which can be silent, is still re-added.
+
+### Online changes
+
+- The online-change counter is watched (TwinCAT 3, and TwinCAT 2 with TcSystem.lib) and
+  carried in every batched read. A change re-checks the symbols in use and re-subscribes only
+  the ones that changed. `ReasonOnlineChange` reports it.
+- A subscribed symbol that an online change removes stays requested and is added again by the
+  change that brings it back. An online change starts the re-add at once, also while recovery
+  is backing off. Each check run reports `EventOnlineChangeApplied` with the changed and
+  removed counts; each full reload reports `EventSymbolsReloaded`, with `Err` when it failed.
+- Symbol handles replaced by a reload or an online change are released only after a
+  subscribe in flight has finished, since it may still subscribe with one of them.
+
+### Handles
+
+- Handles go back to the PLC in sum writes: closing a session that had polled 5000 symbols
+  took 30-50 s and now takes under a second. A TwinCAT 2.10 system refuses handle releases in
+  a sum command (Beckhoff requires TwinCAT 2.11 build 1550). There they are released one by
+  one.
+- A freshly started PLC hands out handles from a small pool and refuses a large batch past it
+  while the pool grows: about 2000 handles on TwinCAT 3, 8343 on TwinCAT 2. The refused names
+  are asked for again in one batch.
+- Replaced handles are given back, never one a subscription still uses.
+
+### Diagnostics
+
+- Errors are `*ads.Error` values with a stable code and a category (transient, config, plc,
+  bug) that says who acts. Match them with `errors.Is(err, ads.CodeSymbolNotFound)`;
+  `ERRORS.md` lists every code with its meaning and a hint. Info records use the category
+  event. One code names one situation; facts such as the symbol or command are attributes.
+- Log records carry the caller's context where one exists, so a context-aware `slog.Handler`
+  (trace IDs) sees the call that caused them.
+- A rejected or clamped session option logs once `NewSession` has applied them all, so the
+  Warn reaches the `WithLogger` logger whatever the option order, with `NewSession`'s context.
+- `ADSState` prints Beckhoff's name (`Run`, `Config`, `Exception`) wherever it is formatted,
+  so the `ads.runtime.state_changed` record reads `from=Run to=Exception`; its new attribute
+  `toCode` keeps the number for log parsers.
+- `Health()` reports the link, the runtime state, whether subscriptions deliver, and the router's
+  last memory reading (Ok, Low below a quarter free, Critical below the subscribe reserve). It never
+  blocks on the PLC. `RouterStatus(ctx)` reads the router's size and free memory on demand.
+- `WithOnEvent` registers a callback for session events (`EventKind`): reconnects,
+  lost and restored subscriptions, runtime state, reloads. `StaleInfo` gains a `Code` next to
+  its `Reason`.
+- `WithTaskMonitor` reads the PLC's real-time CPU load, task load and overruns, and warns
+  near the limits. It works on TwinCAT 2 and 3.
+- Documentation: the README is an overview; the usage guide is the package documentation
+  on pkg.go.dev; `docs/PERFORMANCE.md` compares polling with notifications on four PLCs;
+  session behaviour and development moved to `docs/IMPLEMENTATION.md`.
+- The library no longer leaves errors in the PLC's event log on every connection. It used to
+  look up a task-table entry past the end, and on TwinCAT 2 the TwinCAT 3 name of the
+  online-change counter.
+
 ## v2.3.2: correct base types for struct members, and an outage that logs as one
 
 A **patch** release. No API changes; two behaviours differ.

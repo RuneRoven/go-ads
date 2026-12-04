@@ -331,3 +331,26 @@ func TestDetectStaleCache(t *testing.T) {
 		}
 	}
 }
+
+// ADSState names match Beckhoff's ADSSTATE_ constants; unknown values keep the number.
+func TestADSStateString(t *testing.T) {
+	for _, tc := range []struct {
+		s    ADSState
+		want string
+	}{
+		{ADSStateRun, "Run"},
+		{ADSStateConfig, "Config"},
+		{ADSStateReconfig, "Reconfig"},
+		{ADSStateStopping, "Stopping"},
+		{ADSStateIncompatible, "Incompatible"},
+		{ADSStateException, "Exception"},
+		{ADSState(42), "Unknown(42)"},
+	} {
+		if got := tc.s.String(); got != tc.want {
+			t.Errorf("ADSState(%d).String() = %q, want %q", uint16(tc.s), got, tc.want)
+		}
+	}
+	if ADSStateStopping != 17 || ADSStateIncompatible != 18 || ADSStateException != 19 {
+		t.Error("states 17-19 do not match Beckhoff's values")
+	}
+}

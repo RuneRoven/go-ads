@@ -20,3 +20,7 @@ symbol-version-run-*.log
 # Kept out of the repo because they lean on work-in-progress router code that
 # isn't committed yet, so committing them would break the integration build.
 zz_*_integration_test.go
+mutation-*.json
+
+# Lab findings stay in .lab/notes, never in the repo.
+FINDINGS*.md

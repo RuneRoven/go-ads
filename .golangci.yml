@@ -1,57 +1,189 @@
 version: "2"
 
+formatters:
+  enable:
+    - gci
+    - gofumpt
+  settings:
+    gci:
+      sections:
+        - standard
+        - default
+        - prefix(github.com/RuneRoven/go-ads/v2)
+    gofumpt:
+      extra-rules: false
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+
 linters:
   enable:
+    - bodyclose
+    - containedctx
+    - contextcheck
+    - copyloopvar
     - errcheck
-    - govet
-    - staticcheck
-    - unused
-    - ineffassign
-    - gosec
-    - revive
-    - gocritic
-    - misspell
-    - unconvert
+    - errchkjson
+    - errname
     - errorlint
+    - exhaustive
+    - fatcontext
+    - forbidigo
+    - forcetypeassert
+    - gocognit
+    - gocritic
+    - gosec
+    - govet
+    - iface
+    - inamedparam
+    - ineffassign
+    - makezero
+    - misspell
+    - musttag
+    - nestif
+    - nilerr
+    - nilnil
+    - noctx
+    - nolintlint
+    - nonamedreturns
+    - perfsprint
     - prealloc
+    - predeclared
+    - reassign
+    - sloglint
+    - recvcheck
+    - revive
+    - staticcheck
+    - unconvert
+    - unparam
+    - unused
+    - usestdlibvars
+    - wastedassign
+    - whitespace
+    - wrapcheck
+
+  # Wanted, but off until the code they flag is changed. Each says what
+  # fixing its findings would break.
+  disable:
+    # Renames 250 exported ReturnCode* error values and 3 error types to the
+    # ErrXxx / XxxError form: every caller that names one stops compiling.
+    - errname
+
+  exclusions:
+    presets:
+      - comments
+      - common-false-positives
+    rules:
+      - linters: [errcheck, forbidigo, wrapcheck]
+        path: _test\.go$
+      # The example CLI talks to its user on stdout.
+      - linters: [forbidigo]
+        path: ^examples/
+      # A test reads top to bottom as one scenario; splitting it hides the story.
+      - linters: [gocognit, nestif]
+        path: _test\.go$
+      # Tests call Close and helpers without a ctx on purpose.
+      - linters: [contextcheck]
+        path: _test\.go$
+      # The engine has no catalog; ads codes its errors where it calls it.
+      - linters: [wrapcheck]
+        path: ^internal/
+      - linters: [govet]
+        path: _test\.go$
+        text: "shadow"
+      # Test helpers name what a test controls, even when every test passes the
+      # same value today.
+      - linters: [unparam]
+        path: _test\.go$
+    warn-unused: true
 
   settings:
+    forbidigo:
+      analyze-types: true
+      forbid:
+        # A library reports through its logger, never stdout.
+        - pattern: ^(fmt\.Print(|f|ln)|print|println)$
     gosec:
       excludes:
-        - G104 # duplicates errcheck
-        - G115 # integer overflow conversions are intentional in this binary protocol library
+        - G104 # errcheck already reports unchecked errors
+        - G115 # integer conversions are deliberate in a binary protocol
     errcheck:
+      check-type-assertions: false
+      check-blank: false
       exclude-functions:
         - (*bytes.Buffer).Write
         - (*bytes.Buffer).WriteByte
-        - (net.Conn).Close
+    errorlint:
+      asserts: true
+      comparison: true
+      errorf: true
+      errorf-multi: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    # Every error from another package gets a catalog code where it enters.
+    wrapcheck:
+      # fmt.Errorf and errors.New stay accepted: TestErrors_EveryErrorHasACode
+      # confines them to newError arguments and the listed detail helpers.
+      ignore-sigs:
+        - newError(
+        - coded(
+        - errors.Join(
+        - fmt.Errorf(
+        - errors.New(
+    # Log messages are constants; data goes in attributes, never in the text.
+    sloglint:
+      static-msg: true
+      no-mixed-args: true
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+    misspell:
+      ignore-rules:
+        - cancelled
+      locale: US
+    nolintlint:
+      require-specific: true
     revive:
+      confidence: 0.8
       rules:
-        - name: exported
-          disabled: true
-        - name: package-comments
-          disabled: true
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: dot-imports
+        - name: early-return
+          arguments:
+            - preserveScope
+        - name: empty-block
+        - name: enforce-repeated-arg-type-style
+          arguments:
+            - "full"
+        - name: error-naming
+        - name: error-return
+        - name: error-strings
+        - name: errorf
+        - name: increment-decrement
+        - name: indent-error-flow
+        - name: range
+        - name: receiver-naming
+        - name: redefines-builtin-id
+        - name: superfluous-else
+          arguments:
+            - preserveScope
+        - name: time-naming
+        - name: unexported-return
+        - name: unreachable-code
+        - name: unused-parameter
+        - name: var-declaration
+    staticcheck:
+      checks:
+        - all
+        - -ST1003
+        - -ST1005
 
-  exclusions:
-    rules:
-      - linters: [gosec, errcheck]
-        path: ".*_test\\.go"
-      - linters: [errcheck]
-        text: "Error return value of `conn.Reconnect` is not checked"
-      - linters: [errcheck]
-        text: "Error return value of `conn.handleNotification` is not checked"
-      - linters: [errcheck]
-        text: "Error return value of `tc.SetKeepAliveConfig` is not checked"
-      - linters: [errcheck]
-        text: "Error return value of `tcpConn.SetKeepAliveConfig` is not checked"
-      - linters: [prealloc]
-        path: "route\\.go"
-
-formatters:
-  enable:
-    - goimports
-    - gofumpt
-  settings:
-    goimports:
-      local-prefixes:
-        - github.com/RuneRoven/go-ads/v2
+run:
+  timeout: 10m
+  tests: true
+  # Lint the hardware tests too; nothing else compiles them before a lab run.
+  build-tags:
+    - integration

@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"net"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 	"unicode/utf16"
 )
@@ -32,14 +35,14 @@ func requireNoError(t *testing.T, err error) {
 	}
 }
 
-func assertEqual(t *testing.T, got, want string) {
+func assertEqual(t *testing.T, got string, want string) {
 	t.Helper()
 	if got != want {
 		t.Errorf("got %q, want %q", got, want)
 	}
 }
 
-func assertFloatApprox(t *testing.T, got, want, tol float64) {
+func assertFloatApprox(t *testing.T, got float64, want float64, tol float64) {
 	t.Helper()
 	if want == 0 {
 		if math.Abs(got) > tol {
@@ -158,10 +161,8 @@ func buildNotificationPacketMultiSample(stamps []struct {
 	return buf.Bytes()
 }
 
-// testEndpoint returns the conventional AMSEndpoint used by unit tests:
-// loopback IP, TwinCAT TCP default port, fixed AMS NetID 1.2.3.4.1.1,
-// AMS port 851 (PortR0PlcTc3). Tests that need a different target should
-// build their own AMSEndpoint inline.
+// testEndpoint returns the unit-test AMSEndpoint: loopback, default TCP port,
+// NetID 1.2.3.4.1.1, AMS port 851 (PortR0PlcTc3). Other targets: build inline.
 func testEndpoint() AMSEndpoint {
 	return AMSEndpoint{
 		IP:   "127.0.0.1",
@@ -170,15 +171,19 @@ func testEndpoint() AMSEndpoint {
 	}
 }
 
-// newTestConnection creates a minimal Session for unit testing notification parsing.
-// The Session has a synthetic *Client wired with its handleNotification installed
-// so packet-level tests can drive `conn.client.Load().deviceNotification(ctx, packet)`
-// and exercise the cache-aware handler.
+// newTestConnection creates a minimal Session whose synthetic *Client has handleNotification
+// installed, so packet tests can drive client.deviceNotification and the cache-aware handler.
 func newTestConnection() *Session {
 	ctx, cancel := context.WithCancel(context.Background())
+	closed := make(chan struct{})
+	var once sync.Once
+	shutdown := func() {
+		cancel()
+		once.Do(func() { close(closed) }) // ends the shell
+	}
 	conn := &Session{
-		lifecycle:     &sessionLifecycle{ctx: ctx, shutdown: cancel},
-		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), configsByKey: make(map[string]struct{}), orphanSeen: make(map[uint32]time.Time), orphanSem: make(chan struct{}, orphanDeleteMaxConcurrency)},
+		lifecycle:     &sessionLifecycle{ctx: ctx, shutdown: shutdown, closedCh: closed},
+		notifications: &notificationManager{activeNotifications: make(map[uint32]activeNotification), orphanSeen: make(map[uint32]time.Time)},
 		cache:         &symbolCache{symbols: map[string]*symbol{}, onDemandSymbols: map[string]bool{}},
 		logger:        getDefaultLogger(),
 	}
@@ -191,23 +196,16 @@ func newTestConnection() *Session {
 	return conn
 }
 
-// drivePacket feeds a wire-format DeviceNotification packet into the
-// Client.deviceNotification decoder, which then dispatches to
-// Session.handleNotification via the installed callback.
-func (conn *Session) drivePacket(ctx context.Context, packet []byte) error {
-	return conn.client.Load().deviceNotification(ctx, packet)
+// drivePacket feeds a wire-format DeviceNotification packet into Client.deviceNotification,
+// which dispatches to Session.handleNotification via the installed callback.
+func (sess *Session) drivePacket(ctx context.Context, packet []byte) error {
+	return sess.client.Load().deviceNotification(ctx, packet)
 }
 
 // --- testLogHandler — captures slog records for assertions ---
 
-// logRecord captures a single log entry for test assertions.
-//
-// Attrs is rendered with %v rather than kept as `any`: every assertion this
-// suite makes on an attribute is "is it there, and does it say what I expect",
-// and comparing strings keeps those assertions readable. Attributes used to be
-// discarded entirely, which made a whole class of log content — the local port
-// on a drop, the frame counts behind a drop verdict — untestable, so an empty
-// field was indistinguishable from a correct one.
+// logRecord captures one log entry for test assertions. Attrs is rendered with %v, not kept
+// as `any`, so "present and says what I expect" is a plain string comparison.
 type logRecord struct {
 	Level   slog.Level
 	Message string
@@ -218,19 +216,15 @@ type logRecord struct {
 // carry it. The two cases are distinguished by hasAttr.
 func (r *logRecord) attr(key string) string { return r.Attrs[key] }
 
-// hasAttr reports whether the record carries the named attribute at all, so a
-// test can tell "absent" from "present but empty" — the difference between a log
-// site that was never reached and one that logged a zero value.
+// hasAttr reports whether the record carries the named attribute at all, telling
+// "absent" (log site not reached) from "present but empty" (a zero value logged).
 func (r *logRecord) hasAttr(key string) bool {
 	_, ok := r.Attrs[key]
 	return ok
 }
 
-// testLogHandler is a minimal slog.Handler that captures log records for testing.
-//
-// WithAttrs returns a derived handler that records into the same store, so
-// attributes attached by the library through logger.With() (which is how the
-// session tags records) survive into the assertions instead of being dropped.
+// testLogHandler is a minimal slog.Handler that captures records. WithAttrs returns a
+// handler recording into the same store, so logger.With() attributes reach the assertions.
 type testLogHandler struct {
 	records []logRecord
 	mu      sync.Mutex
@@ -242,13 +236,8 @@ type testLogHandler struct {
 	groups []string
 }
 
-// attrBatch is the attributes from one WithAttrs call together with the group
-// prefix that was open when it was made.
-//
-// The prefix has to travel with the batch rather than being read from the
-// handler at Handle time: slog's contract is that a group qualifies only the
-// attributes added after it, so logger.With("request_id", x).WithGroup("net")
-// must still record "request_id", not "net.request_id".
+// attrBatch is one WithAttrs call's attributes plus the group prefix open then. The prefix
+// travels with the batch: a group qualifies only later attributes, per slog's contract.
 type attrBatch struct {
 	prefix []string
 	attrs  []slog.Attr
@@ -264,17 +253,11 @@ func (h *testLogHandler) root() *testLogHandler {
 
 func (h *testLogHandler) Enabled(_ context.Context, _ slog.Level) bool { return true }
 
-// collectAttr records one attribute under its group-qualified key, flattening
-// slog.Group values recursively.
-//
-// Groups are qualified rather than dropped because a handler that silently
-// flattens them can make a test pass on a key the real handler would have
-// written as "group.key" — the kind of green that means nothing. Nothing in the
-// library groups attributes today; this keeps the helper honest if that changes.
+// collectAttr records one attribute under its group-qualified key, flattening slog.Group
+// recursively, so a test cannot pass on a key the real handler writes as "group.key".
 func collectAttr(dst map[string]string, prefix []string, a slog.Attr) {
-	// Resolve before the kind check. A slog.LogValuer — secret in this package is
-	// one — may return a group, and an unresolved value would land in the map as a
-	// single opaque scalar instead of its children.
+	// Resolve before the kind check: a slog.LogValuer (secret is one) may return a group,
+	// which would otherwise land in the map as one opaque scalar.
 	a.Value = a.Value.Resolve()
 	if a.Value.Kind() == slog.KindGroup {
 		inner := a.Value.Group()
@@ -308,6 +291,7 @@ func (h *testLogHandler) Handle(_ context.Context, r slog.Record) error {
 		collectAttr(attrs, h.groups, a)
 		return true
 	})
+	checkLogRecord(r, attrs)
 	root := h.root()
 	root.mu.Lock()
 	root.records = append(root.records, logRecord{Level: r.Level, Message: r.Message, Attrs: attrs})
@@ -336,6 +320,20 @@ func (h *testLogHandler) WithGroup(name string) slog.Handler {
 		with:   h.with,
 		groups: append(append([]string{}, h.groups...), name),
 	}
+}
+
+// lastByMessage is findByMessage for the most recent match.
+func (h *testLogHandler) lastByMessage(msg string) *logRecord {
+	root := h.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	for i := len(root.records) - 1; i >= 0; i-- {
+		if strings.Contains(root.records[i].Message, msg) {
+			r := root.records[i]
+			return &r
+		}
+	}
+	return nil
 }
 
 func (h *testLogHandler) findByMessage(msg string) *logRecord {
@@ -367,13 +365,13 @@ func encodeUTF16LE(s string) []byte {
 func testWriteRoundTrip(t *testing.T, dataType string, length uint32, value string) {
 	t.Helper()
 	sym := &symbol{DataType: dataType, Length: length}
-	data, err := sym.writeToNode(value, nil)
+	data, err := sym.writeToNode(context.Background(), value, nil)
 	if err != nil {
 		t.Fatalf("writeToNode(%q, %q) error: %v", dataType, value, err)
 	}
 
 	sym2 := &symbol{DataType: dataType, Length: length}
-	parsed, err := sym2.parse(data, 0, nil)
+	parsed, err := sym2.parse(context.Background(), data, 0, nil)
 	if err != nil {
 		t.Fatalf("parse(%q) error: %v", dataType, err)
 	}
@@ -384,12 +382,11 @@ func testWriteRoundTrip(t *testing.T, dataType string, length uint32, value stri
 
 // --- helpers for the AMS peer-listener tests ---
 
-// freeLocalPort reserves and releases a loopback port, returning its number. The
-// small race (something else could take it) is acceptable in tests and keeps the
-// stub and the listener agreeing on one number.
+// freeLocalPort reserves and releases a loopback port, returning its number.
+// The small race with other takers is accepted in tests.
 func freeLocalPort(t *testing.T) int {
 	t.Helper()
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("reserve port: %v", err)
 	}
@@ -414,10 +411,8 @@ type routeResponder struct {
 	// dropFirst silently swallows this many registration datagrams before
 	// answering, so a test can tell a retransmit from a single-shot send.
 	dropFirst atomic.Int32
-	// noiseFirst sends this many junk datagrams BEFORE the real reply. Injected
-	// here rather than from a third party because the client dials a connected UDP
-	// socket, which only ever receives from this responder's address — noise sent
-	// from anywhere else cannot reach the code that is supposed to skip it.
+	// noiseFirst sends this many junk datagrams BEFORE the real reply. It must come from here:
+	// the client's connected UDP socket only receives from this responder's address.
 	noiseFirst atomic.Int32
 
 	pc    *net.UDPConn
@@ -427,10 +422,8 @@ type routeResponder struct {
 	wg    sync.WaitGroup
 	reply atomic.Int64 // result code to answer with (0 = success)
 
-	// netIDMu guards netIDs, the source NetID carried by each registration. Kept
-	// so a test can assert on the identity that went on the wire and not only on
-	// how many datagrams did — a torn read of Session.source shows up here as a
-	// NetID that was never written.
+	// netIDMu guards netIDs, the source NetID of each registration, so tests assert the wire
+	// identity; a torn read of Session.source shows up as a NetID never written.
 	netIDMu sync.Mutex
 	netIDs  [][6]byte
 }
@@ -537,9 +530,35 @@ func (h *testLogHandler) recordsByLevel(level slog.Level) []logRecord {
 	return out
 }
 
-// countByMessage reports how many records contain msg. Separate from
-// findByMessage because "did this happen at all" and "did this happen once
-// rather than every tick" are different questions.
+// findByAttr is the first record whose attribute key equals val.
+func (h *testLogHandler) findByAttr(key string, val string) *logRecord {
+	root := h.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	for _, r := range root.records {
+		if r.Attrs[key] == val {
+			return &r
+		}
+	}
+	return nil
+}
+
+// countByAttr counts the records whose attribute key equals val.
+func (h *testLogHandler) countByAttr(key string, val string) int {
+	root := h.root()
+	root.mu.Lock()
+	defer root.mu.Unlock()
+	n := 0
+	for _, r := range root.records {
+		if r.Attrs[key] == val {
+			n++
+		}
+	}
+	return n
+}
+
+// countByMessage reports how many records contain msg, to tell "happened at all"
+// from "happened once rather than every tick".
 func (h *testLogHandler) countByMessage(msg string) int {
 	root := h.root()
 	root.mu.Lock()
@@ -551,4 +570,255 @@ func (h *testLogHandler) countByMessage(msg string) int {
 		}
 	}
 	return n
+}
+
+// syncBuffer is a bytes.Buffer safe to log into from several goroutines.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// newTestLifecycle stands in for the lifecycle NewSession sets, for a test's
+// Session literal; its goroutines log under the context it carries.
+func newTestLifecycle() *sessionLifecycle {
+	return &sessionLifecycle{ctx: context.Background()}
+}
+
+// pipeSession is a Session wired to srv through net.Pipe: the public Connect
+// path, no socket, no route registration, no peer listener.
+func pipeSession(t *testing.T, srv *scriptableServer, opts ...SessionOption) *Session {
+	t.Helper()
+	base := []SessionOption{
+		WithRequestTimeout(time.Second),
+		WithTargetCheck(TargetCheckOff),
+		WithAutoReconnect(false),
+		WithoutAmsPeerFallback(),
+		WithLocalAMS(AMSAddress{NetID: [6]byte{10, 0, 0, 1, 1, 1}, Port: 32905}), // a pipe has no IP to derive one from
+	}
+	sess, err := NewSession(context.Background(),
+		AMSEndpoint{IP: srv.host, Port: srv.port, AMS: AMSAddress{NetID: [6]byte{5, 1, 2, 3, 1, 1}, Port: 851}},
+		append(base, opts...)...)
+	if err != nil {
+		t.Fatalf("NewSession: %v", err)
+	}
+	sess.dial = srv.pipe
+	return sess
+}
+
+func TestFakePLC_PipeSmoke(t *testing.T) {
+	srv := startPipeServer(t)
+	sess := pipeSession(t, srv)
+	defer sess.Close()
+	if err := sess.Connect(context.Background()); err != nil {
+		t.Fatalf("Connect over the pipe: %v", err)
+	}
+	state, err := sess.RuntimeState(context.Background())
+	if err != nil || state != ADSStateRun {
+		t.Errorf("RuntimeState = %v, %v; want RUN", state, err)
+	}
+}
+
+// The pipe must count as durably blocked inside a synctest bubble, or fake time
+// never advances and every later timing test would hang instead of running.
+func TestFakePLC_SynctestSmoke(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := startPipeServer(t)
+		sess := pipeSession(t, srv)
+		if err := sess.Connect(context.Background()); err != nil {
+			t.Fatalf("Connect over the pipe: %v", err)
+		}
+		start := time.Now()
+		time.Sleep(10 * time.Minute) // fake time: returns once every goroutine waits
+		if got := time.Since(start); got != 10*time.Minute {
+			t.Errorf("fake clock advanced %v, want exactly 10m", got)
+		}
+		if state, err := sess.RuntimeState(context.Background()); err != nil || state != ADSStateRun {
+			t.Errorf("RuntimeState after 10 min of fake time = %v, %v; want RUN", state, err)
+		}
+		sess.Close()
+		srv.stop()
+	})
+}
+
+// ctlNoLoops settles every state of table under every input combination that
+// groups allow; each group holds alternatives, "" meaning none of them.
+func ctlNoLoops[S comparable](t *testing.T, name string, table ctlTable[S], groups [][]ctlValue) int {
+	t.Helper()
+	n := 0
+	var walk func(i int, in ctlInputs)
+	walk = func(i int, in ctlInputs) {
+		if i == len(groups) {
+			for st := range table {
+				m := ctlMachine[S]{Name: name, State: st, Table: table.engine()}
+				if err := m.Settle(maps.Clone(in), func([]action) {}); err != nil {
+					t.Fatalf("%v with %v", err, in)
+				}
+				n++
+			}
+			return
+		}
+		for _, v := range groups[i] {
+			if v != "" {
+				in[v] = true
+			}
+			walk(i+1, in)
+			delete(in, v)
+		}
+	}
+	walk(0, ctlInputs{})
+	return n
+}
+
+// ctlCombos calls f with every input combination groups allow; the first
+// group holds the one-shot values and is always varied.
+func ctlCombos(groups [][]ctlValue, f func(in ctlInputs)) {
+	var walk func(i int, in ctlInputs)
+	walk = func(i int, in ctlInputs) {
+		if i == len(groups) {
+			f(maps.Clone(in))
+			return
+		}
+		for _, v := range groups[i] {
+			if v != "" {
+				in[v] = true
+			}
+			walk(i+1, in)
+			delete(in, v)
+		}
+	}
+	walk(0, ctlInputs{})
+}
+
+// ctlFor narrows groups to the values st's rows read; any other group takes
+// its first alternative, as it cannot change what st does.
+func ctlFor[S comparable](st ctlState[S], groups [][]ctlValue) [][]ctlValue {
+	read := map[ctlValue]bool{}
+	for _, ia := range st.Input {
+		for _, t := range ia.When {
+			for _, v := range t {
+				read[v] = true
+			}
+		}
+	}
+	for _, tr := range st.Next {
+		for _, t := range tr.When {
+			for _, v := range t {
+				read[v] = true
+			}
+		}
+	}
+	out := make([][]ctlValue, 0, len(groups))
+	for i, g := range groups {
+		if i == 0 || slices.ContainsFunc(g, func(v ctlValue) bool { return read[v] }) {
+			out = append(out, g)
+			continue
+		}
+		out = append(out, g[:1])
+	}
+	return out
+}
+
+// ctlStarved lists the transition terms that never fire from their state under
+// any combination: a higher row always wins, or a value never comes.
+func ctlStarved[S comparable](table ctlTable[S], groups [][]ctlValue) []string {
+	fired := map[string]bool{}
+	for st, def := range table {
+		ctlCombos(ctlFor(def, groups), func(in ctlInputs) {
+			m := ctlMachine[S]{State: st, Table: table.engine(), Trace: func(l string) { fired[l] = true }}
+			_ = m.Settle(in, func([]action) {})
+		})
+	}
+	var out []string
+	for st, def := range table {
+		for _, tr := range def.Next {
+			for _, t := range tr.When {
+				l := fmt.Sprintf(": %v -> %v because %v", st, tr.To, cond{t})
+				if !fired[l] {
+					out = append(out, strings.TrimPrefix(l, ": "))
+				}
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ctlOrderFree checks that the input actions of every state give the same
+// result in reverse order: same final state, same actions, same leftovers.
+func ctlOrderFree[S comparable](t *testing.T, table ctlTable[S], groups [][]ctlValue) {
+	t.Helper()
+	reversed := ctlTable[S]{}
+	for st, def := range table {
+		def.Input = slices.Clone(def.Input)
+		slices.Reverse(def.Input)
+		reversed[st] = def
+	}
+	result := func(tb ctlTable[S], st S, in ctlInputs) string {
+		m := ctlMachine[S]{State: st, Table: tb.engine()}
+		var acts []string
+		_ = m.Settle(in, func(as []action) {
+			for _, a := range as {
+				acts = append(acts, fmt.Sprint(a))
+			}
+		})
+		slices.Sort(acts)
+		return fmt.Sprint(m.State, acts, in)
+	}
+	for st, def := range table {
+		ctlCombos(ctlFor(def, groups), func(in ctlInputs) {
+			a, b := result(table, st, maps.Clone(in)), result(reversed, st, maps.Clone(in))
+			if a != b {
+				t.Fatalf("%v with %v depends on input order:\n  %s\n  %s", st, in, a, b)
+			}
+		})
+	}
+}
+
+// Production helpers only tests use; they drive the shell the way the tables do.
+
+// restoreSubscriptions starts a pass on a new connection and waits for it; out
+// of RUN it refuses, so the reconnect waits for RUN without spending an attempt.
+func (sess *Session) restoreSubscriptions() error {
+	if sess.subsRequested.Load() > 0 {
+		if err := sess.requireRunningRuntime("restoring subscriptions"); err != nil {
+			return err
+		}
+	}
+	return sess.postSettled(context.Background(), sess.startShell(), subsEvent{Kind: subsKindRestore, Gen: sess.subsGen.Add(1)})
+}
+
+// suspendSubscriptions parks the subscriptions for the next connection: what
+// the PLC may still hold is deleted before the next pass adds anything.
+func (sess *Session) suspendSubscriptions() {
+	if sh := sess.sh.Load(); sh != nil {
+		sh.postWait(shellMsg{subs: &subsEvent{Kind: subsKindSuspend}})
+	}
+}
+
+// lastOnlineChange returns the most recent online change this session saw,
+// and false if it has seen none.
+func (sess *Session) lastOnlineChange() (onlineChangeEvent, bool) {
+	sess.onlineChange.mu.Lock()
+	defer sess.onlineChange.mu.Unlock()
+	return sess.onlineChange.last, sess.onlineChange.haveLast
+}
+
+// rtPermits reports whether a call gated on the runtime may go to the PLC.
+func rtPermits(s rtState) bool { return s != rtNotServing }
+
+// reconnectAttemptsForTest exposes the dial counter to tests in this package.
+func (l *sessionLifecycle) reconnectAttemptsForTest() int64 {
+	return l.reconnectAttempts.Load()
 }
