@@ -164,6 +164,9 @@ const (
 	// linkCut closes live connections and any new one at once: the client sees EOF now, like a
 	// switch dropping the port or the PLC stack resetting.
 	linkCut
+	// linkStall stops reading live sockets, so the PLC's send window closes and its data backs up
+	// as on a pulled cable; linkBlackhole reads and discards, so the PLC sends freely.
+	linkStall
 )
 
 type tcpProxy struct {
@@ -216,6 +219,12 @@ func (p *tcpProxy) port() int {
 func (p *tcpProxy) blackhole() {
 	p.state.Store(int32(linkBlackhole))
 	p.t.Logf("[proxy] link blackholed (bytes stop, sockets held)")
+}
+
+// stall stops reading live sockets; new connections are held as in a blackhole.
+func (p *tcpProxy) stall() {
+	p.state.Store(int32(linkStall))
+	p.t.Logf("[proxy] link stalled (sockets held, nothing read)")
 }
 
 // cut simulates a port going down: live connections die now.
@@ -288,7 +297,7 @@ func (p *tcpProxy) serve(client net.Conn) {
 	case linkCut:
 		// Refuse instantly: EOF on the client's first read.
 		return
-	case linkBlackhole:
+	case linkBlackhole, linkStall:
 		// Accept and hold. No upstream connection at all, so the client's
 		// request simply never gets an answer — a redial into a dead link.
 		p.track(client)
@@ -333,6 +342,10 @@ func (p *tcpProxy) pump(src net.Conn, dst net.Conn, counter *atomic.Int64) {
 		case <-p.closed:
 			return
 		default:
+		}
+		if linkState(p.state.Load()) == linkStall {
+			time.Sleep(50 * time.Millisecond) // leave the bytes in the sender's TCP window
+			continue
 		}
 		_ = src.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
 		n, err := src.Read(buf)
